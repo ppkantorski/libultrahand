@@ -418,9 +418,11 @@ inline bool amsVersionAtLeast(uint8_t major, uint8_t minor, uint8_t patch) {
 inline bool requiresLNY2 = false;
 
 
-// Page scroll memory: a page rebuilt by a swap comes back where it was scrolled
+// Page scroll memory: a page rebuilt by a swap comes back where it was scrolled (on by default;
+// define as 0 to leave it out). A Gui type showing different lists (modes, sections) overrides
+// Gui::pageKey so each keeps its own place.
 #ifndef USING_PAGE_SCROLL_MEMORY
-#define USING_PAGE_SCROLL_MEMORY (IS_STATUS_MONITOR_DIRECTIVE || IS_LAUNCHER_DIRECTIVE)
+#define USING_PAGE_SCROLL_MEMORY 1
 #endif
 
 namespace tsl {
@@ -16566,10 +16568,9 @@ namespace tsl {
      */
     class Gui {
     public:
-    #if USING_PAGE_SCROLL_MEMORY
-        // Scroll memory: tells pages of the same type apart (e.g. by mode or section)
+        // Scroll memory: tells pages of the same type apart (e.g. by mode or section). Declared even
+        // with USING_PAGE_SCROLL_MEMORY 0, so overrides build either way.
         virtual size_t pageKey() const { return 0; }
-    #endif
         Gui() {
             #if !IS_LAUNCHER_DIRECTIVE
             {
