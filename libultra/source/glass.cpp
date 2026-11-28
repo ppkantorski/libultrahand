@@ -591,7 +591,7 @@ namespace ult::glass {
     // Wakes the worker the moment the overlay is shown; also signalled on shutdown.
     inline UEvent s_wake;
     inline bool   s_wakeInit = false;
-    std::atomic<bool> s_failed{false};      // caps:sc unavailable: don't keep restarting
+    std::atomic<bool> s_failed{false};      // no glass memory: don't keep restarting
     std::atomic<bool> s_wantCapture{false};  // set by render loop: visible + enabled
 
     // Screenshot stacks: our layer stays in them (screenshots and recordings show the
@@ -871,12 +871,20 @@ namespace ult::glass {
     }
 
     // ── Capture service ──────────────────────────────────────────────────────────
+    // caps:sc has one free session at most, and a sysmodule that needs it at start (sys-botbase) stops
+    // with a fatal error without it, so it is opened for each capture only. Not to be had: no capture,
+    // and the verify trusts the live frame.
+    inline bool s_capsMissing = false;
+
     // Fills s_small (160x90 RGB).
     inline bool captureOnce(u8* jpegBuf) {
         u64 size = 0;
-        if (R_FAILED(capsscCaptureJpegScreenShot(&size, jpegBuf, CAPSSC_JPEG_BUFFER_SIZE,
-                                                 ViLayerStack_Screenshot, 100'000'000LL)))
-            return false;
+        s_capsMissing = R_FAILED(capsscInitialize());
+        if (s_capsMissing) return false;
+        const Result rc = capsscCaptureJpegScreenShot(&size, jpegBuf, CAPSSC_JPEG_BUFFER_SIZE,
+                                                      ViLayerStack_Screenshot, 100'000'000LL);
+        capsscExit();
+        if (R_FAILED(rc)) return false;
         u32 w = 0, h = 0;
         if (!s_decoder.decode(jpegBuf, size, s_small, sizeof(s_small), w, h)) return false;
         s_smallC0 = 0;
@@ -1936,18 +1944,14 @@ namespace ult::glass {
         #endif
         }
 
-    #if IS_STATUS_MONITOR_DIRECTIVE
-        // A game started while a monitoring mode shows (see the worker): no debugger on it or on vi
-        // until then.
+        // A game starting or ending while the overlay shows (see the worker): no debugger on the game
+        // and no VIC search until then.
         inline u64 s_launchHoldUntilNs = 0;
         inline constexpr u64 kLaunchHoldNs = 15'000'000'000ULL;
-    #endif
 
         inline bool attach() {
             if (s_discover) return false;                  // attached and searching (discover())
-        #if IS_STATUS_MONITOR_DIRECTIVE
             if (ult::nowNs() < s_launchHoldUntilNs) return false;
-        #endif
             s_heldNoGlass = 0;
             const u64 tAttach = ult::nowNs();
             u64 pid = 0;
@@ -3645,6 +3649,7 @@ namespace ult::glass {
         inline u64  s_lastCopyAddr = 0;          // ... and the scene buffer it read
         inline bool s_timedOut = false;          // copies stopped after failures: the VIC may still write the block
         inline bool s_passDone = false;          // a whole pass over the ids found nothing: wait for a change
+        inline bool s_stopped = true;            // hidden() ran and no step since
         inline int inKept(u64 addr);             // (with the search below)
 
         // ── Own nvdrv session ────────────────────────────────────────────────────
@@ -4500,12 +4505,19 @@ namespace ult::glass {
                 }
         }
 
+        inline bool pinned() {                       // holds any of the scene's buffers
+            for (const Pin& k : s_kept)
+                if (k.handle) return true;
+            return false;
+        }
+
         // Worker, every loop while the glass is wanted (at most every kStepNs).
         inline void step() {
             if (!s_wanted || s_pending) return;          // (no pins change while a copy is queued)
             const u64 now = ult::nowNs();
-            if (now - s_stepNs < kStepNs) return;
+            if (now - s_stepNs < kStepNs || now < live::s_launchHoldUntilNs) return;   // (a game starting / ending)
             s_stepNs = now;
+            s_stopped = false;
             if (s_state < 0 && !init()) return;
             if (s_state != 1) return;
             dc::Scene sc;
@@ -4623,12 +4635,16 @@ namespace ult::glass {
 
         // Overlay hidden, or the game left the front: let go of the game's buffers.
         inline void hidden() {
-            saveProgress();
-            if (s_state == 1 && vicIdle(100)) releaseKept();   // (a copy still in the VIC keeps reading them)
-            s_lastAddr = ~0ull;
-            s_lastCopyNs = 0;                            // (no "copied a moment ago" hold for what comes next)
-            s_passDone = false;                          // the next showing searches again, hints first
-            for (Seen& v : s_seen) v = {};
+            if (!s_stopped) {                            // once per stop (it is called every loop while hidden)
+                s_stopped = true;
+                saveProgress();
+                s_lastAddr = ~0ull;
+                s_lastCopyNs = 0;                        // (no "copied a moment ago" hold for what comes next)
+                s_passDone = false;                      // the next showing searches again, hints first
+                for (Seen& v : s_seen) v = {};
+            }
+            // Every call until it works: a copy still in the VIC keeps reading them
+            if (s_state == 1 && pinned() && vicIdle(100)) releaseKept();
         }
 
         inline void exit() {
@@ -4802,8 +4818,8 @@ namespace ult::glass {
 
     inline void workerMain(void*) {
         u8* const jpeg = s_jpeg;                   // reserved before the worker starts (reserve())
-        const bool capsOk = jpeg && R_SUCCEEDED(capsscInitialize());
-        if (!capsOk) s_failed.store(true, std::memory_order_release);
+        const bool hasBuf = jpeg != nullptr;
+        if (!hasBuf) s_failed.store(true, std::memory_order_release);
 
         u32 lastSession = s_session.load(std::memory_order_acquire);
         u32 attachSession = ~0u;
@@ -4916,7 +4932,7 @@ namespace ult::glass {
             return !stripIsDark(s_cur, stripBytes(s_curX));
         };
 
-        while (capsOk && !s_quit.load(std::memory_order_acquire)) {
+        while (hasBuf && !s_quit.load(std::memory_order_acquire)) {
             if (!s_wantCapture.load(std::memory_order_acquire)) {
                 // Stay attached to a game for a few seconds after the overlay hides, so reopening
                 // shows glass instantly, then let it go (cheats etc.). vi is released at once:
@@ -5135,13 +5151,13 @@ namespace ult::glass {
             // after a HOME press back into the game the focus log can lag a few hundred ms, and
             // the HOME picture would stay up until it catches up.
 
-        #if IS_STATUS_MONITOR_DIRECTIVE
-            // A game starting while a monitoring mode shows. The menus never see this (HOME hides
-            // them, and the worker lets go of vi at once when hidden: nothing of ours may hold the
-            // display server or the booting game). A mode stays on screen at HOME, so here: a new
-            // application process -> vi released (or the game, if one was attached), and no debugger
-            // on either for kLaunchHoldNs (attach() and uiAllowed() refuse), the capture service only
-            // (no glass while it refuses captures during the boot).
+            // A game ending or starting while the overlay shows (a monitoring mode at HOME, or the menus
+            // over a game that starts another of its programs: Super Mario 3D All-Stars -> Galaxy).
+            // - Ending: the VIC lets go of its buffers at once. A process can't finish exiting while
+            //   they are pinned, so the next game never starts and the system hangs.
+            // - Starting: vi and the game are released (nothing of ours may hold the display server or
+            //   a booting game), and vi isn't read again until the hold ends.
+            // Both: no VIC search and no attach for kLaunchHoldNs.
             {
                 static u64 s_appPollNs = 0, s_appPid = 0;
                 static u32 s_appSession = ~0u;
@@ -5151,7 +5167,16 @@ namespace ult::glass {
                     if (s_appSession != session) {            // (already running when this showing began)
                         s_appSession = session;
                         s_appPid = apid;
-                    } else if (apid != s_appPid) {
+                    } else if (apid == s_appPid) {
+                        const s64 st = (apid && (vic::s_wanted || vic::pinned())) ? live::processState(apid) : -1;
+                        if (st == ProcessState_Crashed || st == ProcessState_Exiting || st == ProcessState_Exited) {
+                        #if USING_LIVE_LOGGING_DIRECTIVE
+                            GLASS_LOG("game process ending -> the VIC lets go of its buffers");
+                        #endif
+                            vic::hidden();                        // (a copy still running: again next poll)
+                            live::s_launchHoldUntilNs = t0 + live::kLaunchHoldNs;
+                        }
+                    } else {
                         s_appPid = apid;
                         if (apid) {
                         #if USING_LIVE_LOGGING_DIRECTIVE
@@ -5162,6 +5187,7 @@ namespace ult::glass {
                             if (live::s_uiBlockedUntilNs < live::s_launchHoldUntilNs) live::s_uiBlockedUntilNs = live::s_launchHoldUntilNs;
                             if (live::s_attached.load(std::memory_order_acquire) || live::s_discover)
                                 live::detach("a game is starting");
+                            vic::hidden();                        // (lets go of the buffers it pinned)
                             setGameInFront(true);                 // (vi not wanted; the game once it's up)
                             screenEvtNs = 0;
                             lastAttachTryNs = 0;
@@ -5170,7 +5196,6 @@ namespace ult::glass {
                     }
                 }
             }
-        #endif
 
         #if !IS_LAUNCHER_DIRECTIVE
             // An overlay that stays up through HOME presses is on screen long after its showing began:
@@ -5857,9 +5882,9 @@ namespace ult::glass {
                                 s_work = s_verify;
                             } else {
                                 verifyFirst = false;
-                                if (unsureRun || live::s_unsure || t0 - live::s_lastChangeNs < 300'000'000ULL) {
+                                if (unsureRun || live::s_unsure || s_capsMissing || t0 - live::s_lastChangeNs < 300'000'000ULL) {
                                     // Capture blocked but the game is drawing: a title that blocks screenshots (or one still
-                                    // booting), so trust the live frame.
+                                    // booting), so trust the live frame. The same when caps:sc can't be had at all.
                                     src = Source::Live;
                                     gameOffScreen = false;
                                     s_needExclude.store(false, std::memory_order_release);
@@ -5982,8 +6007,8 @@ namespace ult::glass {
                     // Captures refused (a title or applet that blocks screenshots, e.g. Album / hbmenu as an
                     // applet): don't keep showing the last image. Right after opening or a HOME press the
                     // system refuses captures briefly during the HOME <-> game animation: retry every 50 ms
-                    // then, without blanking the glass or backing off.
-                    const bool early = screenEvtNs || t0 - sessionStartNs < 2'000'000'000ULL;
+                    // then, without blanking the glass or backing off (not when caps:sc can't be had at all).
+                    const bool early = !s_capsMissing && (screenEvtNs || t0 - sessionStartNs < 2'000'000'000ULL);
                 #if USING_LIVE_LOGGING_DIRECTIVE
                     if (early) GLASS_LOG("capture refused (transition?) -> retry in 50 ms");
                 #endif
@@ -6158,7 +6183,6 @@ namespace ult::glass {
 
         live::shutdown();
         vic::exit();
-        if (capsOk) capsscExit();
 
         // (jpeg buffer stays reserved)
         s_running.store(false, std::memory_order_release);

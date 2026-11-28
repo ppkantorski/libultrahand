@@ -418,6 +418,11 @@ inline bool amsVersionAtLeast(uint8_t major, uint8_t minor, uint8_t patch) {
 inline bool requiresLNY2 = false;
 
 
+// Page scroll memory: a page rebuilt by a swap comes back where it was scrolled
+#ifndef USING_PAGE_SCROLL_MEMORY
+#define USING_PAGE_SCROLL_MEMORY (IS_STATUS_MONITOR_DIRECTIVE || IS_LAUNCHER_DIRECTIVE)
+#endif
+
 namespace tsl {
 
     // Shared static specialChars vectors — avoids duplicate static init at each call site
@@ -10123,11 +10128,9 @@ namespace tsl {
             s_jumpOffsetHintKey = std::hash<std::string>{}(text);
             s_jumpIndexHint = text.empty() ? SIZE_MAX : index;
         }
-    #if IS_STATUS_MONITOR_DIRECTIVE
-        // Where the page being built was scrolled when it was last left (Overlay sets it during a
-        // page swap); its jumpToItem uses it when no hint above is given.
-        inline float  s_backOffset = -1.0f;
-        inline size_t s_backIndex = SIZE_MAX;
+    #if USING_PAGE_SCROLL_MEMORY
+        // Set while swapTo builds a page: gives jumpToItem that page's saved place (if no hint is set)
+        inline bool (*s_backLookup)(float& offset, size_t& index) = nullptr;
     #endif
 
         class List : public Element {
@@ -10857,10 +10860,12 @@ namespace tsl {
                 const bool hinted = !text.empty() && std::hash<std::string>{}(text) == s_jumpOffsetHintKey;
                 m_jumpOffset = (hinted && s_jumpOffsetHint >= 0.0f) ? s_jumpOffsetHint : -1.0f;
                 m_jumpIndex = hinted ? s_jumpIndexHint : SIZE_MAX;
-            #if IS_STATUS_MONITOR_DIRECTIVE
-                if (m_jumpOffset < 0.0f && !text.empty() && s_backOffset >= 0.0f) {
-                    m_jumpOffset = s_backOffset;
-                    m_jumpIndex = s_backIndex;
+            #if USING_PAGE_SCROLL_MEMORY
+                float backOffset;
+                size_t backIndex;
+                if (m_jumpOffset < 0.0f && !text.empty() && s_backLookup && s_backLookup(backOffset, backIndex)) {
+                    m_jumpOffset = backOffset;
+                    m_jumpIndex = backIndex;
                 }
             #endif
                 s_jumpOffsetHint = -1.0f;
@@ -16561,6 +16566,10 @@ namespace tsl {
      */
     class Gui {
     public:
+    #if USING_PAGE_SCROLL_MEMORY
+        // Scroll memory: tells pages of the same type apart (e.g. by mode or section)
+        virtual size_t pageKey() const { return 0; }
+    #endif
         Gui() {
             #if !IS_LAUNCHER_DIRECTIVE
             {
@@ -16693,7 +16702,7 @@ namespace tsl {
         elm::Element *m_bottomElement = nullptr;
 
         bool m_initialFocusSet = false;
-    #if IS_STATUS_MONITOR_DIRECTIVE
+    #if USING_PAGE_SCROLL_MEMORY
         const void* m_pageTag = nullptr;   // one per Gui type (scroll memory)
     #endif
         
@@ -16955,7 +16964,7 @@ namespace tsl {
          */
         template<typename T, typename ... Args>
         constexpr inline std::unique_ptr<T> initially(Args&&... args) {
-        #if IS_STATUS_MONITOR_DIRECTIVE
+        #if USING_PAGE_SCROLL_MEMORY
             auto gui = std::make_unique<T>(args...);
             gui->m_pageTag = &s_pageTagOf<T>;
             return gui;
@@ -16969,39 +16978,45 @@ namespace tsl {
         std::stack<GuiPtr, std::list<GuiPtr>> m_guiStack;
         static inline Overlay *s_overlayInstance = nullptr;
 
-    #if IS_STATUS_MONITOR_DIRECTIVE
-        // Scroll memory while the overlay runs: where each page type was scrolled when it was last
-        // left, given back to it when it is built again by a swap (back from a submenu, a rebuild).
+    #if USING_PAGE_SCROLL_MEMORY
+        // Scroll memory: where each page (Gui type + pageKey) was when it was last left.
         // The list only uses it if the item it jumps to is fully on screen there.
-        struct PageScroll { const void* tag; float offset; size_t index; };
-        static inline PageScroll s_pageScroll[16] = {};
+        struct PageScroll { const void* tag; size_t key; float offset; size_t index; };
+        static constexpr u32 kPageScrollSlots = 32;
+        static inline PageScroll s_pageScroll[kPageScrollSlots] = {};
         static inline u32 s_pageScrollNext = 0;
+        static inline const tsl::Gui* s_buildingPage = nullptr;   // the page swapTo is building
 
         template<typename G>
         static inline char s_pageTagOf = 0;   // its address tells the Gui types apart
 
-        [[gnu::noinline]] static PageScroll* findPage(const void* tag) {
+        [[gnu::noinline]] static PageScroll* findPage(const void* tag, size_t key) {
             #pragma GCC unroll 1
-            for (u32 i = 0; i < 16; ++i) {
-                if (s_pageScroll[i].tag == tag) return &s_pageScroll[i];
+            for (u32 i = 0; i < kPageScrollSlots; ++i) {
+                if (s_pageScroll[i].tag == tag && s_pageScroll[i].key == key) return &s_pageScroll[i];
             }
             return nullptr;
         }
 
-        // The page on top is the one being left; it drew last, so the last list offset is its own.
+        // Saves the top page's place (it drew last, so the last list offset is its own)
         [[gnu::noinline]] void leavePage() {
             if (this->m_guiStack.empty() || !this->m_guiStack.top() || !this->m_guiStack.top()->m_pageTag)
                 return;
-            const void* tag = this->m_guiStack.top()->m_pageTag;
-            PageScroll* e = findPage(tag);
-            if (!e) e = &s_pageScroll[s_pageScrollNext++ & 15u];
-            *e = { tag, elm::s_lastListOffset, elm::s_lastListFocusIndex };
+            const tsl::Gui& page = *this->m_guiStack.top();
+            const size_t key = page.pageKey();
+            PageScroll* e = findPage(page.m_pageTag, key);
+            if (!e) e = &s_pageScroll[s_pageScrollNext++ % kPageScrollSlots];
+            *e = { page.m_pageTag, key, elm::s_lastListOffset, elm::s_lastListFocusIndex };
         }
 
-        [[gnu::noinline]] static void enterPage(const tsl::Gui& gui) {
-            const PageScroll* e = gui.m_pageTag ? findPage(gui.m_pageTag) : nullptr;
-            elm::s_backOffset = e ? e->offset : -1.0f;
-            elm::s_backIndex = e ? e->index : SIZE_MAX;
+        // The saved place of the page being built
+        static bool backLookup(float& offset, size_t& index) {
+            if (!s_buildingPage || !s_buildingPage->m_pageTag) return false;
+            const PageScroll* e = findPage(s_buildingPage->m_pageTag, s_buildingPage->pageKey());
+            if (!e) return false;
+            offset = e->offset;
+            index = e->index;
+            return true;
         }
     #endif
         
@@ -18138,7 +18153,7 @@ namespace tsl {
             isNavigatingBackwards.store(false, std::memory_order_release);
 
             // cache frame for forward rendering using external list method (to be implemented)
-        #if IS_STATUS_MONITOR_DIRECTIVE
+        #if USING_PAGE_SCROLL_MEMORY
             leavePage();
         #endif
 
@@ -18164,7 +18179,7 @@ namespace tsl {
         // Template version without clearGlyphCache (for backward compatibility)
         template<typename G, typename ...Args>
         std::unique_ptr<tsl::Gui>& changeTo(Args&&... args) {
-        #if IS_STATUS_MONITOR_DIRECTIVE
+        #if USING_PAGE_SCROLL_MEMORY
             std::unique_ptr<tsl::Gui> gui = std::make_unique<G>(std::forward<Args>(args)...);
             gui->m_pageTag = &s_pageTagOf<G>;
             return this->changeTo(std::move(gui), false);
@@ -18183,7 +18198,7 @@ namespace tsl {
         std::unique_ptr<tsl::Gui>& swapTo(std::unique_ptr<tsl::Gui>&& gui, u32 count = 1) {
 
             isNavigatingBackwards.store(true, std::memory_order_release);
-        #if IS_STATUS_MONITOR_DIRECTIVE
+        #if USING_PAGE_SCROLL_MEMORY
             leavePage();
         #endif
             
@@ -18207,14 +18222,16 @@ namespace tsl {
                 this->m_guiStack.top()->m_focusedElement->resetClickAnimation();
             
             isNavigatingBackwards.store(false, std::memory_order_release);
-        #if IS_STATUS_MONITOR_DIRECTIVE
-            enterPage(*gui);
+        #if USING_PAGE_SCROLL_MEMORY
+            s_buildingPage = gui.get();
+            elm::s_backLookup = &backLookup;
         #endif
 
             // Create the top element of the new Gui
             gui->m_topElement = gui->createUI();
-        #if IS_STATUS_MONITOR_DIRECTIVE
-            elm::s_backOffset = -1.0f;
+        #if USING_PAGE_SCROLL_MEMORY
+            elm::s_backLookup = nullptr;
+            s_buildingPage = nullptr;
         #endif
 
             
@@ -18235,7 +18252,7 @@ namespace tsl {
         // Template version without clearGlyphCache (for backward compatibility)
         template<typename G, typename ...Args>
         std::unique_ptr<tsl::Gui>& swapTo(SwapDepth depth, Args&&... args) {
-        #if IS_STATUS_MONITOR_DIRECTIVE
+        #if USING_PAGE_SCROLL_MEMORY
             std::unique_ptr<tsl::Gui> gui = std::make_unique<G>(std::forward<Args>(args)...);
             gui->m_pageTag = &s_pageTagOf<G>;
             return this->swapTo(std::move(gui), depth.value);
@@ -18246,7 +18263,7 @@ namespace tsl {
         
         template<typename G, typename ...Args>
         std::unique_ptr<tsl::Gui>& swapTo(Args&&... args) {
-        #if IS_STATUS_MONITOR_DIRECTIVE
+        #if USING_PAGE_SCROLL_MEMORY
             std::unique_ptr<tsl::Gui> gui = std::make_unique<G>(std::forward<Args>(args)...);
             gui->m_pageTag = &s_pageTagOf<G>;
             return this->swapTo(std::move(gui), 1);
