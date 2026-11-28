@@ -1949,6 +1949,16 @@ namespace ult::glass {
         inline u64 s_launchHoldUntilNs = 0;
         inline constexpr u64 kLaunchHoldNs = 15'000'000'000ULL;
 
+        // One module (hbloader running an .nro, or a single-NSO homebrew), not a game. Can't tell: false.
+        inline bool isHomebrew(u64 pid) {
+            if (R_FAILED(ldrDmntInitialize())) return false;
+            LoaderModuleInfo mods[2];
+            s32 n = 0;
+            const bool one = R_SUCCEEDED(ldrDmntGetProcessModuleInfo(pid, mods, 2, &n)) && n == 1;
+            ldrDmntExit();
+            return one;
+        }
+
         inline bool attach() {
             if (s_discover) return false;                  // attached and searching (discover())
             if (ult::nowNs() < s_launchHoldUntilNs) return false;
@@ -2001,8 +2011,19 @@ namespace ult::glass {
                 }
             }
 
+            // Homebrew run as an application (the loader knows one module; a game has rtld, main and sdk)
+            // gets no debugger: ports catch their own brk traps in their exception handler, but with a
+            // debugger attached the kernel gives a brk to the debugger and then ends the process. It is
+            // read like a game held by another debugger (VIC), or captured.
+            static u64 s_hbPid = 0;
+            static bool s_hb = false;
+            if (pid != s_hbPid) {
+                s_hbPid = pid;
+                s_hb = isHomebrew(pid);
+            }
+
             Handle h = INVALID_HANDLE;
-            Result rc = svcDebugActiveProcess(&h, pid);
+            Result rc = s_hb ? MAKERESULT(Module_Kernel, 1) : svcDebugActiveProcess(&h, pid);   // (homebrew: as refused)
             if (R_FAILED(rc)) {
                 // Held by another debugger. The cheat engine: read the game through it (h stays
                 // empty), or no glass with "With Cheats" off. Anything else holding it (busy): no
@@ -2036,6 +2057,16 @@ namespace ult::glass {
                     if (s_loggedWaitPid != pid) GLASS_LOG("attach pid %lu: held by another debugger -> captures while the VIC looks for the screen", (unsigned long)pid);
                     s_loggedWaitPid = pid;
                 #endif
+                    return false;
+                }
+
+                if (s_hb) {
+                #if USING_LIVE_LOGGING_DIRECTIVE
+                    if (s_loggedHeldPid != pid) GLASS_LOG("pid %lu is homebrew -> no debugger (VIC or captures)", (unsigned long)pid);
+                    s_loggedHeldPid = pid;
+                #endif
+                    s_failedPid = pid;                     // (asked again in 2 s, for the VIC)
+                    s_failedUntilNs = ult::nowNs() + 2'000'000'000ULL;
                     return false;
                 }
 
@@ -5166,19 +5197,19 @@ namespace ult::glass {
                 if (t0 - s_appPollNs >= 100'000'000ULL) {
                     s_appPollNs = t0;
                     const u64 apid = live::applicationPid();
-                    bool ending = false;
+                    bool hold = false;                        // a game ended or started
                     if (s_appSession != session) {            // (already running when this showing began)
                         s_appSession = session;
                         s_appPid = apid;
                     } else if (apid != s_appPid) {
-                        ending = s_appPid != 0;
+                        hold = s_appPid != 0;
                         s_appPid = apid;
                         if (apid) {
                         #if USING_LIVE_LOGGING_DIRECTIVE
                             GLASS_LOG("a game is starting (pid %lu) -> no debugger on vi or the game for %lu s",
                                       (unsigned long)apid, (unsigned long)(live::kLaunchHoldNs / 1'000'000'000ULL));
                         #endif
-                            ending = true;
+                            hold = true;
                             if (live::s_uiBlockedUntilNs < t0 + live::kLaunchHoldNs) live::s_uiBlockedUntilNs = t0 + live::kLaunchHoldNs;
                             if (live::s_attached.load(std::memory_order_acquire) || live::s_discover)
                                 live::detach("a game is starting");
@@ -5189,15 +5220,13 @@ namespace ult::glass {
                         }
                     } else if (apid && (vic::s_wanted || vic::pinned())) {
                         const s64 st = live::processState(apid);
-                        ending = st == ProcessState_Crashed || st == ProcessState_Exiting || st == ProcessState_Exited;
+                        hold = st == ProcessState_Crashed || st == ProcessState_Exiting || st == ProcessState_Exited;
+                    #if USING_LIVE_LOGGING_DIRECTIVE
+                        if (hold) GLASS_LOG("game process ending -> the VIC lets go of its buffers");
+                    #endif
                     }
 
-                    if (ending) {
-                    #if USING_LIVE_LOGGING_DIRECTIVE
-                        GLASS_LOG("game process ending or changed -> the VIC lets go of its buffers");
-                    #endif
-                        live::s_launchHoldUntilNs = t0 + live::kLaunchHoldNs;
-                    }
+                    if (hold) live::s_launchHoldUntilNs = t0 + live::kLaunchHoldNs;
                     if (t0 < live::s_launchHoldUntilNs && vic::pinned()) vic::hidden();
                 }
             }
