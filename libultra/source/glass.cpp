@@ -5153,47 +5153,52 @@ namespace ult::glass {
 
             // A game ending or starting while the overlay shows (a monitoring mode at HOME, or the menus
             // over a game that starts another of its programs: Super Mario 3D All-Stars -> Galaxy).
-            // - Ending: the VIC lets go of its buffers at once. A process can't finish exiting while
-            //   they are pinned, so the next game never starts and the system hangs.
+            // - Ending (its process exiting, or the application gone or changed: pm can stop naming it
+            //   before it has exited): the VIC lets go of its buffers. A process can't finish exiting
+            //   while they are pinned, so the next game never starts and the system hangs.
             // - Starting: vi and the game are released (nothing of ours may hold the display server or
             //   a booting game), and vi isn't read again until the hold ends.
-            // Both: no VIC search and no attach for kLaunchHoldNs.
+            // Both: no VIC search and no attach for kLaunchHoldNs; pins still held then (a copy was in
+            // the VIC) are released on every poll until they are gone.
             {
                 static u64 s_appPollNs = 0, s_appPid = 0;
                 static u32 s_appSession = ~0u;
                 if (t0 - s_appPollNs >= 100'000'000ULL) {
                     s_appPollNs = t0;
                     const u64 apid = live::applicationPid();
+                    bool ending = false;
                     if (s_appSession != session) {            // (already running when this showing began)
                         s_appSession = session;
                         s_appPid = apid;
-                    } else if (apid == s_appPid) {
-                        const s64 st = (apid && (vic::s_wanted || vic::pinned())) ? live::processState(apid) : -1;
-                        if (st == ProcessState_Crashed || st == ProcessState_Exiting || st == ProcessState_Exited) {
-                        #if USING_LIVE_LOGGING_DIRECTIVE
-                            GLASS_LOG("game process ending -> the VIC lets go of its buffers");
-                        #endif
-                            vic::hidden();                        // (a copy still running: again next poll)
-                            live::s_launchHoldUntilNs = t0 + live::kLaunchHoldNs;
-                        }
-                    } else {
+                    } else if (apid != s_appPid) {
+                        ending = s_appPid != 0;
                         s_appPid = apid;
                         if (apid) {
                         #if USING_LIVE_LOGGING_DIRECTIVE
                             GLASS_LOG("a game is starting (pid %lu) -> no debugger on vi or the game for %lu s",
                                       (unsigned long)apid, (unsigned long)(live::kLaunchHoldNs / 1'000'000'000ULL));
                         #endif
-                            live::s_launchHoldUntilNs = t0 + live::kLaunchHoldNs;
-                            if (live::s_uiBlockedUntilNs < live::s_launchHoldUntilNs) live::s_uiBlockedUntilNs = live::s_launchHoldUntilNs;
+                            ending = true;
+                            if (live::s_uiBlockedUntilNs < t0 + live::kLaunchHoldNs) live::s_uiBlockedUntilNs = t0 + live::kLaunchHoldNs;
                             if (live::s_attached.load(std::memory_order_acquire) || live::s_discover)
                                 live::detach("a game is starting");
-                            vic::hidden();                        // (lets go of the buffers it pinned)
                             setGameInFront(true);                 // (vi not wanted; the game once it's up)
                             screenEvtNs = 0;
                             lastAttachTryNs = 0;
                             src = Source::Capture;
                         }
+                    } else if (apid && (vic::s_wanted || vic::pinned())) {
+                        const s64 st = live::processState(apid);
+                        ending = st == ProcessState_Crashed || st == ProcessState_Exiting || st == ProcessState_Exited;
                     }
+
+                    if (ending) {
+                    #if USING_LIVE_LOGGING_DIRECTIVE
+                        GLASS_LOG("game process ending or changed -> the VIC lets go of its buffers");
+                    #endif
+                        live::s_launchHoldUntilNs = t0 + live::kLaunchHoldNs;
+                    }
+                    if (t0 < live::s_launchHoldUntilNs && vic::pinned()) vic::hidden();
                 }
             }
 
