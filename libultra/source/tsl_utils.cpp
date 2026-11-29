@@ -38,12 +38,11 @@ namespace ult {
     namespace {
         // The console's time zone (readTimeZone): what libnx puts in TZ at startup and newlib's localtime
         // applied, a fixed offset with no daylight saving rule. As newlib reads that TZ: "GMT" at 0
-        // without one, an unnamed 0 for a name under 3 characters.
+        // without one, and an unnamed 0 for a name under 3 characters.
         long s_zoneEast = 0;                             // seconds east of UTC
         char s_zoneName[8] = "GMT";
 
-        // The offset for a time with that tm_isdst (0 for -1, and for 1: newlib's daylight saving
-        // rule, unset)
+        // The offset for a time with this tm_isdst (0 for -1, and for 1: no daylight saving rule)
         inline long zoneEast(int isdst) {
             return isdst == 0 ? s_zoneEast : 0;
         }
@@ -357,14 +356,15 @@ namespace ult {
                     if (!fits()) return 0;
                     break;
                 }
-                case 's':
+                case 's': {
                     // seconds since the epoch, the zone's offset taken out
+                    const long long days = ((long long)t->tm_year - 69) / 4 - (t->tm_year - 1) / 100 +
+                                           (t->tm_year + 299) / 400 + (t->tm_year - 70) * 365 + t->tm_yday;
                     len = putInt(&s[count], maxsize - count,
-                                 (((((long long)t->tm_year - 69) / 4 - (t->tm_year - 1) / 100 + (t->tm_year + 299) / 400 +
-                                    (t->tm_year - 70) * 365 + t->tm_yday) * 24 + t->tm_hour) * 60 + t->tm_min) * 60 + t->tm_sec -
-                                 zoneEast(t->tm_isdst), 1);
+                                 ((days * 24 + t->tm_hour) * 60 + t->tm_min) * 60 + t->tm_sec - zoneEast(t->tm_isdst), 1);
                     if (!fits()) return 0;
                     break;
+                }
                 case 'S':
                     len = putInt(&s[count], maxsize - count, t->tm_sec, 2);
                     if (!fits()) return 0;
@@ -453,9 +453,7 @@ namespace ult {
                     }
                     break;
                 case 'Z':
-                    if (t->tm_isdst >= 0) {                          // (one name: no daylight saving part)
-                        if (!copy(s_zoneName)) return 0;
-                    }
+                    if (t->tm_isdst >= 0 && !copy(s_zoneName)) return 0;   // (one name: no daylight saving part)
                     break;
                 case '%':
                     if (count < maxsize - 1) s[count++] = '%';
