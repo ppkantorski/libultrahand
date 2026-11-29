@@ -1670,15 +1670,29 @@ namespace ult::glass {
             return true;
         }
 
-        // Pid of the running application (game), 0 if none.
-        inline u64 applicationPid() {
-            u64 pid = 0;
+        // One question to pm:dmnt (opened for it if it isn't): the running application's (game's) pid, a
+        // program's pid (arg: its program id), or a plain process handle (arg: the pid; Atmosphere's
+        // extension, AtmosphereGetProcessInfo). 0 (INVALID_HANDLE) if none, or it can't be had.
+        enum class Pm : u8 { AppPid, Pid, Handle };
+        [[gnu::noinline]] inline u64 pmAsk(Pm what, u64 arg) {
             const bool pmUp = serviceIsActive(pmdmntGetServiceSession());
             if (!pmUp && R_FAILED(pmdmntInitialize())) return 0;
-            if (R_FAILED(pmdmntGetApplicationProcessId(&pid))) pid = 0;
+            u64 v = 0;
+            Result rc;
+            if (what == Pm::AppPid) rc = pmdmntGetApplicationProcessId(&v);
+            else if (what == Pm::Pid) rc = pmdmntGetProcessId(&v, arg);
+            else {
+                struct { u64 location[2]; u64 overrideStatus[2]; } out;
+                Handle h = INVALID_HANDLE;
+                rc = request(pmdmntGetServiceSession(), 65000, &arg, sizeof(arg), &out, sizeof(out), nullptr, 0, &h);
+                v = h;
+            }
+
             if (!pmUp) pmdmntExit();
-            return pid;
+            return R_SUCCEEDED(rc) ? v : 0;
         }
+
+        inline u64 applicationPid() { return pmAsk(Pm::AppPid, 0); }   // 0 if no game
 
         // Is the running game in focus? Same method as sys-tune: pm:dmnt only knows the process
         // exists (HOME suspends it but it stays the application), so the play-event log
@@ -1819,21 +1833,9 @@ namespace ult::glass {
             for (u32 i = 0; i < 4; ++i) s_cacheAddr[i] = ff.addr[i];
         }
 
-        // A plain process handle (Atmosphere's pm:dmnt extension, AtmosphereGetProcessInfo): looks
-        // at a process without attaching to it as a debugger. INVALID_HANDLE if it can't be had.
-        inline Handle processHandle(u64 pid) {
-            const bool pmUp = serviceIsActive(pmdmntGetServiceSession());
-
-            if (!pmUp && R_FAILED(pmdmntInitialize())) return INVALID_HANDLE;
-
-            struct { u64 location[2]; u64 overrideStatus[2]; } out;
-            Handle h = INVALID_HANDLE;
-            const Result rc = request(pmdmntGetServiceSession(), 65000, &pid, sizeof(pid), &out, sizeof(out), nullptr, 0, &h);
-
-            if (!pmUp) pmdmntExit();
-
-            return R_SUCCEEDED(rc) ? h : INVALID_HANDLE;
-        }
+        // A plain process handle: looks at a process without attaching to it as a debugger.
+        // INVALID_HANDLE if it can't be had.
+        inline Handle processHandle(u64 pid) { return (Handle)pmAsk(Pm::Handle, pid); }
 
         // A process's state through a plain process handle: ProcessState_*, or -1 if it can't be
         // had. Says whether a debugger is attached without attaching one.
@@ -1923,17 +1925,14 @@ namespace ult::glass {
             return one;
         }
 
-        inline bool attach() {
+        // Out of line, like discover() and stripDiffTotal(): inlined into workerMain() they made it bigger
+        [[gnu::noinline]] inline bool attach() {
             if (s_discover) return false;                  // attached and searching (discover())
             if (ult::nowNs() < s_launchHoldUntilNs) return false;
             s_heldNoGlass = 0;
             const u64 tAttach = ult::nowNs();
-            u64 pid = 0;
-            const bool pmUp = serviceIsActive(pmdmntGetServiceSession());
-            if (!pmUp && R_FAILED(pmdmntInitialize())) return false;
-            const Result prc = pmdmntGetApplicationProcessId(&pid);
-            if (!pmUp) pmdmntExit();
-            if (R_FAILED(prc) || pid == 0 || (pid == s_failedPid && ult::nowNs() < s_failedUntilNs)) return false;
+            const u64 pid = applicationPid();
+            if (pid == 0 || (pid == s_failedPid && ult::nowNs() < s_failedUntilNs)) return false;
 
             // The VIC first: once it has found the game's buffer it copies what the display shows, with
             // no debugger on the game and a fraction of the work (about 1% of a core, against up to 65%
@@ -2364,14 +2363,7 @@ namespace ult::glass {
         inline bool uiAllowed(u64 now) { return !s_uiRefused && now >= s_uiBlockedUntilNs; }
         inline void blockUi(u64 now) { s_uiBlockedUntilNs = now + 3'000'000'000ULL; }
 
-        inline u64 viPid() {                        // 0 if it can't be had
-            u64 pid = 0;
-            const bool pmUp = serviceIsActive(pmdmntGetServiceSession());
-            if (!pmUp && R_FAILED(pmdmntInitialize())) return 0;
-            if (R_FAILED(pmdmntGetProcessId(&pid, kViProgramId))) pid = 0;
-            if (!pmUp) pmdmntExit();
-            return pid;
-        }
+        inline u64 viPid() { return pmAsk(Pm::Pid, kViProgramId); }   // 0 if it can't be had
 
         inline bool attachUi() {
             if (s_discover || !s_band) return false;
@@ -2477,8 +2469,8 @@ namespace ult::glass {
         // each known layout is scored against the capture at the positions those GOBs would
         // have on screen. Display buffers hold the last few frames, so they match and nothing
         // else in memory does. The result is used like a normal attach and verified the same way.
-        // Returns true once the layout is set and s_attached is on.
-        inline bool discover(const u8* small) {
+        // Returns true once the layout is set and s_attached is on. (Out of line: see attach().)
+        [[gnu::noinline]] inline bool discover(const u8* small) {
             Handle h;
             {
                 std::lock_guard<std::mutex> lk(s_dbgMtx);
@@ -2899,7 +2891,7 @@ namespace ult::glass {
             s_slots = nSlots;
 
             for (u32 i = 0; i < 4; ++i) s_slotAddr[i] = i < nSlots ? addrs[i] : 0;
-            
+
             s_contentW = hy.cw;
             s_contentH = hy.ch;
             s_exactContent = true;
@@ -3614,6 +3606,14 @@ namespace ult::glass {
         inline u64  s_lastCopyAddr = 0;          // ... and the scene buffer it read
         inline bool s_timedOut = false;          // copies stopped after failures: the VIC may still write the block
         inline bool s_passDone = false;          // a whole pass over the ids found nothing: wait for a change
+
+        // A game that rebuilds its graphics in its own process (Super Mario 3D All-Stars starting Galaxy)
+        // frees buffers and makes new ones as it goes. A pin at that moment made nvservices abort
+        // (2162-0002, the whole console down). So after the scene moves to another layout nothing is
+        // pinned for kSettleNs, and the game's buffers we hold go once the scene has left them.
+        inline constexpr u64 kSettleNs = 1'000'000'000ULL;
+        inline u64  s_changeNs = 0;              // the scene's last layout change (0: none this showing)
+        inline u64  s_awayNs = 0;                // the scene left our buffers (0: it's in one)
         inline bool s_stopped = true;            // hidden() ran and no step since
         inline int  inKept(u64 addr);            // (with the search below)
         inline bool inVi(int k);
@@ -3658,7 +3658,7 @@ namespace ult::glass {
         inline void nvsClose(u32& fd) {
             if (fd == ~0u) return;
             u32 error = 0;
-            serviceDispatchInOut(&s_srv, 2, fd, error);
+            request(&s_srv, 2, &fd, sizeof(fd), &error, sizeof(error));   // (request: one copy of the IPC code)
             fd = ~0u;
         }
 
@@ -4653,6 +4653,13 @@ namespace ult::glass {
         // addresses seen (all gaps a multiple of it), 0 while unknown.
         inline void noteAddr(u64 a) {
             if (a == s_addrs[0]) return;
+
+            // Another layout: more than 8 slots from every recent address, or off the slots' spacing (below)
+            const u64 oldS = s_slotBytes;
+            bool far = oldS != 0;
+            for (u64 e : s_addrs)
+                if (e && (e > a ? e - a : a - e) <= 8 * oldS) far = false;
+            if (far) memset(s_addrs, 0, sizeof(s_addrs));   // (its slots measured afresh)
             u32 j = 0;
             while (j < 3 && s_addrs[j] != a) ++j;
             for (; j; --j) s_addrs[j] = s_addrs[j - 1];
@@ -4681,6 +4688,14 @@ namespace ult::glass {
                 restartWalk();
                 for (Seen& v : s_seen) v = {};
             }
+
+            if (far || (oldS && g != oldS)) {
+                s_changeNs = ult::nowNs();
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                GLASS_LOG("vic: the scene moved to another layout (0x%lx) -> nothing pinned for %lu ms",
+                          (unsigned long)a, (unsigned long)(kSettleNs / 1'000'000ULL));
+            #endif
+            }
         }
 
         // An id is a candidate when its size fits the scene's slots. It is pinned in our channel: the
@@ -4692,8 +4707,13 @@ namespace ult::glass {
 
             // Pinned before and not the scene: only again when the scene is now inside it (another slot
             // of the same buffer, or of a swapchain made of one buffer per slot)
-            for (const Seen& v : s_seen)
-                if (v.id == id && !(addr >= v.iova && addr - v.iova < v.size)) return false;
+            Seen* e = nullptr;                           // (its entry, kept below with this try's address)
+            for (Seen& v : s_seen)
+                if (v.id == id) {
+                    if (!(addr >= v.iova && addr - v.iova < v.size)) return false;
+                    e = &v;
+                    break;
+                }
             u32 h = 0, size = 0, heap = 0;
             if (R_FAILED(fromId(id, h))) return false;
             ++s_tried;
@@ -4757,22 +4777,19 @@ namespace ult::glass {
             }
         #endif
 
-            // (a retried one keeps its entry, with the address it got this time)
-            Seen* e = nullptr;
-            for (Seen& v : s_seen)
-                if (v.id == id) {
-                    e = &v;
-                    break;
-                }
-            if (!e) e = &s_seen[s_seenNext++ & 63];
+            if (!e) e = &s_seen[s_seenNext++ & 63];     // (a retried one keeps its entry)
             *e = { id, pinned ? iova : ~0u, size };
             unpin(h, iova, pinned);
             return false;
         }
 
-        inline void releaseKept() {
+        // Lets go of the buffers we hold; gameOnly: not vi's shared buffer (made at boot and kept)
+        [[gnu::noinline]] inline void releaseKept(bool gameOnly = false) {
             for (Pin& k : s_kept)
-                if (k.handle) {
+                if (k.handle && !(gameOnly && k.size == kViRegionBytes)) {
+                #if USING_LIVE_LOGGING_DIRECTIVE
+                    if (gameOnly) GLASS_LOG("vic: the scene left id %u -> let go of it", k.id);
+                #endif
                     unpin(k.handle, k.iova);
                     k = {};
                 }
@@ -4805,11 +4822,14 @@ namespace ult::glass {
 
             // Looking for a game: vi's buffer on screen for a moment (a HOME transition) says nothing about
             // the game's slots (taken for them, it restarted the search at every flip)
-            if (!s_viOnly && inVi(inKept(sc.addr))) return;
-            noteAddr(sc.addr);
+            const int k = inKept(sc.addr);
+            if (!s_viOnly) {
+                if (inVi(k)) return;
+                noteAddr(sc.addr);                       // (vi's buffer: the size rule, see s_viOnly)
+            }
+
             if (s_skipTop && sc.addr != s_skipAddr[0] && sc.addr != s_skipAddr[1] && sc.addr != s_skipAddr[2] &&
                 sc.addr != s_skipAddr[3]) s_skipTop = 0;     // (not the saved scene)
-            const int k = inKept(sc.addr);
             if (k >= 0) {
             #if USING_LIVE_LOGGING_DIRECTIVE
                 static u32 s_onLogs = 0;                // (a few: each line is an SD write in the copy loop)
@@ -4820,7 +4840,18 @@ namespace ult::glass {
                 }
             #endif
                 s_lastAddr = sc.addr;
+                s_awayNs = 0;
                 return;
+            }
+
+            // Not in our buffers: the game's go at once after a layout change, else after kSettleNs (a slot
+            // not found yet comes back sooner), and nothing is pinned while the layout has just changed.
+            // (No game in front: vi's size rule instead.)
+            if (!s_viOnly) {
+                if (!s_awayNs) s_awayNs = now;
+                const bool changing = now - s_changeNs < kSettleNs;   // (0: long ago)
+                if (changing || now - s_awayNs >= kSettleNs) releaseKept(true);   // (no copy queued: see the top)
+                if (changing) return;
             }
 
             if (sc.addr != s_lastAddr) {
@@ -4922,6 +4953,7 @@ namespace ult::glass {
                 s_lastAddr = ~0ull;
                 s_lastCopyNs = 0;                        // (no "copied a moment ago" hold for what comes next)
                 s_passDone = false;                      // the next showing searches again, hints first
+                s_changeNs = s_awayNs = 0;
                 for (Seen& v : s_seen) v = {};
             }
             // Every call until it works: a copy still in the VIC keeps reading them
@@ -4961,8 +4993,8 @@ namespace ult::glass {
         }
     } // namespace vic
 
-    // n: the strip's bytes (stripBytes).
-    inline u32 stripDiffTotal(const Strip& a, const Strip& b, u32 n) {
+    // n: the strip's bytes (stripBytes). (Out of line: see attach().)
+    [[gnu::noinline]] inline u32 stripDiffTotal(const Strip& a, const Strip& b, u32 n) {
         u32 diff = 0;
         for (u32 i = 0; i < n; ++i) {
             const s32 d = (s32)a.rgb[i] - (s32)b.rgb[i];
@@ -5303,7 +5335,7 @@ namespace ult::glass {
             hiddenSinceNs = 0;
             wantVic();
             vic::step();                               // finds the scene's buffer for the VIC copy
-            
+
             {   // HOME pressed (also just before this showing opened): for ~2.5 s, check what's
                 // on screen every ~150 ms once the game stops drawing. The HOME animation can
                 // still show the game's last frame at the first check.
