@@ -31,6 +31,10 @@
 #include <new>
 #include <sys/stat.h>
 #include <arm_neon.h>
+#include <malloc.h>
+
+extern "C" char* fake_heap_start;   // the heap's bounds (libnx)
+extern "C" char* fake_heap_end;
 
 /*
  * How it works
@@ -864,9 +868,27 @@ namespace ult::glass {
     // The columns of s_small holding the last picture: all of them after a capture, the copied
     // ones after a VIC copy (vic::grab). Worker thread only.
     inline u32 s_smallC0 = 0, s_smallC1 = kSrcW;
+#if ULT_GLASS_REGIONS
+    // And its rows (a VIC band copy holds 45 of the 90): a region's cells and its blur margin, else all
+    inline u32 s_smallR0 = 0, s_smallR1 = kSrcH;
+    inline void keyRows(u32 key, u32& r0, u32& r1) {
+        r0 = 0;
+        r1 = kSrcH;
+        if (!isRegion(key)) return;
+        const Geo g = geoOf(key);
+        const s32 m = (s32)regionMargin(), y0 = (s32)(g.y / kScale) - m, y1 = y0 + (s32)g.h + 2 * m;
+        r0 = (u32)(y0 < 0 ? 0 : y0);
+        r1 = (u32)(y1 > (s32)kSrcH ? (s32)kSrcH : (y1 <= (s32)r0 ? (s32)r0 + 1 : y1));
+    }
+#endif
     inline bool smallCovers(u32 key) {
         u32 c0, c1;
         keyCells(key, c0, c1);
+    #if ULT_GLASS_REGIONS
+        u32 r0, r1;
+        keyRows(key, r0, r1);
+        if (r0 < s_smallR0 || r1 > s_smallR1) return false;
+    #endif
         return c0 >= s_smallC0 && c1 <= s_smallC1;
     }
 
@@ -889,6 +911,10 @@ namespace ult::glass {
         if (!s_decoder.decode(jpegBuf, size, s_small, sizeof(s_small), w, h)) return false;
         s_smallC0 = 0;
         s_smallC1 = kSrcW;
+    #if ULT_GLASS_REGIONS
+        s_smallR0 = 0;
+        s_smallR1 = kSrcH;
+    #endif
         return w == kSrcW && h == kSrcH;
     }
 
@@ -1101,7 +1127,12 @@ namespace ult::glass {
     //     never held
     //   - anything unexpected: detach and fall back to the capture service
     // ===========================================================================
-    namespace vic { inline bool sceneReady(); inline bool mayFind(); inline void findNow(); }   // (below the live reader)
+    namespace vic {   // (below the live reader)
+        inline bool sceneReady();
+        inline bool mayFind();
+        inline void findNow();
+        inline void notVi();
+    }
 
     namespace live {
         inline constexpr u64 kSlot720  = 3932160ull;   // 1280x768 RGBA8, 16-GOB blocks
@@ -1121,92 +1152,22 @@ namespace ult::glass {
         inline Handle      s_dbg = INVALID_HANDLE;
         inline std::mutex  s_dbgMtx;
 
-        // A game can only have one debugger. When another one already holds it (Atmosphere's
-        // cheat engine, opened by a cheat manager such as EdiZon or by a cheat file for the game),
-        // the game is read through the cheat engine instead: s_dbg stays empty and reads go
-        // through dmnt:cht. Only queries and reads are used, so cheats keep working untouched.
-        inline bool        s_viaCht = false;
+        // A game can only have one debugger. One held by another (Atmosphere's cheat engine, Switch
+        // Frame Tap, a debugger) is read by the VIC, as is any game once its buffer is found.
         inline bool        s_vicWait = false;     // held by another debugger: captures while the VIC searches
-        inline Service     s_cht = {};             // dmnt:cht session, open while s_viaCht
-        // The game in front is held by another debugger and gets no glass (normal background,
-        // nothing read or captured; the 1 s re-attach notices when it lets go):
-        //   1  the cheat engine, with "With Cheats" off
-        //   2  something else (Switch Frame Tap streaming, a debugger): screenshots instead would
-        //      be 1-2 fps glass, and each one briefly stalls the system (and that stream)
+        inline bool        s_frontByFocus = false; // attach found the game in front (the worker thought HOME): the VIC reads it
+        // The game in front is held by another debugger and the VIC can't read it (no display
+        // controller, or a whole search found nothing): no glass (normal background, nothing read or
+        // captured; the 1 s re-attach notices when it lets go). Screenshots instead would be 1-2 fps
+        // glass, and each one briefly stalls the system (and a Switch Frame Tap stream). 2: the game
+        // (3, vi, is s_heldKind's).
         inline u8          s_heldNoGlass = 0;
         // Same for vi at HOME / in applets (Switch Frame Tap streaming the HOME menu holds it):
         // normal background until the game is back in front or the next showing.
         inline bool        s_uiHeld = false;
 
-        // smGetService waits for a service that isn't registered, so check that dmnt:cht exists
-        // first (the same check cheat managers use: registering the name only works if it's free).
-        inline bool chtServiceExists() {
-            static s8 s_exists = -1;
-            if (s_exists < 0) {
-                Handle port = INVALID_HANDLE;
-                const SmServiceName name = smEncodeName("dmnt:cht");
-                if (R_SUCCEEDED(smRegisterService(&port, name, false, 1))) {
-                    svcCloseHandle(port);
-                    smUnregisterService(name);
-                    s_exists = 0;
-                } else s_exists = 1;
-            }
-
-            return s_exists == 1;
-        }
-
-        // Is the cheat engine attached to this game? (s_cht open)
-        inline bool chtHasGame(u64 pid) {
-            u8 has = 0;
-            struct { u64 pid, titleId, extents[8]; u8 buildId[0x20]; } meta = {};   // DmntCheatProcessMetadata
-            static_assert(sizeof(meta) == 0x70);
-            return R_SUCCEEDED(request(&s_cht, 65000, nullptr, 0, &has, sizeof(has))) && (has & 1) &&     // HasCheatProcess
-                   R_SUCCEEDED(request(&s_cht, 65002, nullptr, 0, &meta, sizeof(meta))) && meta.pid == pid; // GetCheatProcessMetadata
-        }
-
-        // Closes dmnt:cht (one copy of serviceClose for every place that does)
-        [[gnu::noinline]] inline void chtDrop() {
-            serviceClose(&s_cht);
-            s_viaCht = false;
-        }
-
-        // Opens dmnt:cht if the cheat engine holds this game. Worker thread, not attached.
-        inline bool chtOpen(u64 pid) {
-            if (!chtServiceExists() || R_FAILED(smGetService(&s_cht, "dmnt:cht"))) return false;
-            if (chtHasGame(pid)) return true;
-            chtDrop();
-            return false;
-        }
-
-        inline void chtClose() {                    // attach failed: let go of dmnt:cht again
-            if (!s_viaCht) return;
-            std::lock_guard<std::mutex> lk(s_dbgMtx);
-            chtDrop();
-        }
-
-    #if USING_LIVE_LOGGING_DIRECTIVE
-        inline u32 s_chtReads = 0;                  // glass log: reads through the cheat engine and their cost
-        inline u64 s_chtReadNs = 0, s_chtReadMaxNs = 0;
-    #endif
-
-        inline Result chtRead(void* dst, u64 addr, u64 size) {   // ReadCheatProcessMemory
-        #if USING_LIVE_LOGGING_DIRECTIVE
-            const u64 t0 = armGetSystemTick();
-        #endif
-            const struct { u64 address, size; } in = { addr, size };
-            const Result rc = request(&s_cht, 65102, &in, sizeof(in), nullptr, 0, dst, size);
-        #if USING_LIVE_LOGGING_DIRECTIVE
-            const u64 ns = armTicksToNs(armGetSystemTick() - t0);
-            ++s_chtReads;
-            s_chtReadNs += ns;
-            if (ns > s_chtReadMaxNs) s_chtReadMaxNs = ns;
-        #endif
-            return rc;
-        }
-
-        // Memory layout of the game: through our debug handle, or the cheat engine's (h empty).
+        // Memory layout of the game, through our debug handle
         inline Result queryMem(MemoryInfo* mi, Handle h, u64 addr) {
-            if (h == INVALID_HANDLE && s_viaCht) return request(&s_cht, 65104, &addr, sizeof(addr), mi, sizeof(*mi));   // QueryCheatProcessMemory
             u32 pi = 0;
             return svcQueryDebugProcessMemory(mi, &pi, h, addr);
         }
@@ -1427,6 +1388,8 @@ namespace ult::glass {
         inline u64 s_statPollNs = 0;
         inline u64 s_statBusyNs = 0, s_statStartNs = 0, s_statSampleNs = 0;   // sample: averaging, per strip read
         inline u32 s_statSamples = 0;
+        inline u32 s_statGaps = 0;               // gaps over 20 ms between published glass frames (pace)
+        inline u64 s_statGapMaxNs = 0, s_statPubNs = 0;
 
         // Lines go into a memory buffer. The SD card is only written from a background
         // thread (the worker logs every few seconds), at overlay exit (flushLog) or when the
@@ -1435,7 +1398,14 @@ namespace ult::glass {
         static char s_logBuf[16 * 1024];
         static u32  s_logLen = 0;
         static bool s_logOpened = false;     // first write of this process done ("overlay started")
+
+        // While the VIC copies, background lines wait in the buffer: one SD write takes 10-15 ms,
+        // a stall in the glass. Written 5 s after the first one held, once the copies stop (next
+        // line) or at exit.
+        inline std::atomic<u64> s_logHoldUntilNs{0};   // set by each VIC copy
+        static u64 s_logHeldNs = 0;                    // first line held, 0: none
         static void flushLocked() {
+            s_logHeldNs = 0;
             if (s_logLen == 0 && s_logOpened) return;
 
             // Appends across overlay processes (closing the overlay can end the process, so one
@@ -1490,8 +1460,16 @@ namespace ult::glass {
 
             ++s_logLines;
 
-            // Background threads write it out right away; the render thread leaves it to them.
-            if (threadGetCurHandle() != envGetMainThreadHandle()) flushLocked();
+            // Background threads write it out right away (held while the VIC copies); the render
+            // thread leaves it to them.
+            if (threadGetCurHandle() != envGetMainThreadHandle()) {
+                const u64 now = ult::nowNs();
+                if (now < s_logHoldUntilNs.load(std::memory_order_relaxed)) {
+                    if (!s_logHeldNs) s_logHeldNs = now;
+                    if (now - s_logHeldNs < 5'000'000'000ULL) return;
+                }
+                flushLocked();
+            }
         }
 #endif
 
@@ -1502,13 +1480,6 @@ namespace ult::glass {
                 s_dbg = INVALID_HANDLE;
             #if USING_LIVE_LOGGING_DIRECTIVE
                 GLASS_LOG("detach: %s", why);
-            #endif
-            }
-
-            if (s_viaCht) {
-                chtDrop();
-            #if USING_LIVE_LOGGING_DIRECTIVE
-                GLASS_LOG("detach (cheat engine): %s", why);
             #endif
             }
 
@@ -1586,7 +1557,6 @@ namespace ult::glass {
         }
 
         inline void ensurePump() {
-            if (s_viaCht) return;      // the cheat engine answers the game's debug events itself
             if (s_pumpStarted) {   // just attached: wake it
                 ueventSignal(&s_pumpWake);
                 return;
@@ -1616,7 +1586,6 @@ namespace ult::glass {
 
         inline Result read(void* dst, u64 addr, u64 size) {
             std::lock_guard<std::mutex> lk(s_dbgMtx);
-            if (s_viaCht) return chtRead(dst, addr, size);
             if (s_dbg == INVALID_HANDLE) return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
             return svcReadDebugProcessMemory(dst, s_dbg, addr, size);
         }
@@ -1911,12 +1880,7 @@ namespace ult::glass {
             return found;
         }
 
-        // captureStrip's per-tile-row cache (cheat engine, see there): filled at all, and which
-        // halves hold an untorn read
-        inline bool s_hcacheValid = false, s_halfOk[2] = {};
-
         inline void resetTracking() {
-            s_hcacheValid = false;
             s_seq = 0;
             for (auto& v : s_sig) v = 0;
             for (auto& v : s_changeSeq) v = 0;
@@ -1971,12 +1935,35 @@ namespace ult::glass {
             if (!pmUp) pmdmntExit();
             if (R_FAILED(prc) || pid == 0 || (pid == s_failedPid && ult::nowNs() < s_failedUntilNs)) return false;
 
+            // The VIC first: once it has found the game's buffer it copies what the display shows, with
+            // no debugger on the game and a fraction of the work (about 1% of a core, against up to 65%
+            // for reading a 1080p game here). Until then the game is read live, or captured if another
+            // debugger holds it, while the search runs alongside. Only with the game in front: at HOME
+            // the display shows vi's buffer, which the VIC must not pin. "Not in front" can be stale
+            // (opened just as the game came back from HOME): the focus log is read again on each try.
+            bool front = s_gameInFront.load(std::memory_order_acquire);
+            if (!front) front = appInFocus(pid) == 1;
+            if (front) {
+                vic::notVi();                              // (any of the game's buffers)
+                vic::findNow();
+            }
+            if (front && vic::sceneReady()) {
+                s_vicWait = false;
+                if (!s_gameInFront.load(std::memory_order_acquire)) s_frontByFocus = true;
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                static u64 s_loggedVicPid = 0;
+                if (s_loggedVicPid != pid) GLASS_LOG("pid %lu: the VIC reads the screen", (unsigned long)pid);
+                s_loggedVicPid = pid;
+            #endif
+                return false;
+            }
+
             // Only attach once the game has display buffers, i.e. has shown its first picture.
             // Before that there is nothing to read, and a debugger arriving in the first moments
             // (the system holds the game briefly at launch) can hang or crash it at its first
-            // loading screen. A game whose buffers aren't shared with the display yet can't be
-            // checked this way: it is left alone until screenshots of it work again, or for its
-            // first 45 s.
+            // loading screen, or in its loader (nnrtld). None yet: never attached, whatever its age (a
+            // game that has shown a frame has them; the VIC and captures cover the wait). Can't be
+            // checked: left alone until screenshots of it work again, or for its first 45 s.
             // A new application process seen while this overlay runs (a game started, or one started
             // another of its programs: Super Mario 3D All-Stars launching Galaxy is a new process whose
             // play events are the collection's, launched minutes ago): its age counts from when it was
@@ -1988,6 +1975,15 @@ namespace ult::glass {
                 s_seenPid = pid;
             }
             const int ready = hasDisplayBuffers(pid);
+            if (ready == 0) {
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                static u64 s_loggedNonePid = 0;
+                if (s_loggedNonePid != pid)
+                    GLASS_LOG("pid %lu has no display buffers yet: not attaching", (unsigned long)pid);
+                s_loggedNonePid = pid;
+            #endif
+                return false;
+            }
             if (ready != 1) {
                 s64 ageS = -1;
                 appInFocus(pid, &ageS);
@@ -2025,36 +2021,29 @@ namespace ult::glass {
             Handle h = INVALID_HANDLE;
             Result rc = s_hb ? MAKERESULT(Module_Kernel, 1) : svcDebugActiveProcess(&h, pid);   // (homebrew: as refused)
             if (R_FAILED(rc)) {
-                // Held by another debugger. The cheat engine: read the game through it (h stays
-                // empty), or no glass with "With Cheats" off. Anything else holding it (busy): no
-                // glass. Other refusals: retried every 2 s once the game is known to be up, and not
-                // again this showing before that. (h is cleared first: the svc wrapper stores
-                // whatever the register held, even when the call fails.)
+                // Not attached (h is cleared: the svc wrapper stores whatever the register held, even
+                // when the call fails). While the VIC still looks for the screen: captures meanwhile.
                 h = INVALID_HANDLE;
             #if USING_LIVE_LOGGING_DIRECTIVE
                 static u64 s_loggedHeldPid = 0;            // (each case logged once per game)
             #endif
-                s_vicWait = false;
-                // "With Cheats" on: the VIC copies what the display shows (no debugger, no cheat engine, cheats
-                // untouched). Looked up first, since the ids that held it before usually find it at once, so an
-                // opening starts on the VIC instead of a second of captures. Off: no glass.
-                if (ult::glassWithCheats) vic::findNow();
-                if (ult::glassWithCheats && vic::sceneReady()) {
-                #if USING_LIVE_LOGGING_DIRECTIVE
-                    if (s_loggedHeldPid != pid) GLASS_LOG("attach pid %lu: held by another debugger -> the VIC reads the screen", (unsigned long)pid);
-                    s_loggedHeldPid = pid;
-                #endif
-                    return false;
+                // No glass (wallpaper) only once it's certain: the game in front on two tries 1 s apart
+                // with the VIC's search over. Around a HOME press the focus log and the HOME check can
+                // both be wrong for a moment; captures meanwhile.
+                static u32 s_busySession = ~0u;
+                static u8 s_busyTries = 0;
+                const u32 ses = s_session.load(std::memory_order_acquire);
+                if (ses != s_busySession || !front || vic::mayFind()) {
+                    s_busySession = ses;
+                    s_busyTries = 0;
                 }
-
-                // Still looking for the scene's buffer: captures meanwhile. Reading through the cheat engine
-                // takes most of the worker's time and would slow the search down to a crawl; it is only
-                // used once a whole search found nothing.
-                if (ult::glassWithCheats && vic::mayFind()) {
-                    s_vicWait = true;
+                const bool sure = front && !vic::mayFind() && ++s_busyTries >= 2;
+                s_vicWait = dc::mapped() && !sure;
+                if (s_vicWait) {
                 #if USING_LIVE_LOGGING_DIRECTIVE
                     static u64 s_loggedWaitPid = 0;
-                    if (s_loggedWaitPid != pid) GLASS_LOG("attach pid %lu: held by another debugger -> captures while the VIC looks for the screen", (unsigned long)pid);
+                    if (s_loggedWaitPid != pid) GLASS_LOG("attach pid %lu: %s -> captures while the VIC looks for the screen",
+                                                          (unsigned long)pid, s_hb ? "homebrew" : "held by another debugger");
                     s_loggedWaitPid = pid;
                 #endif
                     return false;
@@ -2070,37 +2059,25 @@ namespace ult::glass {
                     return false;
                 }
 
-                if (chtOpen(pid)) {
-                    if (!ult::glassWithCheats) {
-                        chtDrop();
-                    #if USING_LIVE_LOGGING_DIRECTIVE
-                        if (s_loggedHeldPid != pid) GLASS_LOG("attach pid %lu: held by the cheat engine, With Cheats off -> no glass", (unsigned long)pid);
-                        s_loggedHeldPid = pid;
-                    #endif
-                        s_heldNoGlass = 1;
-                        return false;
-                    }
-
-                    std::lock_guard<std::mutex> lk(s_dbgMtx);
-                    s_viaCht = true;
+                if (R_MODULE(rc) == Module_Kernel && R_DESCRIPTION(rc) == 122) {   // busy: already debugged
+                    // Held by another debugger (the cheat engine, Switch Frame Tap...) and the VIC can't
+                    // read it: no glass (screenshots would be 1-2 fps and stall the system each time)
                 #if USING_LIVE_LOGGING_DIRECTIVE
-                    GLASS_LOG("attach pid %lu: held by the cheat engine -> reading through it", (unsigned long)pid);
-                #endif
-                } else if (R_MODULE(rc) == Module_Kernel && R_DESCRIPTION(rc) == 122) {   // busy: already debugged
-                #if USING_LIVE_LOGGING_DIRECTIVE
-                    if (s_loggedHeldPid != pid) GLASS_LOG("attach pid %lu: held by another debugger (Switch Frame Tap?) -> no glass", (unsigned long)pid);
+                    if (s_loggedHeldPid != pid) GLASS_LOG("attach pid %lu: held by another debugger, no VIC -> no glass", (unsigned long)pid);
                     s_loggedHeldPid = pid;
                 #endif
                     s_heldNoGlass = 2;
                     return false;
-                } else {
-                #if USING_LIVE_LOGGING_DIRECTIVE
-                    if (pid != s_failedPid) GLASS_LOG("attach pid %lu refused rc=0x%x", (unsigned long)pid, rc);
-                #endif
-                    s_failedPid = pid;
-                    s_failedUntilNs = ready == 1 ? ult::nowNs() + 2'000'000'000ULL : ~0ull;
-                    return false;
                 }
+
+                // Other refusals: retried every 2 s once the game is known to be up, and not again this
+                // showing before that
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                if (pid != s_failedPid) GLASS_LOG("attach pid %lu refused rc=0x%x", (unsigned long)pid, rc);
+            #endif
+                s_failedPid = pid;
+                s_failedUntilNs = ready == 1 ? ult::nowNs() + 2'000'000'000ULL : ~0ull;
+                return false;
             }
 
             if (h != INVALID_HANDLE) continueEvents(h, false, kWorkerCore, kWorkerMask);  // attach events: let the game run on
@@ -2281,7 +2258,6 @@ namespace ult::glass {
                 // attached and let the worker search them by content with the next capture
                 // (discover()); the capture service is used until then.
                 if (++s_discRounds > 3 || !s_band) {
-                    chtClose();
                     if (h != INVALID_HANDLE) svcCloseHandle(h);
                 #if USING_LIVE_LOGGING_DIRECTIVE
                     GLASS_LOG("pid %lu: display buffers not found -> capture service", (unsigned long)pid);
@@ -2336,7 +2312,6 @@ namespace ult::glass {
             if (!s_band) s_band = static_cast<u8*>(malloc(kBandBufBytes));   // (reserve() normally has it)
 
             if (!s_band) {
-                chtClose();
                 if (h != INVALID_HANDLE) svcCloseHandle(h);
                 return false;
             }
@@ -2509,7 +2484,7 @@ namespace ult::glass {
                 std::lock_guard<std::mutex> lk(s_dbgMtx);
                 h = s_dbg;
             }
-            if ((h == INVALID_HANDLE && !s_viaCht) || !s_band) {
+            if (h == INVALID_HANDLE || !s_band) {
                 s_discover = false;
                 return false;
             }
@@ -2986,13 +2961,8 @@ namespace ult::glass {
             return h;
         }
 
-        // Bands the frame tracker samples. Directly: one GOB from every band. Through the cheat
-        // engine every read is a request (~0.5-1.5 ms each, whatever its size), so only the middle
-        // band is sampled there, a whole 8 KB block (16 x 128 px): one request per slot per poll.
-        inline bool trackBand(u32 b, u32 bandsUsed) {
-            if (!s_viaCht) return b < 16;
-            return b == bandsUsed / 2;
-        }
+        // Bands the frame tracker samples: one GOB from each of the first 16
+        inline bool trackBand(u32 b) { return b < 16; }
 
         inline bool trackSlots(u32 stripBlock) {
             dcPoll();
@@ -3009,12 +2979,12 @@ namespace ult::glass {
             for (u32 sl = 0; sl < n; ++sl) {
                 u64 h = 1469598103934665603ull;
                 for (u32 b = 0; b < bandsUsed && b < 16; ++b) {
-                    if (!trackBand(b, bandsUsed)) continue;
+                    if (!trackBand(b)) continue;
 
                     // vary the GOB inside the block per band so we don't sample the same rows
                     const u32 gobIdx = (b * 5 + 7) & 15;
                     const u64 a = s_slotAddr[sl] + (u64)b * s_bandBytes + (u64)stripBlock * 8192u;
-                    if (s_ui || s_viaCht) {
+                    if (s_ui) {
                         u64* const blk = s_mem->blk;            // 8 KB (in Mem: worker-only)
                         if (R_FAILED(read(blk, a, 8192))) return false;
                         h = hashWords(h, blk, 8192 / 8);
@@ -3329,34 +3299,6 @@ namespace ult::glass {
             u64 h = 1469598103934665603ull;
             u32 b = 0, rFirst = 0;
 
-            // Through the cheat engine a whole strip takes longer to read than a 60 fps game leaves
-            // its newest slot alone (~33 ms), so nearly every strip tore. There the bands are read
-            // in two halves on alternate calls and the other half comes from the call before (a
-            // frame older at most; behind the blur the seam between two whole frames doesn't show).
-            // Each tile row's resampled values (hrow) are kept in the unused end of s_band, so this
-            // takes no extra memory; without room for them the whole strip is read as before.
-            // The first read fills both halves; a half is only used once it was read untorn, and a
-            // torn half is read again before the other one.
-            const u32 cacheBytes = ((ch + 7) / 8) * W * 3 * sizeof(u16);   // one hrow per tile row
-            const bool split = s_viaCht && bandsUsed >= 2 && readBytes + cacheBytes <= kBandBufBytes;
-            u16* const hcache = split ? reinterpret_cast<u16*>(s_band + kBandBufBytes - cacheBytes) : nullptr;
-            static u32 s_hKey[5] = {};
-            static bool s_half = false;
-            const u32 key[5] = { stripX, W, cw, ch, bx0 };
-            if (split && memcmp(key, s_hKey, sizeof(key)) != 0) {
-                memcpy(s_hKey, key, sizeof(key));
-                s_hcacheValid = false;
-            }
-
-            u32 bLo = 0, bHi = bandsUsed;
-            u32 hsel = 0;                                  // half read this time (split, cache filled)
-            if (split && s_hcacheValid) {
-                hsel = !s_halfOk[0] ? 0u : !s_halfOk[1] ? 1u : (s_half ? 0u : 1u);
-                s_half = hsel == 1;
-                if (hsel == 0) bHi = bandsUsed / 2;
-                else bLo = bandsUsed / 2;
-            }
-            const bool partial = bLo != 0 || bHi != bandsUsed;
 
             // After-read check: kRecheck GOBs per band spread over the strip's width (different
             // rows per band and sample), read again once the strip is done.
@@ -3368,22 +3310,19 @@ namespace ult::glass {
                 return col * 8192u + (((band * 7u + k * 5u + 3u) & 15u) * 512u);
             };
             for (; b < bandsUsed; ++b) {
-                const bool fresh = b >= bLo && b < bHi;        // read now (else: rows from the cache)
-                if (fresh) {
-                #if USING_LIVE_LOGGING_DIRECTIVE
-                    const u64 tr0 = ult::glassLog ? armGetSystemTick() : 0;
-                #endif
-                    if (R_FAILED(read(s_band, slotBase + (u64)b * s_bandBytes + (u64)bx0 * 8192u, readBytes))) return false;
-                #if USING_LIVE_LOGGING_DIRECTIVE
-                    if (ult::glassLog) readTicks += armGetSystemTick() - tr0;
-                #endif
-                    if (b < 16)                                     // samples for the after-read check
-                        for (u32 k = 0; k < kRecheck; ++k)
-                            recheck[b][k] = hashWords(1469598103934665603ull, s_band + recheckOff(b, k), 64);
-                    if (check && b < 16 && trackBand(b, bandsUsed)) {   // the same samples as trackSlots
-                        const u8* const blk = s_band + (s_trackBlock - bx0) * 8192u;
-                        h = (s_ui || s_viaCht) ? hashWords(h, blk, 8192 / 8) : hashWords(h, blk + ((b * 5 + 7) & 15) * 512u, 64);
-                    }
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                const u64 tr0 = ult::glassLog ? armGetSystemTick() : 0;
+            #endif
+                if (R_FAILED(read(s_band, slotBase + (u64)b * s_bandBytes + (u64)bx0 * 8192u, readBytes))) return false;
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                if (ult::glassLog) readTicks += armGetSystemTick() - tr0;
+            #endif
+                if (b < 16)                                     // samples for the after-read check
+                    for (u32 k = 0; k < kRecheck; ++k)
+                        recheck[b][k] = hashWords(1469598103934665603ull, s_band + recheckOff(b, k), 64);
+                if (check && trackBand(b)) {                    // the same samples as trackSlots
+                    const u8* const blk = s_band + (s_trackBlock - bx0) * 8192u;
+                    h = s_ui ? hashWords(h, blk, 8192 / 8) : hashWords(h, blk + ((b * 5 + 7) & 15) * 512u, 64);
                 }
 
                 for (u32 g = 0; g < 16; ++g) {                  // the band's 16 tile rows
@@ -3391,29 +3330,22 @@ namespace ult::glass {
                     if (T * 8 >= ch) break;
                     while (rFirst < kStripH && rowT[rFirst][rowN[rFirst] - 1] < T) ++rFirst;
                     if (rFirst == kStripH || rowT[rFirst][0] > T) continue;   // no cell uses this row
-                    u16* const cached = split ? hcache + (size_t)T * W * 3 : nullptr;
-                    if (!fresh) {
-                        memcpy(hrow, cached, W * 3 * sizeof(u16));
-                    } else {
-                        const u8* const rowBase = s_band + g * 512u;
-                        for (u32 tc = tcLo; tc <= tcHi; ++tc)
-                            tileAvg(rowBase + (tc >> 1) * 8192u + (tc & 1) * 256u, tiles[tc]);
-                        for (u32 ox = 0; ox < W; ++ox) {
-                            u32 a0 = 0, a1 = 0, a2 = 0;
-                            for (u32 k = 0; k < colN[ox]; ++k) {
-                                const u8* t = tiles[colT[ox][k]];
-                                const u32 w = colW[ox][k];
-                                a0 += w * t[0];
-                                a1 += w * t[1];
-                                a2 += w * t[2];
-                            }
-
-                            hrow[ox][0] = (u16)a0;
-                            hrow[ox][1] = (u16)a1;
-                            hrow[ox][2] = (u16)a2;
+                    const u8* const rowBase = s_band + g * 512u;
+                    for (u32 tc = tcLo; tc <= tcHi; ++tc)
+                        tileAvg(rowBase + (tc >> 1) * 8192u + (tc & 1) * 256u, tiles[tc]);
+                    for (u32 ox = 0; ox < W; ++ox) {
+                        u32 a0 = 0, a1 = 0, a2 = 0;
+                        for (u32 k = 0; k < colN[ox]; ++k) {
+                            const u8* t = tiles[colT[ox][k]];
+                            const u32 w = colW[ox][k];
+                            a0 += w * t[0];
+                            a1 += w * t[1];
+                            a2 += w * t[2];
                         }
 
-                        if (cached) memcpy(cached, hrow, W * 3 * sizeof(u16));
+                        hrow[ox][0] = (u16)a0;
+                        hrow[ox][1] = (u16)a1;
+                        hrow[ox][2] = (u16)a2;
                     }
 
                     for (u32 r = rFirst; r < kStripH && rowT[r][0] <= T; ++r)
@@ -3436,12 +3368,11 @@ namespace ult::glass {
                 ++s_statSamples;
             }
         #endif
-            s_stripTorn = check && !partial && b == (bandsUsed < 16 ? bandsUsed : 16) && h != s_sig[slot & 3];   // (all hashed bands read)
+            s_stripTorn = check && b == (bandsUsed < 16 ? bandsUsed : 16) && h != s_sig[slot & 3];   // (all hashed bands read)
 
             // Drawn into while we read it (the check above only knows the slot as of the last
             // poll, in one column): the samples changed since, so the strip is torn.
-            for (u32 bb = bLo; !s_stripTorn && bb < bHi && bb < 16; ++bb) {
-                if (s_viaCht && bb != bLo && bb + 1 != bHi) continue;   // (a request each: first and last band read)
+            for (u32 bb = 0; !s_stripTorn && bb < bandsUsed && bb < 16; ++bb) {
                 for (u32 k = 0; k < kRecheck; ++k) {
                     u64 gob[64];
                     if (R_FAILED(read(gob, slotBase + (u64)bb * s_bandBytes + (u64)bx0 * 8192u + recheckOff(bb, k), sizeof(gob)))) return false;
@@ -3449,16 +3380,6 @@ namespace ult::glass {
                         s_stripTorn = true;
                         break;
                     }
-                }
-            }
-
-            if (split) {
-                if (!partial) {                            // first read: both halves
-                    s_hcacheValid = true;
-                    s_halfOk[0] = s_halfOk[1] = !s_stripTorn;
-                } else {
-                    s_halfOk[hsel] = !s_stripTorn;
-                    if (!s_halfOk[hsel ^ 1u]) s_stripTorn = true;   // the other half isn't good yet: not shown
                 }
             }
 
@@ -3674,14 +3595,29 @@ namespace ult::glass {
         inline u32  s_pendFence = 0;
     #if USING_LIVE_LOGGING_DIRECTIVE
         inline u64  s_pendNs = 0;
+        inline u32  s_checks = 0;                    // done-checks (syncpoint reads), for the 5 s line
     #endif
+        inline u64  s_firstNs = 800'000ULL;          // wait before a copy's first done-check (submitWait)
         inline bool s_wanted = false;            // the worker has no live frames: the search may run
+
+        // HOME and the library applets (the Album's video too) draw into vi's shared buffer: 7 slots of
+        // 1280x720 block linear, made at boot and kept. While the game isn't in front only a buffer of
+        // that size may be pinned (s_viOnly, checked before the pin): an applet's own buffers, which it
+        // can free, are never touched. Found from the hints, or once per run among the first ids.
+        inline constexpr u32 kViRegionBytes = 7u * (u32)live::kSlot720;
+        inline constexpr u32 kViScanIds = 1024;
+        inline bool s_viOnly = false;
+        inline bool s_viScanned = false;
+        inline void notVi() { s_viOnly = false; }    // (attach: the game is in front)
+        inline bool s_force = false;             // findNow (attach): a step even when not wanted (a game is read)
         inline u64  s_lastCopyNs = 0;            // last copy that worked
         inline u64  s_lastCopyAddr = 0;          // ... and the scene buffer it read
         inline bool s_timedOut = false;          // copies stopped after failures: the VIC may still write the block
         inline bool s_passDone = false;          // a whole pass over the ids found nothing: wait for a change
         inline bool s_stopped = true;            // hidden() ran and no step since
-        inline int inKept(u64 addr);             // (with the search below)
+        inline int  inKept(u64 addr);            // (with the search below)
+        inline bool inVi(int k);
+        inline bool viFront(int k, u64 addr);
 
         // ── Own nvdrv session ────────────────────────────────────────────────────
         inline Service        s_srv = {};
@@ -3944,13 +3880,16 @@ namespace ult::glass {
             if (s_skipTop) GLASS_LOG("vic: ids %u..%u were tried by the last run, skipped", s_skipTop, s_skipLow + 1);
         #endif
 
-            // Output size: 640x360 with the larger heap (not Status Monitor), else 320x180
-        #if !IS_STATUS_MONITOR_DIRECTIVE
+            // Output size: 640x360 from 8 MB (UltraGB: over 8 MB, its emulator shares the heap), if the heap
+            // has room for it at the first copy (ensureBlock), else 320x180
+        #if IS_LAUNCHER_DIRECTIVE || IS_STATUS_MONITOR_DIRECTIVE
+            if (ult::expandedMemory) {
+        #else
             if (ult::furtherExpandedMemory) {
+        #endif
                 s_outW = 640;
                 s_outH = 360;
             }
-        #endif
 
             // The channel's syncpoint (the copy's block is made on the first copy: ensureBlock)
             struct { u32 param, value; } g = { 0, ~0u };
@@ -3984,7 +3923,12 @@ namespace ult::glass {
             const u32 ahead = (4096 + rowBytes - 1) / rowBytes * rowBytes;   // 2 rows of 640, 4 of 320
             const int16x8_t shift = vdupq_n_s16(four ? -4 : -2);
             alignas(16) u16 acc[40 * 24];                // per 16 pixels across: r g b pair totals (8 each)
-            for (u32 y = 0; y < 90; ++y) {
+        #if ULT_GLASS_REGIONS
+            const u32 ny = s_outH / rows;                // (a 640x180 band: 45 cell rows)
+        #else
+            constexpr u32 ny = 90;
+        #endif
+            for (u32 y = 0; y < ny; ++y) {
                 memset(acc, 0, chunks * 48);
                 for (u32 j = 0; j < rows; ++j) {
                     const u8* p = out + (y * rows + j) * rowBytes + g0 * perG * 64;
@@ -4057,28 +4001,157 @@ namespace ult::glass {
         };
         inline constexpr u32 kCmdWords = sizeof(kCmds) / 4, kSlotWord = 15;
 
-        // The block's fixed contents, written once: the job description's fixed fields (grab() writes the
-        // scene's) and the commands
-        inline void writeFixed() {
-            u64* const c = reinterpret_cast<u64*>(s_block + kCfgOff);
+        // ── Averaging by the VIC (a game, 640x360 output) ─────────────────────────
+        // Two more jobs after the copy, in the same submit: 640x360 to 320x180, then to 160x90. At exactly
+        // 2:1 the 2 taps are each pixel pair's mean, so 160x90 holds each 4x4 block's mean (what toSmall
+        // works out, within 2 of 255). Output into the screenshot buffer (only the worker uses either).
+        // Not for vi's buffer (HOME, applets) or a 320x180 output: there the extra VIC time costs more
+        // than the CPU time it saves.
+        inline constexpr u32 kCfg2Off = 0x700, kCfg3Off = 0x1200;   // the two jobs' descriptions
+        inline constexpr u32 kHalfBytes = 0x39000;                   // 320x180 RGBA, page rounded
+        inline constexpr u32 kCellPitch = 192;                       // 160x90's rows padded to 768 bytes
+        inline constexpr u32 kCellBytes = kCellPitch * 4 * 90;
+        inline constexpr u32 kScratchBytes = kHalfBytes + ((kCellBytes + 0xFFF) & ~0xFFFu);
+        inline bool s_chain = false;             // the screenshot buffer is mapped for it
+        inline bool s_chainOn = false;           // its jobs are in the command buffer
+        inline bool s_scratchStuck = false;      // a timed-out copy may still write the screenshot buffer
+        inline u8*  s_scratch = nullptr;
+        inline u32  s_scratchHandle = 0, s_scratchIova = 0;
+        inline u32  s_cmdWords = kCmdWords;
+    #if ULT_GLASS_REGIONS
+        inline bool s_band = false;              // 640x180: half the screen's height a copy (see grab)
+    #endif
+
+        // A job description's fixed fields and output size (pitch in pixels)
+        [[gnu::noinline]] inline u64* baseCfg(u32 off, u32 outW, u32 outH, u32 outPitch) {
+            u64* const c = reinterpret_cast<u64*>(s_block + off);
             memset(c, 0, kCfgBytes);
             for (const auto& f : kFixed)
                 put(c, f[0], f[1], f[2]);
-            for (u32 i = 0; i < 8; ++i)
-                put(c, kOutDims[i], 14, (i & 1 ? s_outH : s_outW) - 1);
+            const u32 dims[8] = { outW, outH, outPitch, outH, outPitch, outH, outW, outH };
+            for (u32 i = 0; i < 8; ++i) put(c, kOutDims[i], 14, dims[i] - 1);
+            return c;
+        }
+
+        // A scale-down job description: a pitch-linear A8B8G8R8 input, all of it, to all of the output
+        inline void writeCfg(u32 off, u32 inW, u32 inH, u32 outW, u32 outH, u32 outPitch) {
+            u64* const c = baseCfg(off, outW, outH, outPitch);
+            const u32 v[11] = { 0, (inW - 1) << 16, 0, (inH - 1) << 16, 31u, 0, 0, inW - 1, inH - 1, inW - 1, inH - 1 };
+            for (u32 i = 0; i < 11; ++i) put(c, kScene[i][0], kScene[i][1], v[i]);
+        }
+
+        // The two jobs, after the copy's (over its INCR_SYNCPT): one syncpoint increment for all
+        inline constexpr u32 kChainCmds[] = {
+            kM, 0x200 >> 2, 1,
+            kM, 0x704 >> 2, (kCfgBytes / 16) << 16,
+            kM, 0x708 >> 2, 0,                           // [8] config
+            kM, 0x720 >> 2, 0,                           // [11] output
+            kM, 0x400 >> 2, 0,                           // [14] input
+            kM, 0x300 >> 2, 1u << 8,
+            kM, 0x200 >> 2, 1,
+            kM, 0x704 >> 2, (kCfgBytes / 16) << 16,
+            kM, 0x708 >> 2, 0,                           // [26] config
+            kM, 0x720 >> 2, 0,                           // [29] output
+            kM, 0x400 >> 2, 0,                           // [32] input
+            kM, 0x300 >> 2, 1u << 8,
+            (2u << 28) | 1, 1u << 8,                     // [37] | syncpoint
+        };
+
+        inline void writeChain() {
+            u32* const cmd = reinterpret_cast<u32*>(s_block + kCmdOff) + kCmdWords - 2;
+            memcpy(cmd, kChainCmds, sizeof(kChainCmds));
+            cmd[8] = (s_blockIova + kCfg2Off) >> 8;
+            cmd[11] = s_scratchIova >> 8;
+            cmd[14] = (s_blockIova + kOutOff) >> 8;
+            cmd[26] = (s_blockIova + kCfg3Off) >> 8;
+            cmd[29] = (s_scratchIova + kHalfBytes) >> 8;
+            cmd[32] = s_scratchIova >> 8;
+            cmd[37] |= s_syncpt;
+            s_cmdWords = kCmdWords - 2 + sizeof(kChainCmds) / 4;
+        }
+
+        // The screenshot buffer's page-aligned part, mapped in the channel. With the block; kept until exit.
+        inline void makeChain() {
+            if (!s_jpeg || s_outW != 640) return;
+            u8* const p = reinterpret_cast<u8*>((reinterpret_cast<uintptr_t>(s_jpeg) + 0xFFF) & ~uintptr_t(0xFFF));
+            if (p + kScratchBytes > s_jpeg + CAPSSC_JPEG_BUFFER_SIZE) return;
+            const u32 h = makeHandle(p, kScratchBytes);
+            u32 iova = 0;
+            if (!h) return;
+            if (!pin(h, iova)) {
+                freeHandle(h);
+                return;
+            }
+            s_scratch = p;
+            s_scratchHandle = h;
+            s_scratchIova = iova;
+            s_chain = true;
+            writeCfg(kCfg2Off, 640, s_outH, 320, s_outH / 2, 320);           // (a band: 640x180 -> 160x45)
+            writeCfg(kCfg3Off, 320, s_outH / 2, 160, s_outH / 4, kCellPitch);
+        }
+
+        // The block's fixed contents, written once: the job description's fixed fields (grab() writes the
+        // scene's) and the commands
+        inline void writeFixed() {
+            baseCfg(kCfgOff, s_outW, s_outH, s_outW);
 
             u32* const cmd = reinterpret_cast<u32*>(s_block + kCmdOff);
             memcpy(cmd, kCmds, sizeof(kCmds));
             cmd[9] = (s_blockIova + kCfgOff) >> 8;
             cmd[12] = (s_blockIova + kOutOff) >> 8;
             cmd[20] |= s_syncpt;
+            s_cmdWords = kCmdWords;
+        }
+
+        // The two jobs in (a game) or out (vi's buffer) of the command buffer; out: the copy's INCR_SYNCPT back
+        inline void setChainOn(bool on) {
+            s_chainOn = on;
+            if (on) {
+                writeChain();
+                armDCacheFlush(s_scratch, kScratchBytes);    // (no dirty lines of the CPU's over the VIC's)
+                return;
+            }
+            u32* const cmd = reinterpret_cast<u32*>(s_block + kCmdOff);
+            cmd[kCmdWords - 2] = kCmds[kCmdWords - 2];
+            cmd[kCmdWords - 1] = kCmds[kCmdWords - 1] | s_syncpt;
+            s_cmdWords = kCmdWords;
         }
 
         // The copy's block (job description, commands, output), mapped in the channel. Made on the first
         // copy, so a game read live (the VIC only searching) never holds it. If it can't be made, the VIC
         // makes no more copies.
+        // Free heap: malloc's free chunks plus what it hasn't taken from the heap yet
+        inline size_t heapFree() {
+            const struct mallinfo mi = mallinfo();
+            const size_t heap = fake_heap_end > fake_heap_start ? size_t(fake_heap_end - fake_heap_start) : 0;
+            return size_t(mi.fordblks) + (heap > size_t(mi.arena) ? heap - size_t(mi.arena) : 0);
+        }
+
         inline bool ensureBlock() {
             if (s_blockPinned) return true;
+            // 640x360 only with 1.25 MB of heap still free after its block, so the overlay's own allocations
+            // never miss out. Else a 640x180 band (panels: docked Mini at 10 MB), else 320x180 (8 MB).
+            if (s_outW == 640) {
+                constexpr size_t kBlock640 = (kOutOff + 640 * 360 * 4 + 0xFFF) & ~0xFFFu, kKeepFree = 1280u << 10;
+                const size_t freeB = heapFree();
+            #if ULT_GLASS_REGIONS
+                s_band = false;
+            #endif
+                if (freeB < kBlock640 + kKeepFree) {
+                    s_outH = 180;
+                #if ULT_GLASS_REGIONS
+                    // Half the height if that fits (a panel's rows a copy, see grab), else 320x180
+                    constexpr size_t kBlockBand = (kOutOff + 640 * 180 * 4 + 0xFFF) & ~0xFFFu;
+                    s_band = freeB >= kBlockBand + kKeepFree;
+                    if (!s_band) s_outW = 320;
+                #else
+                    s_outW = 320;
+                #endif
+                }
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                GLASS_LOG("vic: %u KB of heap free before the copy block -> output %ux%u", (u32)(freeB >> 10), s_outW, s_outH);
+            #endif
+            }
             s_blockBytes = (kOutOff + s_outW * s_outH * 4 + 0xFFF) & ~0xFFFu;
             s_block = static_cast<u8*>(aligned_alloc(0x1000, s_blockBytes));
             s_blockHandle = makeHandle(s_block, s_blockBytes);
@@ -4088,6 +4161,10 @@ namespace ult::glass {
                 s_blockBytes >> 10, s_blockIova, s_outW, s_outH);
         #endif
             if (s_blockPinned) {
+                makeChain();
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                GLASS_LOG("vic: averaging by %s", s_chain ? "the VIC in a game, the CPU at HOME / in applets" : "the CPU");
+            #endif
                 writeFixed();
                 return true;
             }
@@ -4103,11 +4180,41 @@ namespace ult::glass {
         // The part of the output the VIC writes (target rect): the groups [g0, g1). The slot's source and
         // destination rects stay the whole scene and the whole output, so every pixel written is scaled
         // exactly as in a full copy. The columns outside keep what they held.
-        inline void setTarget(u32 g0, u32 g1) {
-            u64* const c = reinterpret_cast<u64*>(s_block + kCfgOff);
-            const u32 px = s_outW / kSrcW * 8;           // output pixels per group
+        inline void setTargetAt(u32 off, u32 outW, u32 g0, u32 g1) {
+            u64* const c = reinterpret_cast<u64*>(s_block + off);
+            const u32 px = outW / kSrcW * 8;             // output pixels per group
             put(c, 192, 14, g0 * px);                    // target rect left (OutputConfig, bit 192)
             put(c, kOutDims[0], 14, g1 * px - 1);        // and right
+        }
+
+        inline void setTarget(u32 g0, u32 g1) {
+            setTargetAt(kCfgOff, s_outW, g0, g1);
+            if (!s_chainOn) return;
+            setTargetAt(kCfg2Off, 320, g0, g1);
+            setTargetAt(kCfg3Off, 160, g0, g1);
+        }
+
+        // The VIC's 160x90 values of the groups [g0, g1) into `small` (RGB): cached lines dropped first
+        inline void fromCells(u8* small, u32 g0, u32 g1) {
+            u8* const cells = s_scratch + kHalfBytes;
+            armDCacheFlush(cells, kCellBytes);
+        #if ULT_GLASS_REGIONS
+            const u32 ny = s_outH / 4;                   // (a band: 45 rows)
+        #else
+            constexpr u32 ny = kSrcH;
+        #endif
+            for (u32 y = 0; y < ny; ++y) {
+                const u8* p = cells + (y * kCellPitch + g0 * 8) * 4;
+                u8* sp = small + (y * kSrcW + g0 * 8) * 3;
+                for (u32 g = g0; g < g1; ++g, p += 32, sp += 24) {
+                    const uint8x8x4_t t = vld4_u8(p);
+                    uint8x8x3_t px;
+                    px.val[0] = t.val[0];
+                    px.val[1] = t.val[1];
+                    px.val[2] = t.val[2];
+                    vst3_u8(sp, px);
+                }
+            }
         }
 
         // Drops the output's cache lines for the groups [g0, g1) before the CPU reads what the VIC wrote
@@ -4128,7 +4235,7 @@ namespace ult::glass {
             // Submit (libnx's nvioctlChannel_Submit layout): counts, one command buffer {handle, offset,
             // words}, no relocations (our addresses are already the VIC's), one syncpoint increment
             // {id, count, wait base -1, next -1, previous -1}, and the fence threshold back.
-            u32 d[13] = { 1, 0, 1, 1, s_blockHandle, kCmdOff, kCmdWords, s_syncpt, 1, ~0u, ~0u, ~0u, 0 };
+            u32 d[13] = { 1, 0, 1, 1, s_blockHandle, kCmdOff, s_cmdWords, s_syncpt, 1, ~0u, ~0u, ~0u, 0 };
             const Result rc = nvsIoctl(s_fd, _NV_IOWR(0, 0x01, d), d);
             if (R_FAILED(rc)) {
             #if USING_LIVE_LOGGING_DIRECTIVE
@@ -4138,15 +4245,30 @@ namespace ult::glass {
                 return 0;
             }
 
-            // Done when the syncpoint reaches the fence (read every 100 us, up to ~20 ms; the fence word may
-            // come back 0, then one past the value before)
+            // Done when the syncpoint reaches the fence (the fence word may come back 0, then one past the
+            // value before). Each read is a request to nvservices, on the system core with the overlay's
+            // render thread, so as few as possible: the first after s_firstNs, then every 250 us, up to
+            // ~20 ms. s_firstNs follows the copies (done at the first read: 1/16 shorter next time; not
+            // yet: 125 us longer; 0.2..2 ms), so it sits just past the copy's own time: ~1 read a copy.
             const u32 fence = d[12] ? d[12] : before + 1;
             u32 now = before;
             bool reached = false;
-            for (u32 i = 0; i < 200 && !reached; ++i) {
-                svcSleepThread(i ? 100'000ULL : 300'000ULL);
+            const u64 tSubmit = ult::nowNs();
+            svcSleepThread(s_firstNs);
+            for (u32 i = 0; ; ++i) {
                 if (!syncptRead(now)) break;
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                ++s_checks;
+            #endif
                 reached = (s32)(now - fence) >= 0;
+                if (!i) {
+                    if (reached) s_firstNs -= s_firstNs / 16;
+                    else s_firstNs += 125'000ULL;
+                    if (s_firstNs < 200'000ULL) s_firstNs = 200'000ULL;
+                    if (s_firstNs > 2'000'000ULL) s_firstNs = 2'000'000ULL;
+                }
+                if (reached || ult::nowNs() - tSubmit >= 20'000'000ULL) break;
+                svcSleepThread(250'000ULL);
             }
 
         #if USING_LIVE_LOGGING_DIRECTIVE
@@ -4177,6 +4299,7 @@ namespace ult::glass {
             static u64 s_lastNs = 0;
             const u64 now = ult::nowNs();
             if ((g0 == 0 && g1 == kGroups) || now - s_lastNs < 5'000'000'000ULL) return;
+            if (s_outH * 16 != s_outW * 9) return;       // (not for a band)
             s_lastNs = now;
             alignas(16) static u8 s_whole[kSrcW * kSrcH * 3];
             u32 before = 0;
@@ -4188,8 +4311,11 @@ namespace ult::glass {
             if (r == 0) s_fails = fails;                 // (a check doesn't count against the VIC)
             if (r <= 0) return;
             u8* const out = s_block + kOutOff;
-            flushOut(out, 0, kGroups);
-            toSmall(out, s_whole, 0, kGroups);
+            if (s_chainOn) fromCells(s_whole, 0, kGroups);
+            else {
+                flushOut(out, 0, kGroups);
+                toSmall(out, s_whole, 0, kGroups);
+            }
             u32 diff = 0, largest = 0;
             for (u32 y = 0; y < kSrcH; ++y)
                 for (u32 i = (y * kSrcW + g0 * 8) * 3, e = (y * kSrcW + g1 * 8) * 3; i < e; ++i) {
@@ -4208,7 +4334,7 @@ namespace ult::glass {
         // this copy as from a capture). False when it can't (no channel, the scene's buffer not found yet,
         // an applet over it, a failed copy).
         inline bool grab(u8* small, u32 keyA, u32 keyB, bool whole = false) {
-            if (s_state != 1 || s_fails >= 3 || !ult::glassWithCheats) return false;   // ("With Cheats" off: no VIC)
+            if (s_state != 1 || s_fails >= 3) return false;
             if (s_pending) {
                 u32 v = 0;
                 if (s_ctrl == ~0u || !syncptRead(v)) {   // can't tell when it's done: no more copies
@@ -4226,6 +4352,7 @@ namespace ult::glass {
             const char* why = !scene ? "no scene window" : sc.covered ? "another large window is up" : !sc.own ? "our window not seen" :
                               (sc.addr & 0xff) || sc.pitch < 256 || sc.x0 < 0 || sc.y0 < 0 || sc.x1 - sc.x0 < 63 || sc.y1 - sc.y0 < 35 ? "scene layout" :
                               k < 0 ? "scene not in a found buffer" :
+                              inVi(k) && !viFront(k, sc.addr) ? "vi's back layer (not slot 3 / 4)" :
                               (sc.addr - s_kept[k].iova) + (u64)sc.pitch * rows > s_kept[k].size ? "scene past its buffer" : nullptr;
         #if USING_LIVE_LOGGING_DIRECTIVE
             // No scene window for 150 ms: every window's registers, once per stretch (6 at most)
@@ -4268,14 +4395,6 @@ namespace ult::glass {
                 put(c, kScene[i][0], kScene[i][1], v[i]);
             reinterpret_cast<u32*>(s_block + kCmdOff)[kSlotWord] = (u32)(sc.addr >> 8);   // slot 0 input
 
-            // Our syncpoint before the copy (others move it too: the copy is done when it reaches the
-            // submit's fence)
-            u32 before = 0;
-            if (!syncptRead(before)) {
-                ++s_fails;
-                return false;
-            }
-
             // The cells the two crops read, one more on each side, in groups of 8
             u32 g0 = 0, g1 = kGroups;
             if (!whole) {
@@ -4286,35 +4405,94 @@ namespace ult::glass {
                 g0 = (c0 ? c0 - 1 : 0) / 8;
                 g1 = ((c1 + 1 < kSrcW ? c1 + 1 : kSrcW) + 7) / 8;
             }
+            if (s_chain && s_chainOn == s_viOnly) setChainOn(!s_viOnly);   // the VIC averages for a game only
             setTarget(g0, g1);
-
-            armDCacheFlush(s_block, kOutOff);            // job description and commands out to memory
-
+            u8* const out = s_block + kOutOff;
         #if USING_LIVE_LOGGING_DIRECTIVE
             const u64 t0 = armGetSystemTick();
+            u64 vicT = 0, flushT = 0;
         #endif
-            if (submitWait(before) <= 0) return false;
-
+        #if ULT_GLASS_REGIONS
+            // A band (640x180) holds 45 of the 90 cell rows: the rows the two crops read in one copy, the
+            // band centred on them (room for a panel being moved: whole is for the columns only), or the
+            // top half then the bottom half. Its first row: a multiple of 8 or 12 scene rows, so the same
+            // 2:1 / 3:1 pixels as a whole copy.
+            u32 cb = 0, passes = 1;
+            if (s_band) {
+                u32 a0, a1, b0, b1;
+                keyRows(keyA, a0, a1);
+                keyRows(keyB, b0, b1);
+                const u32 r0 = a0 < b0 ? a0 : b0, r1 = a1 > b1 ? a1 : b1;
+                if (r1 - r0 <= 45) {
+                    const s32 lo = r1 > 45 ? (s32)r1 - 45 : 0, hi = r0 < 45 ? (s32)r0 : 45;
+                    const s32 mid = (s32)(r0 + r1) / 2 - 22;
+                    cb = (u32)(mid < lo ? lo : mid > hi ? hi : mid);
+                } else passes = 2;
+            }
+            const u32 sh = (u32)(sc.y1 - sc.y0 + 1);
+            for (u32 pass = 0; pass < passes; ++pass, cb += 45) {
+                if (s_band) {
+                    put(c, kScene[2][0], kScene[2][1], (u32)(sc.y0 + cb * sh / 90) << 16);
+                    put(c, kScene[3][0], kScene[3][1], (u32)(sc.y0 + (cb + 45) * sh / 90 - 1) << 16);
+                }
+        #endif
+                // Our syncpoint before the copy (others move it too: the copy is done when it reaches the
+                // submit's fence)
+                u32 before = 0;
+                if (!syncptRead(before)) {
+                    ++s_fails;
+                    return false;
+                }
+                armDCacheFlush(s_block, kOutOff);        // job description and commands out to memory
+                // The VIC's scratch: written by the CPU since the last copy (a screenshot, live reads)? Its
+                // dirty lines out first, so none lands over what the VIC writes.
+                if (s_chainOn && (!s_lastCopyNs || ult::nowNs() - s_lastCopyNs > 100'000'000ULL))
+                    armDCacheFlush(s_scratch, kScratchBytes);
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                const u64 tS = armGetSystemTick();
+            #endif
+                if (submitWait(before) <= 0) return false;
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                const u64 tV = armGetSystemTick();
+                vicT += tV - tS;
+            #endif
+                if (!s_chainOn) flushOut(out, g0, g1);
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                flushT += armGetSystemTick() - tV;
+            #endif
+            #if ULT_GLASS_REGIONS
+                u8* const dst = small + cb * kSrcW * 3;
+            #else
+                u8* const dst = small;
+            #endif
+                if (s_chainOn) fromCells(dst, g0, g1);
+                else toSmall(out, dst, g0, g1);
+        #if ULT_GLASS_REGIONS
+            }
+            s_smallR0 = !s_band || passes == 2 ? 0 : cb - 45;
+            s_smallR1 = !s_band || passes == 2 ? kSrcH : cb;
+        #endif
         #if USING_LIVE_LOGGING_DIRECTIVE
-            const u64 tVic = armGetSystemTick();
+            const u64 tVic = t0 + vicT, tFlush = tVic + flushT;
         #endif
-            u8* const out = s_block + kOutOff;
-            flushOut(out, g0, g1);
-        #if USING_LIVE_LOGGING_DIRECTIVE
-            const u64 tFlush = armGetSystemTick();
-        #endif
-            toSmall(out, small, g0, g1);
             s_smallC0 = g0 * 8;
             s_smallC1 = g1 * 8;
             s_fails = 0;
             s_lastCopyNs = ult::nowNs();
             s_lastCopyAddr = sc.addr;
         #if USING_LIVE_LOGGING_DIRECTIVE
+            ::ult::glass::live::s_logHoldUntilNs.store(s_lastCopyNs + 500'000'000ULL, std::memory_order_relaxed);
             static u32 s_n = 0;
-            static u64 s_sumUs = 0, s_startNs = 0, s_vicUs = 0, s_flushUs = 0, s_avgUs = 0;
+            static u64 s_sumUs = 0, s_startNs = 0, s_vicUs = 0, s_flushUs = 0, s_avgUs = 0, s_vicMaxUs = 0;
+        #if ULT_GLASS_REGIONS
+            static u32 s_passes = 0;
+            s_passes += passes;
+        #endif
             const u64 tEnd = armGetSystemTick();
             s_sumUs += armTicksToNs(tEnd - t0) / 1000ULL;
-            s_vicUs += armTicksToNs(tVic - t0) / 1000ULL;
+            const u64 vicUs = armTicksToNs(tVic - t0) / 1000ULL;
+            s_vicUs += vicUs;
+            if (vicUs > s_vicMaxUs) s_vicMaxUs = vicUs;
             s_flushUs += armTicksToNs(tFlush - tVic) / 1000ULL;
             s_avgUs += armTicksToNs(tEnd - tFlush) / 1000ULL;
             const u64 nowNs = ult::nowNs();
@@ -4325,9 +4503,21 @@ namespace ult::glass {
             s_first = false;
             if (!s_startNs) s_startNs = nowNs;
             else if (nowNs - s_startNs >= 5'000'000'000ULL) {
-                GLASS_LOG("vic: %u copies in %lu ms, %lu us each (VIC %lu + cache %lu + average %lu)", s_n,
-                    (unsigned long)((nowNs - s_startNs) / 1'000'000ULL), (unsigned long)(s_sumUs / s_n),
-                    (unsigned long)(s_vicUs / s_n), (unsigned long)(s_flushUs / s_n), (unsigned long)(s_avgUs / s_n));
+                GLASS_LOG("vic: %s%u copies in %lu ms, %lu us each (VIC %lu, longest %lu + cache %lu + average %lu), "
+                          "%u.%u done-checks a copy, the first after %lu us",
+                    s_outH * 16 != s_outW * 9 ? (s_chainOn ? "[VIC averaging, 640x180 band] " : "[CPU averaging, 640x180 band] ")
+                                              : (s_chainOn ? "[VIC averaging] " : "[CPU averaging] "),
+                    s_n, (unsigned long)((nowNs - s_startNs) / 1'000'000ULL), (unsigned long)(s_sumUs / s_n),
+                    (unsigned long)(s_vicUs / s_n), (unsigned long)s_vicMaxUs, (unsigned long)(s_flushUs / s_n),
+                    (unsigned long)(s_avgUs / s_n), s_checks / s_n, (s_checks * 10 / s_n) % 10,
+                    (unsigned long)(s_firstNs / 1000ULL));
+            #if ULT_GLASS_REGIONS
+                if (s_band) GLASS_LOG("vic: band: %u.%u copies a frame (2: the whole height)", s_passes / s_n,
+                    (s_passes * 10 / s_n) % 10);
+                s_passes = 0;
+            #endif
+                s_checks = 0;
+                s_vicMaxUs = 0;
                 s_n = 0;
                 s_sumUs = 0;
                 s_vicUs = 0;
@@ -4365,18 +4555,50 @@ namespace ult::glass {
         // buffer's range come first, so a buffer found before is found again here. Spaced out, a scene
         // read that misses for a moment (or our window not up yet) doesn't end it.
         inline void findNow() {
+            s_force = true;
             if (s_state < 0) step();                     // (opens the channel)
             for (u32 i = 0; i < 12 && mayFind() && !sceneReady(); ++i) {
                 if (i) svcSleepThread(2'000'000ULL);
                 s_stepNs = 0;
                 step();
             }
+            s_force = false;
         }
 
         // The scene is in a buffer found (and pinned) by the search: grab() can copy it.
         inline bool sceneReady() {
             dc::Scene sc;
-            return s_state == 1 && s_fails < 3 && dc::scene(sc) && !sc.covered && sc.own && inKept(sc.addr) >= 0;
+            if (s_state != 1 || s_fails >= 3 || !dc::scene(sc) || sc.covered || !sc.own) return false;
+            const int k = inKept(sc.addr);
+            return k >= 0 && (!inVi(k) || viFront(k, sc.addr));
+        }
+
+        inline bool tryId(u32 id, u64 addr, u64 need, bool hint = false);
+
+        // HOME / a library applet in front: the VIC on vi's shared buffer. The hints first; not there, the
+        // first kViScanIds ids once per run (a size query each, only vi's size pinned).
+        inline bool findVi() {
+            if (ult::nowNs() < live::s_launchHoldUntilNs) return false;   // (a game starting or ending)
+            s_viOnly = true;
+            findNow();
+            if (sceneReady()) return true;
+            if (s_viScanned || s_state != 1) return false;
+            for (const Pin& v : s_kept)
+                if (v.handle && v.size == kViRegionBytes) return false;   // (held: the scene is just elsewhere)
+            s_viScanned = true;
+            dc::Scene sc;
+            if (!dc::scene(sc) || sc.pitch < 256 || sc.y1 < 0) return false;
+            const u64 need = (u64)sc.pitch * (u64)(sc.y1 + 1);
+        #if USING_LIVE_LOGGING_DIRECTIVE
+            const u64 t0 = ult::nowNs();
+        #endif
+            u32 id = 1;
+            for (; id <= kViScanIds && !sceneReady(); ++id) tryId(id, sc.addr, need);
+        #if USING_LIVE_LOGGING_DIRECTIVE
+            GLASS_LOG("vic: vi's buffer walk: %s after %u ids, %lu ms", sceneReady() ? "found" : "not found", id - 1,
+                      (unsigned long)((ult::nowNs() - t0) / 1'000'000ULL));
+        #endif
+            return sceneReady();
         }
 
         // Is the scene in a kept buffer?
@@ -4384,6 +4606,14 @@ namespace ult::glass {
             for (u32 i = 0; i < 4; ++i)
                 if (s_kept[i].handle && addr >= s_kept[i].iova && addr - s_kept[i].iova < s_kept[i].size) return (int)i;
             return -1;
+        }
+
+        // In vi's shared buffer only slots 3 and 4 are what's in front (HOME, an applet). The others hold
+        // other layers (a HOME transition's picture, say): copied, they show something else.
+        inline bool inVi(int k) { return k >= 0 && s_kept[k].size == kViRegionBytes; }
+        inline bool viFront(int k, u64 addr) {
+            const u64 slot = (addr - s_kept[k].iova) / live::kSlot720;
+            return slot == 3 || slot == 4;
         }
 
         // The id walk from the newest id down, again
@@ -4439,8 +4669,12 @@ namespace ult::glass {
                 if (s_addrs[i] && (s_addrs[i] > a ? s_addrs[i] - a : a - s_addrs[i]) % g) g = 0;
             if (g != s_slotBytes) {
             #if USING_LIVE_LOGGING_DIRECTIVE
-                if (g) GLASS_LOG("vic: scene slots 0x%lx bytes apart (addresses 0x%lx 0x%lx 0x%lx)", (unsigned long)g,
-                    (unsigned long)s_addrs[0], (unsigned long)s_addrs[1], (unsigned long)s_addrs[2]);
+                static u32 s_slotLogs = 0;
+                if (g && s_slotLogs < 8) {
+                    ++s_slotLogs;
+                    GLASS_LOG("vic: scene slots 0x%lx bytes apart (addresses 0x%lx 0x%lx 0x%lx)", (unsigned long)g,
+                        (unsigned long)s_addrs[0], (unsigned long)s_addrs[1], (unsigned long)s_addrs[2]);
+                }
             #endif
                 s_slotBytes = g;
                 s_passDone = false;
@@ -4452,7 +4686,7 @@ namespace ult::glass {
         // An id is a candidate when its size fits the scene's slots. It is pinned in our channel: the
         // display and the VIC share the address space, so if that address holds the scene, it is the
         // scene's buffer and stays pinned.
-        inline bool tryId(u32 id, u64 addr, u64 need) {
+        inline bool tryId(u32 id, u64 addr, u64 need, bool hint) {
             for (const Pin& k : s_kept)
                 if (k.handle && k.id == id) return false;
 
@@ -4471,10 +4705,18 @@ namespace ult::glass {
                 return false;
             }
 
+            // vi's buffer among the hints (HOME read through the VIC) while a game is looked for: not pinned
+            // from the hints (the walk still reaches it, should a game's swapchain be that size)
+            if (hint && !s_viOnly && size == kViRegionBytes) {
+                freeHandle(h);
+                return false;
+            }
+
             // Size: known slots, a pool of 1..8 of them, or one slot's buffer (big enough for the scene, at
             // most the gap between slots); not known yet, big enough for the scene and at most 64 MB
             const u64 S = s_slotBytes;
-            const bool fits = S ? (size % S == 0 && size / S <= 8) || (size >= need && size <= S)
+            const bool fits = s_viOnly ? size == kViRegionBytes
+                            : S ? (size % S == 0 && size / S <= 8) || (size >= need && size <= S)
                                 : size >= need && size <= 0x4000000;
             if (!fits) {
                 freeHandle(h);
@@ -4544,7 +4786,7 @@ namespace ult::glass {
 
         // Worker, every loop while the glass is wanted (at most every kStepNs).
         inline void step() {
-            if (!s_wanted || s_pending) return;          // (no pins change while a copy is queued)
+            if ((!s_wanted && !s_force) || s_pending) return;   // (no pins change while a copy is queued)
             const u64 now = ult::nowNs();
             if (now - s_stepNs < kStepNs || now < live::s_launchHoldUntilNs) return;   // (a game starting / ending)
             s_stepNs = now;
@@ -4561,14 +4803,18 @@ namespace ult::glass {
             }
         #endif
 
+            // Looking for a game: vi's buffer on screen for a moment (a HOME transition) says nothing about
+            // the game's slots (taken for them, it restarted the search at every flip)
+            if (!s_viOnly && inVi(inKept(sc.addr))) return;
             noteAddr(sc.addr);
             if (s_skipTop && sc.addr != s_skipAddr[0] && sc.addr != s_skipAddr[1] && sc.addr != s_skipAddr[2] &&
                 sc.addr != s_skipAddr[3]) s_skipTop = 0;     // (not the saved scene)
             const int k = inKept(sc.addr);
             if (k >= 0) {
             #if USING_LIVE_LOGGING_DIRECTIVE
-                if (sc.addr != s_lastAddr && s_logs < 60) {
-                    ++s_logs;
+                static u32 s_onLogs = 0;                // (a few: each line is an SD write in the copy loop)
+                if (sc.addr != s_lastAddr && s_onLogs < 6) {
+                    ++s_onLogs;
                     GLASS_LOG("vic: on screen: id %u + 0x%lx (%ux%u%s)", s_kept[k].id,
                         (unsigned long)(sc.addr - s_kept[k].iova), sc.w, sc.h, sc.covered ? ", covered" : "");
                 }
@@ -4600,12 +4846,16 @@ namespace ult::glass {
 
             for (u32 n = 0; n < kIdsPerStep; ++n) {
                 u32 id;
+                bool hint = false;
                 if (retry) {
                     id = retry;
                     retry = 0;
                 } else if (s_hintNext < 8) {             // ids that held the scene before
                     id = s_hints[s_hintNext++];
                     if (!id) continue;
+                    hint = true;
+                } else if (s_viOnly) {
+                    break;                               // (vi's buffer: the hints, else findVi's walk)
                 } else if (s_neighbor && s_neighbor <= 32) {   // swapchain buffers are made one after another
                     const u32 d = (s_neighbor + 1) / 2;
                     id = (s_neighbor & 1) ? s_lastMatch + d : (s_lastMatch > d ? s_lastMatch - d : 0);
@@ -4632,7 +4882,7 @@ namespace ult::glass {
                     id = s_next--;
                 }
 
-                if (tryId(id, sc.addr, need)) {
+                if (tryId(id, sc.addr, need, hint)) {
                 #if USING_LIVE_LOGGING_DIRECTIVE
                     const int kk = inKept(sc.addr);
                     GLASS_LOG("vic: FOUND scene 0x%lx in id %u (%u KB at 0x%x, offset 0x%lx) after %u ids, %lu ms",
@@ -4686,10 +4936,17 @@ namespace ult::glass {
                 GLASS_LOG("vic: a copy is still queued at exit -> its buffers are left as they are");
             #endif
                 s_timedOut = true;
+                s_scratchStuck = s_chainOn;              // (the screenshot buffer is kept, see release())
             } else {
                 if (s_state == 1) releaseKept();
                 if (s_blockHandle) unpin(s_blockHandle, s_blockIova, s_blockPinned);
+                if (s_scratchHandle) unpin(s_scratchHandle, s_scratchIova);
             }
+
+            s_scratchHandle = 0;
+            s_scratch = nullptr;
+            s_chain = false;
+            s_chainOn = false;
 
             s_blockHandle = 0;
             s_blockPinned = false;
@@ -4837,14 +5094,62 @@ namespace ult::glass {
 
     // Takes a capture-service screenshot and decodes it into s_small
     inline bool captureScreen(u8* jpeg) {
-    #if ULT_GLASS_ONE_BUFFER
-        // jpeg shares its buffer with s_band, so the tile-row cache in it is lost
-        const bool ok = captureOnce(jpeg);
-        live::s_hcacheValid = false;
-        return ok;
-    #else
         return captureOnce(jpeg);
-    #endif
+    }
+
+    // ── Focus reads off the worker ───────────────────────────────────────────────
+    // At HOME / in an applet the worker asks the focus log every 250 ms (50 ms after a press) whether the
+    // game is back. A read takes 40-100 ms, and the worker made no glass frame meanwhile (the ~100 ms
+    // gaps at HOME and in the Album). A small thread reads instead; the worker takes its answer from
+    // live::recentFocus. No thread (no memory for its stack): read in place as before.
+    namespace focusReader {
+        inline Thread s_thread;
+        inline UEvent s_wake;
+        inline bool s_started = false, s_failed = false, s_wakeInit = false;
+        inline std::atomic<bool> s_quit{false};
+        inline std::atomic<u64>  s_pid{0};         // the read asked for (0: none)
+
+        inline void readerMain(void*) {
+            while (!s_quit.load(std::memory_order_acquire)) {
+                const u64 pid = s_pid.exchange(0, std::memory_order_acq_rel);
+                if (pid) live::appInFocus(pid);   // (the answer: s_focusNs / s_focusInfo)
+                else waitSingle(waiterForUEvent(&s_wake), UINT64_MAX);
+            }
+        }
+
+        // false: no thread, read in place
+        inline bool ask(u64 pid) {
+            if (!s_started) {
+                if (s_failed) return false;
+                if (!s_wakeInit) {
+                    ueventCreate(&s_wake, true);
+                    s_wakeInit = true;
+                }
+                s_quit.store(false, std::memory_order_release);
+                if (R_FAILED(threadCreate(&s_thread, readerMain, nullptr, nullptr, 0x2000, 0x2C, -2))) {
+                    s_failed = true;
+                    return false;
+                }
+                if (R_FAILED(threadStart(&s_thread))) {
+                    threadClose(&s_thread);
+                    s_failed = true;
+                    return false;
+                }
+                s_started = true;
+            }
+            s_pid.store(pid, std::memory_order_release);
+            ueventSignal(&s_wake);
+            return true;
+        }
+
+        inline void stop() {
+            if (!s_started) return;
+            s_quit.store(true, std::memory_order_release);
+            ueventSignal(&s_wake);
+            threadWaitForExit(&s_thread);
+            threadClose(&s_thread);
+            s_started = false;
+        }
     }
 
     inline void workerMain(void*) {
@@ -4855,7 +5160,6 @@ namespace ult::glass {
         u32 lastSession = s_session.load(std::memory_order_acquire);
         u32 attachSession = ~0u;
         u64 lastAttachTryNs = 0;
-        u64 lastChtCheckNs = 0;                    // last check that the cheat engine still holds the game
         u32 staticCount = 0;
         u32 liveSession = ~0u, liveStripX = ~0u;   // what the last live strip was taken for
         u64 lastPublishNs = 0;
@@ -4888,6 +5192,8 @@ namespace ult::glass {
         bool sizeOnlyCheck = false;                // the next verify was asked for by the size check only
         bool motionVerify = false;                 // ... for the moving-area size (live::s_motionW)
         bool resumeFromUi = false;                 // left vi for the game: wait for its frames, no verify
+        bool viByVic = false;                      // HOME / an applet read through the VIC this showing
+        u64 uiFocusPid = 0, uiFocusAskNs = ~0ull;  // the game asked about from HOME, and when (focusReader)
         u64 noCaptureUntilNs = 0;                  // game resuming: the capture service would block
         u64 lastUiFocusNs = 0, lastUiTryNs = 0;
 
@@ -4902,20 +5208,22 @@ namespace ult::glass {
             return (recent >= 0 ? recent : live::appInFocus(apid)) == 0;
         };
 
-        // The VIC's search and its pins: only with "With Cheats" on, and only while the game is in front
-        // this showing (decided per showing, so not on its first loop). Never for HOME or an applet, whose
-        // buffers (a video's, say) can be freed while pinned, and not while vi is read live, where it kept
-        // nvservices busy. While a game is read live it runs at its gentle pace, so the game's buffer is
-        // known (and remembered) before the cheat engine takes the game.
+        // The VIC's search and its pins: only while the game is in front this showing (decided per
+        // showing, so not on its first loop). Never for HOME or an applet, whose buffers (a video's, say)
+        // can be freed while pinned, and not while vi is read live, where it kept nvservices busy. While a
+        // game is read live it runs at its gentle pace; once it finds the buffer the VIC takes over.
         bool vicGame = false;
         auto wantVic = [&]() {
-            vic::s_wanted = vicGame && ult::glassWithCheats &&
-                            !(live::s_attached.load(std::memory_order_acquire) && live::s_ui && !live::s_viaCht &&
-                              (src == Source::Live || src == Source::LiveVerify));
+            vic::s_viOnly = !gameInFront;
+            vic::s_wanted = vicGame && !(live::s_attached.load(std::memory_order_acquire) && live::s_ui &&
+                                         (src == Source::Live || src == Source::LiveVerify));
         };
         auto setGameInFront = [&](bool v) {
             gameInFront = v;
-            if (v) live::s_uiHeld = false;
+            if (v) {
+                live::s_uiHeld = false;
+                viByVic = false;
+            }
             s_gameInFront.store(v, std::memory_order_release);
 
             // switch between the game and vi (attached again on the next loop)
@@ -4927,7 +5235,10 @@ namespace ult::glass {
             }
 
             vicGame = v;
-            if (!v) vic::hidden();                     // let go of the game's buffers
+            if (!v) {
+                vic::hidden();                         // let go of the game's buffers
+                lastAttachTryNs = 0;                   // HOME's source (the VIC on vi's buffer, or vi) at once
+            }
             wantVic();
         };
         u64 staticNs = live::kStaticCheckNs;       // still-strip verify delay: doubles while verifies
@@ -5113,7 +5424,12 @@ namespace ult::glass {
                 }
 
                 loopSession = session;
+                viByVic = false;
                 sessionStartNs = t0;
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                // The opening's lines wait in the buffer too (an SD write holds this thread 10-150 ms)
+                live::s_logHoldUntilNs.store(t0 + 1'500'000'000ULL, std::memory_order_relaxed);
+            #endif
                 firstLogged = false;
                 smallOk = false;
                 staticCount = 0;
@@ -5236,26 +5552,37 @@ namespace ult::glass {
             // fast polling in the 2.5 s after such a press too (HOME -> game).
             const u64 evtAgeNs = t0 - s_screenEvtNs.load(std::memory_order_acquire);
             const bool fastFocus = t0 - sessionStartNs < 1'500'000'000ULL || (pressShown() && evtAgeNs < 2'500'000'000ULL);
-            if (live::s_ui && t0 - lastUiFocusNs >= (fastFocus ? 50'000'000ULL : 250'000'000ULL)) {
         #else
-            if (live::s_ui && t0 - lastUiFocusNs >= (t0 - sessionStartNs < 1'500'000'000ULL ? 50'000'000ULL : 250'000'000ULL)) {
+            const bool fastFocus = t0 - sessionStartNs < 1'500'000'000ULL;
         #endif
-                lastUiFocusNs = t0;
-                const u64 apid = live::applicationPid();
-                if (apid && live::appInFocus(apid) == 1) {
+            // "Game back?" at HOME: asked on focusReader's thread. An answer counts once it's newer than
+            // this stretch's first ask (recentFocus also drops any from before a HOME press).
+            if (live::s_ui || viByVic) {
+                if (t0 - lastUiFocusNs >= (fastFocus ? 50'000'000ULL : 250'000'000ULL)) {
+                    lastUiFocusNs = t0;
+                    uiFocusPid = live::applicationPid();
+                    if (uiFocusAskNs == ~0ull) uiFocusAskNs = t0;
+                    if (uiFocusPid && !focusReader::ask(uiFocusPid)) live::appInFocus(uiFocusPid);   // (no thread)
+                }
+                if (uiFocusPid && live::s_focusNs.load(std::memory_order_acquire) >= uiFocusAskNs &&
+                    live::recentFocus(500'000'000ULL) == 1) {
                 #if USING_LIVE_LOGGING_DIRECTIVE
                     GLASS_LOG("focus log: game in front again");
                 #endif
                     noCaptureUntilNs = t0 + 1'500'000'000ULL;
+                    resumeBoostUntilNs = t0 + 8'000'000'000ULL;   // the resuming game would starve the worker
                     setGameInFront(true);
                 }
-            }
+            } else uiFocusAskNs = ~0ull;
 
             // On the capture service (watching a hidden game, or none could be attached: still
             // starting, held by cheats): switch to vi as soon as the focus log says the game isn't
             // in front (it can lag a HOME press, so the hint taken at open may be stale), unless vi
-            // is blocked because its picture didn't match the screen (Album, hbmenu).
-            if (!live::s_ui && src != Source::Live && src != Source::LiveVerify && t0 - lastUiTryNs > 500'000'000ULL) {
+            // is blocked because its picture didn't match the screen (Album, hbmenu). Not while the VIC
+            // copies the game's frames (it is on screen): the focus log takes 40-100 ms to read, a
+            // stall every 500 ms; once the game leaves the screen the copies stop and this runs again.
+            if (!live::s_ui && src != Source::Live && src != Source::LiveVerify && t0 - lastUiTryNs > 500'000'000ULL &&
+                !(vic::s_lastCopyNs && t0 - vic::s_lastCopyNs < 500'000'000ULL)) {
                 lastUiTryNs = t0;
                 if (live::uiAllowed(t0)) {
                     const u64 apid = live::applicationPid();
@@ -5263,32 +5590,6 @@ namespace ult::glass {
                         setGameInFront(false);     // (lets go of a watched game)
                         lastAttachTryNs = 0;
                     }
-                }
-            }
-
-            // "With Cheats" switched while the overlay shows: attach again so it applies now (also to a
-            // game the VIC reads, or one without glass because another debugger holds it).
-            {
-                static bool s_withCheats = ult::glassWithCheats;
-                if (s_withCheats != ult::glassWithCheats || (live::s_viaCht && !ult::glassWithCheats) ||
-                    (live::s_heldNoGlass == 1 && ult::glassWithCheats)) {
-                    s_withCheats = ult::glassWithCheats;
-                    live::s_heldNoGlass = 0;
-                    if (live::s_viaCht) live::detach("With Cheats switched off");
-                    if (!ult::glassWithCheats) vic::hidden();   // (lets go of the game's buffers)
-                    wantVic();
-                    lastAttachTryNs = 0;
-                    attachSession = ~0u;
-                }
-            }
-
-            // Reading through the cheat engine: once it lets go of the game (the cheat manager closed
-            // it, or the game exited), detach; the next attach can use our own debugger.
-            if (live::s_viaCht && t0 - lastChtCheckNs > 1'000'000'000ULL) {
-                lastChtCheckNs = t0;
-                if (!live::chtHasGame(live::s_pid)) {
-                    live::detach("the cheat engine let go of the game");
-                    lastAttachTryNs = 0;
                 }
             }
 
@@ -5302,10 +5603,20 @@ namespace ult::glass {
 
                 attachSession = session;
                 lastAttachTryNs = t0;
-                // The showing said HOME: vi, even if the focus log disagrees now (it can flip during a
-                // HOME transition; vi's verify catches a wrong guess). vi held by another debugger: only
-                // tried again once the focus log says HOME.
-                if (!gameInFront && live::uiAllowed(t0) && (!live::s_uiHeld || uiWanted(t0)) && live::attachUi()) {
+                // The showing said HOME: the VIC on vi's shared buffer (no debugger on vi, so Frame Tap or
+                // gdbstub on it are no obstacle), else vi read live, even if the focus log disagrees now (it
+                // can flip during a HOME transition; vi's verify catches a wrong guess). vi held by another
+                // debugger: tried again only once the focus log says HOME.
+                if (!gameInFront && vic::findVi()) {
+                #if USING_LIVE_LOGGING_DIRECTIVE
+                    if (!viByVic) GLASS_LOG("HOME / applet: the VIC reads vi's shared buffer (no debugger on vi)");
+                #endif
+                    viByVic = true;
+                    live::s_uiHeld = false;
+                    if (src == Source::Live || src == Source::LiveVerify) src = Source::Capture;
+                    lastUiTryNs = t0;
+                } else if (!gameInFront && live::uiAllowed(t0) && (!live::s_uiHeld || uiWanted(t0)) && live::attachUi()) {
+                    viByVic = false;
                     staticVerified = false;
                     verifyPending = 0;
                     liveSession = ~0u;
@@ -5323,6 +5634,13 @@ namespace ult::glass {
                         live::trackSlots((((stripMidX(stripX) * live::s_contentW) / 1280) * 4) / 64);
                     }
                 }
+            }
+
+            // attach found the game in front by the focus log and the VIC reading it: the worker's
+            // "HOME" was stale (no more vi tries and their check captures)
+            if (live::s_frontByFocus) {
+                live::s_frontByFocus = false;
+                if (!gameInFront) setGameInFront(true);
             }
 
             // The focus log can lag a HOME press. While the glass shows the game live in the first
@@ -5362,8 +5680,10 @@ namespace ult::glass {
                 }
             }
         #endif
+            // (Not while the VIC copies: the game is drawing, and the read takes 40-100 ms.)
             if (src == Source::Live && !live::s_ui && !screenEvtNs && !focusTriggered && t0 - sessionStartNs < 3'000'000'000ULL &&
-                t0 - live::s_lastChangeNs > 300'000'000ULL && t0 - lastFocusPollNs >= 250'000'000ULL) {
+                t0 - live::s_lastChangeNs > 300'000'000ULL && t0 - lastFocusPollNs >= 250'000'000ULL &&
+                !(vic::s_lastCopyNs && t0 - vic::s_lastCopyNs < 500'000'000ULL)) {
                 lastFocusPollNs = t0;
                 const u64 apid = live::s_pid;
                 if (apid && live::appInFocus(apid) == 0) {
@@ -5383,7 +5703,7 @@ namespace ult::glass {
             // applets still get their glass through vi (attached: this doesn't apply). vi held at
             // HOME / in an applet (held 3): the same.
             const u8 held = (live::s_heldNoGlass && !live::s_attached.load(std::memory_order_acquire)) ? live::s_heldNoGlass
-                          : (live::s_uiHeld && !gameInFront) ? 3 : 0;
+                          : (live::s_uiHeld && !gameInFront && !viByVic) ? 3 : 0;   // (vi through the VIC: not held)
             if (held) {
                 // The focus log is watched for what ends it. vi held: the game back in front (every
                 // 250 ms). The game held, opened right after a HOME press: the log may not have caught
@@ -5418,8 +5738,17 @@ namespace ult::glass {
             bool got = false;
             bool vicFrame = false;                     // this frame is the VIC's copy of the display
             u64 period = kMinPeriodNs;
-            if (live::s_viaCht && vic::sceneReady()) {   // reading through the cheat engine is slow: the VIC instead
+            // Read live while the VIC looked for the game's buffer: found, so the VIC takes over (the debugger
+            // lets go of the game; the 1 s re-attach finds the VIC ready and leaves it alone)
+            if (live::s_attached.load(std::memory_order_acquire) && !live::s_ui && vic::sceneReady()) {
                 live::detach("the VIC reads the screen now");
+                src = Source::Capture;
+                lastAttachTryNs = t0;
+            } else if (live::s_attached.load(std::memory_order_acquire) && live::s_ui && !gameInFront &&
+                       vic::sceneReady()) {
+                // HOME read live since the VIC's buffer showed a back layer at the open: on slot 3 / 4 now
+                live::detach("the VIC reads vi's buffer now");
+                viByVic = true;
                 src = Source::Capture;
                 lastAttachTryNs = t0;
             }
@@ -5427,9 +5756,7 @@ namespace ult::glass {
             if (live::s_attached.load(std::memory_order_acquire)) {
                 // Size still open: rescan and sample the moving area every 0.5 s instead of 2 s, so the
                 // motion data is ready for the next check within about a second.
-                // Through the cheat engine a rescan is several hundred requests (~1 ms each, so the glass
-                // stalls for most of a second): 15x less often.
-                const u64 rescanNs = (live::s_exactContent ? live::kRescanNs : 500'000'000ULL) * (live::s_viaCht ? 15u : 1u);
+                const u64 rescanNs = live::s_exactContent ? live::kRescanNs : 500'000'000ULL;
                 if (t0 - live::s_lastScanNs > rescanNs) {
                     live::scanContent(live::pickSlot());
                     live::scanMotion();
@@ -5621,9 +5948,7 @@ namespace ult::glass {
 
                     // A frame was just written: look again after 1.5 ms (it is shown as soon as it is
                     // seen unchanged once). Otherwise poll at ~250 Hz.
-                    // Through the cheat engine every read is a request to it: poll at ~125 Hz instead.
-                    const u64 pollNs = live::s_viaCht ? (live::newestPending() ? 3'000'000ULL : 8'000'000ULL)
-                                                      : (live::newestPending() ? 1'500'000ULL : 4'000'000ULL);
+                    const u64 pollNs = live::newestPending() ? 1'500'000ULL : 4'000'000ULL;
                     if (left < pollNs) svcSleepThread(pollNs - left);
                     continue;
                 }
@@ -6149,6 +6474,20 @@ namespace ult::glass {
 
                 ++s_gen;
                 if (s_gen == 0) s_gen = 1;
+                // The VIC's channel opened once this process's first glass frame is out (not before it): a
+                // switch to the VIC later (back in the game, its buffer found) then takes one copy, not
+                // the ~0.2 s of opening the channel first.
+                if (vic::s_state < 0 && dc::mapped()) vic::init();
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                if (ult::glassLog) {                   // pace of the published frames (a still screen isn't counted)
+                    const u64 gap = nowNs - live::s_statPubNs;
+                    if (live::s_statPubNs && gap < 500'000'000ULL) {
+                        if (gap > 20'000'000ULL) ++live::s_statGaps;
+                        if (gap > live::s_statGapMaxNs) live::s_statGapMaxNs = gap;
+                    }
+                    live::s_statPubNs = nowNs;
+                }
+            #endif
             }
 
             const u64 dt = ult::nowNs() - t0;
@@ -6168,21 +6507,17 @@ namespace ult::glass {
                                   (unsigned long)(live::s_statPollNs / 1000 / (live::s_statPolls ? live::s_statPolls : 1)));
                     live::s_statPolls = 0;
                     live::s_statPollNs = 0;
-                    GLASS_LOG("live: %lu new game frames/s, %lu strips/s, %lu us per strip (averaging %lu us of it), %u torn reads skipped (%u shown), reading slot %u, core %d",
-                              (unsigned long)((u64)live::s_statChanges * 1'000'000'000ULL / span),
-                              (unsigned long)((u64)live::s_statTicks * 1'000'000'000ULL / span),
-                              (unsigned long)(live::s_statBusyNs / 1000 / (live::s_statTicks ? live::s_statTicks : 1)),
-                              (unsigned long)(live::s_statSampleNs / 1000 / (live::s_statSamples ? live::s_statSamples : 1)),
-                              live::s_statTorn, live::s_statTornShown, live::pickSlot(), (int)svcGetCurrentProcessorNumber());
-                    if (live::s_viaCht) {
-                        GLASS_LOG("cheat engine: %lu reads/s, %lu us avg / %lu us max per read",
-                                  (unsigned long)((u64)live::s_chtReads * 1'000'000'000ULL / span),
-                                  (unsigned long)(live::s_chtReadNs / 1000 / (live::s_chtReads ? live::s_chtReads : 1)),
-                                  (unsigned long)(live::s_chtReadMaxNs / 1000));
-                        live::s_chtReads = 0;
-                        live::s_chtReadNs = live::s_chtReadMaxNs = 0;
-                    }
-
+                    if (!vicFrame)
+                        GLASS_LOG("live: %lu new game frames/s, %lu strips/s, %lu us per strip (averaging %lu us of it), %u torn reads skipped (%u shown), reading slot %u, core %d",
+                                  (unsigned long)((u64)live::s_statChanges * 1'000'000'000ULL / span),
+                                  (unsigned long)((u64)live::s_statTicks * 1'000'000'000ULL / span),
+                                  (unsigned long)(live::s_statBusyNs / 1000 / (live::s_statTicks ? live::s_statTicks : 1)),
+                                  (unsigned long)(live::s_statSampleNs / 1000 / (live::s_statSamples ? live::s_statSamples : 1)),
+                                  live::s_statTorn, live::s_statTornShown, live::pickSlot(), (int)svcGetCurrentProcessorNumber());
+                    GLASS_LOG("pace (%s): %u gaps over 20 ms between new glass frames, longest %lu ms",
+                              vicFrame ? "VIC" : "live", live::s_statGaps, (unsigned long)(live::s_statGapMaxNs / 1'000'000ULL));
+                    live::s_statGaps = 0;
+                    live::s_statGapMaxNs = 0;
                     live::s_statTorn = live::s_statTornShown = 0;
                     live::s_statSampleNs = 0;
                     live::s_statSamples = 0;
@@ -6217,6 +6552,7 @@ namespace ult::glass {
 
         live::shutdown();
         vic::exit();
+        focusReader::stop();
 
         // (jpeg buffer stays reserved)
         s_running.store(false, std::memory_order_release);
@@ -6358,6 +6694,17 @@ namespace ult::glass {
             s_gen = 0;
             s_hasPrev = false;
             s_hasStale = false;
+        }
+
+        // A copy left in the VIC at exit may still write the screenshot buffer (its averaging): kept
+        // then (reused by the next reserve()), as the copy's own block is.
+        if (vic::s_scratchStuck) {
+        #if !ULT_GLASS_ONE_BUFFER
+            sharedFree(live::s_band);                 // (one buffer for both: kept with it)
+            live::s_band = nullptr;
+        #endif
+            if (s_onRelease) s_onRelease();
+            return;
         }
 
     #if ULT_GLASS_ONE_BUFFER
@@ -6595,7 +6942,7 @@ namespace ult::glass {
     }
 
     // Glass about to be switched on with the wallpaper up: would the game be held from it (another
-    // debugger, or the cheat engine with "With Cheats" off)? Then it's marked held right away and
+    // debugger, and no VIC to read it instead)? Then it's marked held right away and
     // the wallpaper stays in the fallback's place, instead of being freed for a glass that would
     // only hand straight back to it (reloading it, which restarts an animated one). A few quick
     // IPC calls, no focus log: HOME known from this showing goes straight to the glass (vi),
@@ -6609,18 +6956,12 @@ namespace ult::glass {
         const s64 st = live::processState(apid);
         if (st != ProcessState_RunningAttached && st != ProcessState_CreatedAttached &&
             st != ProcessState_DebugSuspended) return false;           // no debugger on it
-        u8 kind = 2;
-        if (live::chtOpen(apid)) {                                     // the cheat engine holds it
-            live::chtDrop();
-            if (ult::glassWithCheats) return false;                    // read through it
-            kind = 1;
-        }
+        if (dc::mapped()) return false;                                // held, but the VIC can read it
 
     #if USING_LIVE_LOGGING_DIRECTIVE
-        GLASS_LOG("glass on: game pid %lu held (%s) -> wallpaper stays", (unsigned long)apid,
-                  kind == 1 ? "cheat engine, With Cheats off" : "another debugger");
+        GLASS_LOG("glass on: game pid %lu held by another debugger, no VIC -> wallpaper stays", (unsigned long)apid);
     #endif
-        s_heldKind.store(kind, std::memory_order_release);
+        s_heldKind.store(2, std::memory_order_release);
         return true;
     }
 
@@ -6631,7 +6972,6 @@ namespace ult::glass {
     // Glass released for the wallpaper (worker stopped): is the process that matters now (the
     // game in front, else vi) free of other debuggers? Then the glass can come back.
     static bool holderGoneCheck() {
-        if (s_heldKind.load(std::memory_order_acquire) == 1 && ult::glassWithCheats) return true;   // read through it now
         // The game first, whatever the focus log says (it can lag a return to the game): free, or
         // gone, means the glass can read it.
         const u64 apid = live::applicationPid();
@@ -6643,8 +6983,19 @@ namespace ult::glass {
             return true;
         }
 
-        // Still held: only HOME / an applet in front (read through vi) gets the glass back
+        // Still held: HOME / an applet in front (read through vi) gets the glass back, and so does the
+        // game in front when the VIC can read the display (held as the glass opened: the focus log
+        // can lag a return to the game, and the worker then left the VIC out). Once per game, so a
+        // game the VIC can't find doesn't swap glass and wallpaper every 2 s.
         const int focus = live::appInFocus(apid);
+        static u64 s_vicRetryPid = 0;
+        if (focus == 1 && dc::mapped() && apid != s_vicRetryPid) {
+            s_vicRetryPid = apid;
+        #if USING_LIVE_LOGGING_DIRECTIVE
+            GLASS_LOG("held check: game pid %lu in front -> glass (VIC)", (unsigned long)apid);
+        #endif
+            return true;
+        }
         u64 vpid = 0;
         s64 viSt = -1;
         if (focus == 0) {

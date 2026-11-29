@@ -641,7 +641,6 @@ namespace ult {
     bool usePageSwap = false;
     bool useSwitch2Style = true;
     bool useFrostedGlass = false;
-    bool glassWithCheats = true;
     std::atomic<bool> glassFallback{false};
     u8 glassDarkness = 5;
     u8 glassBlurRadius = 1;
@@ -923,8 +922,6 @@ namespace ult {
     std::string IMAGES;
     std::string VIDEOS;
     std::string FROSTED_GLASS;
-    std::string GLASS_WITH_CHEATS;
-    std::string GLASS_CHEATS_WARNING;
     std::string DYNAMIC_LOGO;
     std::string DYNAMIC_TABLES;
     std::string SELECTION_BACKGROUND;

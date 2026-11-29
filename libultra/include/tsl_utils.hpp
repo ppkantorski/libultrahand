@@ -162,7 +162,6 @@ namespace ult {
     
     extern bool useSwitch2Style;
     extern bool useFrostedGlass;  // ini frosted_glass
-    extern bool glassWithCheats;  // glass in a game held by Atmosphere's cheat engine (ini glass_with_cheats)
     extern std::atomic<bool> glassFallback;   // glass released for the wallpaper: another debugger holds the game / vi
     extern bool useGlassLayer;    // full-colour (RGBA8888) output with glass on >8 MB heaps (ini full_color_glass)
     extern u8 glassDarkness;      // 0..12: highlight compression of the glass (ini glass_darkness)
@@ -467,8 +466,6 @@ namespace ult {
     extern std::string IMAGES;
     extern std::string VIDEOS;
     extern std::string FROSTED_GLASS;
-    extern std::string GLASS_WITH_CHEATS;
-    extern std::string GLASS_CHEATS_WARNING;
     extern std::string DYNAMIC_LOGO;
     extern std::string DYNAMIC_TABLES;
     extern std::string SELECTION_BACKGROUND;

@@ -210,10 +210,11 @@ ult::rumbleHoldBeat(50);            // hold-to-run beat at 50% progress (-1 stop
 ### `glass.hpp`
 The frosted glass: a blurred, tinted copy of whatever is behind the overlay, drawn as its background. `tesla.hpp` uses it directly, so most overlays only need the settings below.
 
-- Settings (in `tsl_utils.hpp`, read from Ultrahand's `config.ini` unless an overlay sets its own): `useFrostedGlass`, `glassBlurRadius`, `glassDarkness`, `glassRed` / `glassGreen` / `glassBlue`, `glassWithCheats` and `useGlassLayer` (full color above 8 MB)
+- Settings (in `tsl_utils.hpp`, read from Ultrahand's `config.ini` unless an overlay sets its own): `useFrostedGlass`, `glassBlurRadius`, `glassDarkness`, `glassRed` / `glassGreen` / `glassBlue` and `useGlassLayer` (full color above 8 MB)
 - How it gets its picture:
-    - Live: in games it reads each frame straight from the game, read-only. On the HOME menu and in applets it reads the frames the system is showing.
-    - When a game has cheats loaded, Atmosphere's cheat engine is already attached to it, so the glass copies the picture from the screen with the VIC instead (`nx-ovlloader v2.0.4` or newer), or reads the game through the cheat engine with an older `nx-ovlloader`
+    - VIC (`nx-ovlloader v2.0.4` or newer): in games it copies the picture on screen with the Switch's video image compositor, once it has found the game's buffer. No debugger on the game and little CPU work, with or without cheats, and for homebrew.
+    - Live: until then (or with an older `nx-ovlloader`) it reads each frame straight from the game, read-only. On the HOME menu and in applets it reads the frames the system is showing.
+    - Screenshots where neither works (the Album, homebrew in applet mode). A game held by another debugger with no VIC to read it gets the normal background or wallpaper.
 - A background worker thread does the reading and blurring. The renderer draws the latest blurred strip each frame
 - Controls for the overlay loop: `newSession`, `dropFrames`, `refreshFrames`, `wakeForShow`, `hasFrame`, `unavailable`, `shutdown`, `stopForPowerOff`
 - `sharedAlloc` / `sharedFree`: the glass and the wallpaper share one block of memory, so switching between them doesn't fragment the heap

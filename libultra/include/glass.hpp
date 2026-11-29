@@ -176,7 +176,7 @@ namespace ult::glass {
     bool hasFrame();                               // this showing has a glass frame
     bool unavailable();                            // no glass for now (normal background): nothing to wait for
     // The game in front (or vi at HOME) is held by another debugger, so the glass can't show it
-    // (Switch Frame Tap streaming; the cheat engine with "With Cheats" off). The renderer then
+    // (Switch Frame Tap streaming, the cheat engine) and the VIC can't either. The renderer then
     // releases the glass and shows the wallpaper (ult::glassFallback) until heldCheckFree().
     bool heldByOther();
     // Glass being switched on with the wallpaper up (render thread, worker stopped): true if the

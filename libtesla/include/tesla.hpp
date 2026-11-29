@@ -5433,15 +5433,16 @@ namespace tsl {
                 }
 
                 // The layer may have moved since this glass was captured (dragged, as UltraGB's free
-                // overlay is): shift it by that much so it stays in place on screen
+                // overlay is): shift it by that much so it stays in place on screen. A strip starts at
+                // the 8 px cell its x is in, so the rest of x shifts it too.
                 const u32 shownEdge = (s_moveLayerX >= 0 && s_moveReady) ? s_moveEdge : ult::layerEdge;
-                s32 shift = static_cast<s32>(shownEdge) - static_cast<s32>(s_shownX);
+                s32 shift = static_cast<s32>(shownEdge) - static_cast<s32>(s_shownX & ~7u);
             #if USING_LIVE_LOGGING_DIRECTIVE
                 {   // Live log: strips shown at a place other than the one they were made for (first 8 per showing)
                     static u32 s_logSess = ~0u, s_logN = 0;
                     const u32 sessL = s_session.load(std::memory_order_acquire);
                     if (sessL != s_logSess) { s_logSess = sessL; s_logN = 0; }
-                    if (ult::glassLog && s_seenGen != genBefore && shift != 0 && s_logN < 8) {
+                    if (ult::glassLog && s_seenGen != genBefore && shownEdge != s_shownX && s_logN < 8) {
                         ++s_logN;
                         ult::glass::live::log("backdrop: strip made for x %u shown at x %u (layer edge %u, cfg x %u, move %d)",
                                               s_shownX, shownEdge, ult::layerEdge, (unsigned)cfg::LayerPosX, (int)s_moveLayerX);
@@ -5785,6 +5786,7 @@ namespace tsl {
                 // ── This frame's strip (crossfade from the previous one for slow sources) ──
                 static u32  s_seen = 0, s_key = 0, s_prevKey = 0, s_sess = ~0u, s_epoch = 0, s_noiseEpoch = 0;
                 static bool s_hasPrev = false, s_first = true, s_drewSince = false;
+                static bool s_afterHold = false;                 // the overlay was held back for this first frame
                 static u64  s_tick = 0, s_waitNs = 0;
                 static u64  s_fadeInTick = 0;                     // the fade-in's start (its first glass frame)
                 static u32  s_mixKey[4] = {};                     // what mix holds (skips an unchanged mix)
@@ -5817,6 +5819,7 @@ namespace tsl {
                     }
                     return false;
                 }
+                if (!s_drewSince) s_afterHold = s_waitNs != 0;
                 s_drewSince = true;
                 why(0, s_key);
                 const bool newFrame = s_seen != before;
@@ -5841,6 +5844,12 @@ namespace tsl {
                 const bool fadeIn = s_first;
                 if (s_first && t256 >= 256u) s_first = false;
                 if (fadeIn && s_opacity < 0.999f) t256 = 256u;    // the overlay fades in as a whole
+                // The overlay was held back until this glass existed: it appears with it, at full strength
+                // (as the menus do after a hold), not fading in from the tint inside a box already shown
+                if (fadeIn && s_afterHold) {
+                    t256 = 256u;
+                    s_first = false;
+                }
 
                 // ── Colour mix, per cell (as the menus): saturation 1.5x, tint, highlight
                 // compression (glass_darkness), alpha (premultiplied), and the scale to 0..240
@@ -17227,7 +17236,7 @@ namespace tsl {
                 s_prevLoopNs = loopNowNs;
             #if !IS_STATUS_MONITOR_DIRECTIVE
                 // The game in front (or vi at HOME) is held by another debugger and the glass can't
-                // show it (Switch Frame Tap streaming; the cheat engine with "With Cheats" off): the
+                // show it (no VIC to read it: an older nx-ovlloader, or its buffer not found): the
                 // wallpaper takes the glass's place. They share one block of memory, so the glass is
                 // released for it. Checked again only on events, on a small thread that sleeps until
                 // asked (this thread never waits on the IPC): when the overlay is shown and after a
@@ -17241,7 +17250,6 @@ namespace tsl {
                 static u8  s_fbStep = 0;                                       // ... next of the 4 (4 = none)
                 static u32 s_fbSession = ~0u;
                 static bool s_fbGlassOff = false;                              // glass switched off while in it
-                static bool s_fbCheats = false;                                // "With Cheats" as of the last look
                 if (ult::useFrostedGlass && !ult::limitedMemory) {
                     if (!ult::glassFallback.load(std::memory_order_acquire)) {
                         if (ult::glass::heldByOther()) {
@@ -17249,7 +17257,6 @@ namespace tsl {
                             s_fbHoldNs = (s_fbExitNs && loopNowNs - s_fbExitNs < 3'000'000'000ULL) ? 1'500'000'000ULL : 0;
                             s_fbEnterNs = loopNowNs;
                             s_fbSession = ult::glass::s_session.load(std::memory_order_acquire);
-                            s_fbCheats = ult::glassWithCheats;
                             ult::glassFallback.store(true, std::memory_order_release);
                         #if USING_LIVE_LOGGING_DIRECTIVE
                             if (ult::glassLog) ult::glass::live::log("held process: glass released, wallpaper in its place");
@@ -17286,15 +17293,6 @@ namespace tsl {
                         if (sess != s_fbSession || home != s_fbHomeSeen) {
                             s_fbSession = sess;
                             s_fbHomeSeen = home;
-                            s_fbEventNs = loopNowNs;
-                            s_fbStep = 0;
-                        }
-
-                        // "With Cheats" switched: look again right away (a game the cheat engine holds is
-                        // read through it once it's on), without the hold against flipping back and forth
-                        if (ult::glassWithCheats != s_fbCheats) {
-                            s_fbCheats = ult::glassWithCheats;
-                            s_fbHoldNs = 0;
                             s_fbEventNs = loopNowNs;
                             s_fbStep = 0;
                         }
