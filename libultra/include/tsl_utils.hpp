@@ -64,10 +64,12 @@ namespace ult {
 
     void formatTimestamp(time_t t, char* buf, size_t bufSize);
 
-    // localtime / strftime without newlib's time-zone and integer-printf code (~25 KB): no TZ is
-    // ever set here, so local time is UTC (what localtime gives then), and formatTime() is newlib's
-    // C-locale strftime (same conversions, flags, widths, results and 0 on overflow or an unknown
-    // conversion), with %z / %Z / %s as newlib gives them without TZ.
+    // localtime / strftime without newlib's time-zone and integer-printf code (~25 KB). localTime()
+    // applies the console's time zone as newlib's localtime did with the TZ libnx sets (a fixed offset,
+    // read by readTimeZone() at startup), and formatTime() is newlib's C-locale strftime (same
+    // conversions, flags, widths, results and 0 on overflow or an unknown conversion), %z / %Z / %s
+    // from that zone.
+    void readTimeZone();                         // (__appInit, with the time service open)
     struct tm* localTime(time_t t, struct tm* out);
     size_t formatTime(char* s, size_t maxsize, const char* format, const struct tm* t);
 

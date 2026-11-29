@@ -20717,6 +20717,7 @@ extern "C" {
         // Time initializations
         if R_SUCCEEDED(timeInitialize()) {
             __libnx_init_time();
+            ult::readTimeZone();                                // (ult::localTime's zone)
             timeExit();
         }
 

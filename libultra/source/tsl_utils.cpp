@@ -35,8 +35,34 @@ extern "C" { // assertion override
 
 namespace ult {
 
+    namespace {
+        // The console's time zone (readTimeZone): what libnx puts in TZ at startup and newlib's localtime
+        // applied, a fixed offset with no daylight saving rule. As newlib reads that TZ: "GMT" at 0
+        // without one, an unnamed 0 for a name under 3 characters.
+        long s_zoneEast = 0;                             // seconds east of UTC
+        char s_zoneName[8] = "GMT";
+
+        // The offset for a time with that tm_isdst (0 for -1, and for 1: newlib's daylight saving
+        // rule, unset)
+        inline long zoneEast(int isdst) {
+            return isdst == 0 ? s_zoneEast : 0;
+        }
+    }
+
+    void readTimeZone() {
+        u64 now;
+        TimeCalendarAdditionalInfo info;
+        if (R_FAILED(timeGetCurrentTime(TimeType_Default, &now)) ||
+            R_FAILED(timeToCalendarTimeWithMyRule(now, nullptr, &info))) return;   // (libnx sets no TZ then)
+        info.timezoneName[7] = '\0';                     // (libnx's TZ: 7 at most)
+        const bool named = strlen(info.timezoneName) >= 3;
+        memcpy(s_zoneName, named ? info.timezoneName : "", named ? 8 : 1);
+        s_zoneEast = named ? info.offset : 0;
+    }
+
     struct tm* localTime(time_t t, struct tm* out) {
-        return gmtime_r(&t, out);
+        const time_t local = t + s_zoneEast;
+        return gmtime_r(&local, out);                    // (tm_isdst 0, as newlib's without daylight saving)
     }
 
     namespace {
@@ -332,10 +358,11 @@ namespace ult {
                     break;
                 }
                 case 's':
-                    // seconds since the epoch (the time-zone offset is 0 without TZ)
+                    // seconds since the epoch, the zone's offset taken out
                     len = putInt(&s[count], maxsize - count,
                                  (((((long long)t->tm_year - 69) / 4 - (t->tm_year - 1) / 100 + (t->tm_year + 299) / 400 +
-                                    (t->tm_year - 70) * 365 + t->tm_yday) * 24 + t->tm_hour) * 60 + t->tm_min) * 60 + t->tm_sec, 1);
+                                    (t->tm_year - 70) * 365 + t->tm_yday) * 24 + t->tm_hour) * 60 + t->tm_min) * 60 + t->tm_sec -
+                                 zoneEast(t->tm_isdst), 1);
                     if (!fits()) return 0;
                     break;
                 case 'S':
@@ -416,13 +443,19 @@ namespace ult {
                     break;
                 }
                 case 'z':
-                    if (t->tm_isdst >= 0) {                          // (UTC without TZ, newlib's "%+03ld%.2ld")
-                        len = putStr(&s[count], maxsize - count, "+0000", 5);
+                    if (t->tm_isdst >= 0) {                          // newlib's "%+03ld%.2ld"
+                        const long east = zoneEast(t->tm_isdst);
+                        const long h = labs(east / 3600), m = labs(east / 60) % 60;   // (libnx: under 24 hours)
+                        const char z[] = { east / 3600 < 0 ? '-' : '+', char('0' + h / 10), char('0' + h % 10),
+                                           char('0' + m / 10), char('0' + m % 10) };
+                        len = putStr(&s[count], maxsize - count, z, 5);
                         if (!fits()) return 0;
                     }
                     break;
                 case 'Z':
-                    if (t->tm_isdst >= 0 && !copy("GMT")) return 0;     // (newlib's name without TZ)
+                    if (t->tm_isdst >= 0) {                          // (one name: no daylight saving part)
+                        if (!copy(s_zoneName)) return 0;
+                    }
                     break;
                 case '%':
                     if (count < maxsize - 1) s[count++] = '%';
