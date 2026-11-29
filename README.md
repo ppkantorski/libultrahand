@@ -18,7 +18,7 @@ An enhanced fork of [**libtesla**](https://github.com/WerWolv/libtesla) (origina
 ### Rendering & UI
 - Fully anti-aliased rendering of rounded rects, uniform rounded rects, bordered rounded rects, and circles
 - Frosted glass backdrop: a blurred, tinted copy of whatever is behind the overlay (live in games, and on the HOME menu and in applets). Every libultrahand overlay gets it automatically when `Frosted Glass` is on in Ultrahand (6 MB of overlay memory or more)
-- Full color (8-bit) wallpapers and glass with more than 8 MB of overlay memory
+- Full color (8-bit) wallpapers and glass, and a sharper glass capture, with more than 8 MB of overlay memory
 - NEON fills, blending, and glyph drawing; small shapes are drawn without spawning render threads
 - Global alpha limiter for smooth show/hide transitions and glyph rendering
 - Rewritten `List` class with `jumpToItem`, proper wall handling, and no pointer caching
@@ -27,6 +27,7 @@ An enhanced fork of [**libtesla**](https://github.com/WerWolv/libtesla) (origina
 - `ToggleListItem`, `CategoryHeader` (with right-side value display), and other standard UI elements
 - `OverlayFrame` / `HeaderOverlayFrame` with auto-scrolling titles and subtitles
 - `swapTo` page navigation with crash-safe rapid input handling
+- Page scroll memory: a page rebuilt by `swapTo` (back from a submenu, a refresh) comes back where it was scrolled. A `Gui` that shows several lists (modes, sections) overrides `pageKey()` so each keeps its own place. Define `USING_PAGE_SCROLL_MEMORY=0` to leave it out
 - Font Manager with universal glyph cache and full multi-language glyph support
 - Smooth list item text scrolling, shake-highlight at list boundaries
 
@@ -307,6 +308,8 @@ CXXFLAGS += -DUSING_GLASS_PANEL_DIRECTIVE=1
 CFLAGS   += -DGLASS_PANEL_MAX_W=160 -DGLASS_PANEL_MAX_H=90
 CXXFLAGS += -DGLASS_PANEL_MAX_W=160 -DGLASS_PANEL_MAX_H=90
 ```
+
+With more than 8 MB of overlay memory the panels get the sharper capture. When the heap is too tight for the full one, the glass captures half the screen's height around the panels instead (about half the memory). A panel that waits for its first glass frame appears with it at full strength.
 
 ### Glass One Buffer
 
