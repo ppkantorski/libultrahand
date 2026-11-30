@@ -1592,7 +1592,7 @@ namespace tsl {
          * @param value Combo string
          * @return Key codes
          */
-        static u64 comboStringToKeys(const std::string &value) {
+        inline u64 comboStringToKeys(const std::string &value) {
             u64 keyCombo = 0x00;
             for (const auto& key : ult::split(ult::removeWhiteSpaces(value), '+')) {
                 keyCombo |= hlp::stringToKeyCode(key);
@@ -9174,11 +9174,11 @@ namespace tsl {
 
 
         // Dynamic logo in effect: Uniform Logo (one colour for the whole logo) wins over it.
-        static inline bool dynamicLogoOn() { return ult::useDynamicLogo && !ult::useUniformLogo; }
+        inline bool dynamicLogoOn() { return ult::useDynamicLogo && !ult::useUniformLogo; }
 
         //#if IS_LAUNCHER_DIRECTIVE
         // Simple utility function to draw the dynamic "Ultra" part of the logo
-        static s32 drawDynamicUltraText(gfx::Renderer* renderer, s32 startX, s32 y, u32 fontSize, 
+        inline s32 drawDynamicUltraText(gfx::Renderer* renderer, s32 startX, s32 y, u32 fontSize, 
                                        const tsl::Color& staticColor, bool useNotificationMethod = false) {
             static constexpr double cycleDuration = 2.0;
             s32 currentX = startX;

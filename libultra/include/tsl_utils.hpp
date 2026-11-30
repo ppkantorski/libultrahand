@@ -58,7 +58,7 @@ struct SwapDepth {
 
 namespace ult {
 
-    static inline u64 nowNs() {
+    inline u64 nowNs() {   // (inline, not static: one copy for all files)
         return armTicksToNs(armGetSystemTick());
     }
 
