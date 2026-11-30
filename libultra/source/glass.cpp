@@ -4197,7 +4197,10 @@ namespace ult::glass {
         // The groups [g0, g1) of `small` from the copy: [1 3 3 1] down over the rows made across (a band:
         // its 45 cell rows from 90 half rows)
         inline void tentCells(u8* small, u32 g0, u32 g1) {
-            const u32 c0 = g0 * 16, c1 = g1 * 16, x0 = g0 * 8, x1 = g1 * 8, nh = s_outH / 2;
+            // Half rows: half the output's height at 640 wide (its 2x2 sums, or the VIC's 320 wide copy
+            // of it), all of it at 320 wide (the output is the half grid itself)
+            const u32 c0 = g0 * 16, c1 = g1 * 16, x0 = g0 * 8, x1 = g1 * 8;
+            const u32 nh = s_outW == 640 ? s_outH / 2 : s_outH;
             if (s_chainOn) {                                     // (the VIC wrote it: cached lines dropped)
                 if (g0 == 0 && g1 == kGroups) armDCacheFlush(s_scratch, kHalfW * 4 * nh);
                 else for (u32 y = 0; y < nh; ++y) armDCacheFlush(s_scratch + (y * kHalfW + c0) * 4, (c1 - c0) * 4);

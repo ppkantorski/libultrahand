@@ -508,7 +508,10 @@ namespace ult {
         }
 
         if (hexSum == -1) {
-            const std::string customHexPattern = asciiToHex(customAsciiPattern);
+            // '#' marks a raw hex pattern, as in hexEditByCustomOffset (same cache key, so the
+            // two must turn a pattern into the same bytes).
+            const std::string customHexPattern = (customAsciiPattern[0] == '#')
+                ? customAsciiPattern.substr(1) : asciiToHex(customAsciiPattern);
             const std::vector<std::string> offsets = findHexDataOffsets(filePath, customHexPattern);
 
             if (!offsets.empty() && offsets.size() > occurrence) {
