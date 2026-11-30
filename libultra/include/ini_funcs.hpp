@@ -60,7 +60,9 @@ namespace ult {
         std::string color;
         std::string show_version;
         std::string show_widget;
-        
+
+        [[gnu::noinline]] PackageHeader();               // (ini_funcs.cpp: one copy, not one per use)
+
         void clear() {
             title.clear();
             display_title.clear();

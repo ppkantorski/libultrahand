@@ -836,7 +836,7 @@ namespace ult::glass {
 #endif
 
     // The strip for `key` out of the last capture.
-    inline void cropTo(const u8* small, u32 key, Strip& out) {
+    [[gnu::noinline]] inline void cropTo(const u8* small, u32 key, Strip& out) {
     #if ULT_GLASS_REGIONS
         if (isRegion(key)) { cropRegion(small, geoOf(key), out); return; }
     #endif
@@ -3585,6 +3585,7 @@ namespace ult::glass {
         // no new one is queued and its buffers stay pinned until the syncpoint reaches its fence.
         inline bool s_pending = false;
         inline u32  s_pendFence = 0;
+        inline bool s_fenceBack = false;             // the last submit gave its fence back (submitWait)
     #if USING_LIVE_LOGGING_DIRECTIVE
         inline u64  s_pendNs = 0;
         inline u32  s_checks = 0;                    // done-checks (syncpoint reads), for the 5 s line
@@ -3910,54 +3911,6 @@ namespace ult::glass {
             w = (w & ~(m << (bit & 63))) | ((v & m) << (bit & 63));
         }
 
-        // Averages of the VIC's output (2x2 or 4x4) into the 160x90 RGB picture, rounded as
-        // (sum + half) >> shift, for the groups of 8 cells [g0, g1) (the rest of `small` is left
-        // as it is). Each source row's part is read front to back (16 pixels at a time summed in pairs
-        // into per-column totals) with prefetch of the same columns whole rows ahead, at least 4 KB
-        // (more than a memory read takes while the game is running): the memory streams in rather than
-        // a miss per line. With 4x4, two neighbouring totals are added up for each output pixel.
-        inline void toSmall(const u8* out, u8* small, u32 g0, u32 g1) {
-            const bool four = s_outW == 640;
-            const u32 rows = four ? 4 : 2, perG = four ? 2 : 1;      // 16-pixel chunks per 8 cells
-            const u32 chunks = (g1 - g0) * perG, rowBytes = s_outW * 4;
-            const u32 ahead = (4096 + rowBytes - 1) / rowBytes * rowBytes;   // 2 rows of 640, 4 of 320
-            const int16x8_t shift = vdupq_n_s16(four ? -4 : -2);
-            alignas(16) u16 acc[40 * 24];                // per 16 pixels across: r g b pair totals (8 each)
-        #if ULT_GLASS_REGIONS
-            const u32 ny = s_outH / rows;                // (a 640x180 band: 45 cell rows)
-        #else
-            constexpr u32 ny = 90;
-        #endif
-            for (u32 y = 0; y < ny; ++y) {
-                memset(acc, 0, chunks * 48);
-                for (u32 j = 0; j < rows; ++j) {
-                    const u8* p = out + (y * rows + j) * rowBytes + g0 * perG * 64;
-                    for (u16* a = acc, * const e = acc + chunks * 24; a < e; a += 24, p += 64) {
-                        __builtin_prefetch(p + ahead, 0, 0);
-                        const uint8x16x4_t t = vld4q_u8(p);
-                        vst1q_u16(a,      vpadalq_u8(vld1q_u16(a),      t.val[0]));
-                        vst1q_u16(a + 8,  vpadalq_u8(vld1q_u16(a + 8),  t.val[1]));
-                        vst1q_u16(a + 16, vpadalq_u8(vld1q_u16(a + 16), t.val[2]));
-                    }
-                }
-
-                const u16* a = acc;
-                auto avg = [&](u32 k) {
-                    uint16x8_t v = vld1q_u16(a + k);
-                    if (four) v = vpaddq_u16(v, vld1q_u16(a + 24 + k));
-                    return vmovn_u16(vrshlq_u16(v, shift));
-                };
-                u8* sp = small + (y * kSrcW + g0 * 8) * 3;
-                for (u32 g = g0; g < g1; ++g, sp += 24, a += four ? 48 : 24) {
-                    uint8x8x3_t px;
-                    px.val[0] = avg(0);
-                    px.val[1] = avg(8);
-                    px.val[2] = avg(16);
-                    vst3_u8(sp, px);
-                }
-            }
-        }
-
         // The job description (Tegra X1 VIC 4.0 config struct, libdrm's vic40.h layout), {bit, width}.
         // Fixed, {bit, width, value}: output s_outW x s_outH A8B8G8R8 (bytes R, G, B, A), pitch linear,
         // constant alpha, slot 0 on, 2-tap scaler.
@@ -3967,8 +3920,8 @@ namespace ult::glass {
             { 352, 14, 16383 }, { 366, 14, 16383 },      // (no chroma)
             { 1152, 1, 1 }, { 1160, 1, 1 },              // slot 0 on, current field
             // Scaler filter length Y / X, 2 taps (0: 1 tap, a point sample). At 1280 -> 640 an output pixel
-            // is the mean of a 2x2 block, so toSmall's 4x4 covers all 64 pixels of a cell, as a capture (320
-            // wide: 16 of 64)
+            // is the mean of a 2x2 block, so every pixel of the screen counts, as in a capture (320 wide:
+            // 1 in 4)
             { 1172, 2, 1 }, { 1174, 2, 1 },
             { 1290, 10, 1023 },                          // soft clamp high
             { 1312, 10, 1023 }, { 1322, 1, 1 },          // planar alpha, constant alpha
@@ -4002,16 +3955,13 @@ namespace ult::glass {
         inline constexpr u32 kCmdWords = sizeof(kCmds) / 4, kSlotWord = 15;
 
         // ── Averaging by the VIC (a game, 640x360 output) ─────────────────────────
-        // Two more jobs after the copy, in the same submit: 640x360 to 320x180, then to 160x90. At exactly
-        // 2:1 the 2 taps are each pixel pair's mean, so 160x90 holds each 4x4 block's mean (what toSmall
-        // works out, within 2 of 255). Output into the screenshot buffer (only the worker uses either).
-        // Not for vi's buffer (HOME, applets) or a 320x180 output: there the extra VIC time costs more
-        // than the CPU time it saves.
-        inline constexpr u32 kCfg2Off = 0x700, kCfg3Off = 0x1200;   // the two jobs' descriptions
-        inline constexpr u32 kHalfBytes = 0x39000;                   // 320x180 RGBA, page rounded
-        inline constexpr u32 kCellPitch = 192;                       // 160x90's rows padded to 768 bytes
-        inline constexpr u32 kCellBytes = kCellPitch * 4 * 90;
-        inline constexpr u32 kScratchBytes = kHalfBytes + ((kCellBytes + 0xFFF) & ~0xFFFu);
+        // One more job after the copy, in the same submit: 640x360 to 320x180. At exactly 2:1 the 2 taps
+        // are each pixel pair's mean, so it holds each 4x4 block's mean (what the CPU's 2x2 sums of the
+        // output give, within 2 of 255), and the cells are made from it (tentCells). Output into the
+        // screenshot buffer (only the worker uses either). Not for vi's buffer (HOME, applets) or a
+        // 320x180 output: there the extra VIC time costs more than the CPU time it saves.
+        inline constexpr u32 kCfg2Off = 0x700;                       // its description
+        inline constexpr u32 kScratchBytes = 0x39000;                // 320x180 RGBA, page rounded
         inline bool s_chain = false;             // the screenshot buffer is mapped for it
         inline bool s_chainOn = false;           // its jobs are in the command buffer
         inline bool s_scratchStuck = false;      // a timed-out copy may still write the screenshot buffer
@@ -4040,7 +3990,7 @@ namespace ult::glass {
             for (u32 i = 0; i < 11; ++i) put(c, kScene[i][0], kScene[i][1], v[i]);
         }
 
-        // The two jobs, after the copy's (over its INCR_SYNCPT): one syncpoint increment for all
+        // The job, after the copy's (over its INCR_SYNCPT): one syncpoint increment for both
         inline constexpr u32 kChainCmds[] = {
             kM, 0x200 >> 2, 1,
             kM, 0x704 >> 2, (kCfgBytes / 16) << 16,
@@ -4048,13 +3998,7 @@ namespace ult::glass {
             kM, 0x720 >> 2, 0,                           // [11] output
             kM, 0x400 >> 2, 0,                           // [14] input
             kM, 0x300 >> 2, 1u << 8,
-            kM, 0x200 >> 2, 1,
-            kM, 0x704 >> 2, (kCfgBytes / 16) << 16,
-            kM, 0x708 >> 2, 0,                           // [26] config
-            kM, 0x720 >> 2, 0,                           // [29] output
-            kM, 0x400 >> 2, 0,                           // [32] input
-            kM, 0x300 >> 2, 1u << 8,
-            (2u << 28) | 1, 1u << 8,                     // [37] | syncpoint
+            (2u << 28) | 1, 1u << 8,                     // [19] | syncpoint
         };
 
         inline void writeChain() {
@@ -4063,10 +4007,7 @@ namespace ult::glass {
             cmd[8] = (s_blockIova + kCfg2Off) >> 8;
             cmd[11] = s_scratchIova >> 8;
             cmd[14] = (s_blockIova + kOutOff) >> 8;
-            cmd[26] = (s_blockIova + kCfg3Off) >> 8;
-            cmd[29] = (s_scratchIova + kHalfBytes) >> 8;
-            cmd[32] = s_scratchIova >> 8;
-            cmd[37] |= s_syncpt;
+            cmd[19] |= s_syncpt;
             s_cmdWords = kCmdWords - 2 + sizeof(kChainCmds) / 4;
         }
 
@@ -4086,8 +4027,7 @@ namespace ult::glass {
             s_scratchHandle = h;
             s_scratchIova = iova;
             s_chain = true;
-            writeCfg(kCfg2Off, 640, s_outH, 320, s_outH / 2, 320);           // (a band: 640x180 -> 160x45)
-            writeCfg(kCfg3Off, 320, s_outH / 2, 160, s_outH / 4, kCellPitch);
+            writeCfg(kCfg2Off, 640, s_outH, 320, s_outH / 2, 320);           // (a band: 640x180 -> 320x90)
         }
 
         // The block's fixed contents, written once: the job description's fixed fields (grab() writes the
@@ -4103,7 +4043,7 @@ namespace ult::glass {
             s_cmdWords = kCmdWords;
         }
 
-        // The two jobs in (a game) or out (vi's buffer) of the command buffer; out: the copy's INCR_SYNCPT back
+        // The job in (a game) or out (vi's buffer) of the command buffer; out: the copy's INCR_SYNCPT back
         inline void setChainOn(bool on) {
             s_chainOn = on;
             if (on) {
@@ -4191,30 +4131,6 @@ namespace ult::glass {
             setTargetAt(kCfgOff, s_outW, g0, g1);
             if (!s_chainOn) return;
             setTargetAt(kCfg2Off, 320, g0, g1);
-            setTargetAt(kCfg3Off, 160, g0, g1);
-        }
-
-        // The VIC's 160x90 values of the groups [g0, g1) into `small` (RGB): cached lines dropped first
-        inline void fromCells(u8* small, u32 g0, u32 g1) {
-            u8* const cells = s_scratch + kHalfBytes;
-            armDCacheFlush(cells, kCellBytes);
-        #if ULT_GLASS_REGIONS
-            const u32 ny = s_outH / 4;                   // (a band: 45 rows)
-        #else
-            constexpr u32 ny = kSrcH;
-        #endif
-            for (u32 y = 0; y < ny; ++y) {
-                const u8* p = cells + (y * kCellPitch + g0 * 8) * 4;
-                u8* sp = small + (y * kSrcW + g0 * 8) * 3;
-                for (u32 g = g0; g < g1; ++g, p += 32, sp += 24) {
-                    const uint8x8x4_t t = vld4_u8(p);
-                    uint8x8x3_t px;
-                    px.val[0] = t.val[0];
-                    px.val[1] = t.val[1];
-                    px.val[2] = t.val[2];
-                    vst3_u8(sp, px);
-                }
-            }
         }
 
         // Drops the output's cache lines for the groups [g0, g1) before the CPU reads what the VIC wrote
@@ -4227,6 +4143,91 @@ namespace ult::glass {
             }
             for (u32 y = 0; y < s_outH; ++y)
                 armDCacheFlush(const_cast<u8*>(out + y * rowBytes + g0 * px * 4), (g1 - g0) * px * 4);
+        }
+
+        // ── The 160x90 cells ─────────────────────────────────────────────────────
+        // Each cell weighs the 16x16 screen pixels around its centre, separable [1 3 3 1] over the
+        // 320-wide half grid (each half pixel a 4x4 mean). A plain 8x8 mean let detail finer than the
+        // cells through: moving across their edges it flipped them brighter / darker and folded into
+        // coarse patterns sliding at the wrong speed (the shimmer and scooting behind scrolling text).
+        // A flat area gives the same value either way. Edges: the nearest half pixel (screen edges, the
+        // ends of a part copy, which are margin cells the crops don't read, and a band's top / bottom,
+        // inside the crops' blur margin).
+        inline constexpr u32 kHalfW = 320;
+
+        // One half-grid row, columns [c0, c1), as 4x the mean (sums of 4), planar R / G / B at
+        // h[c][1 + x], with the nearest value one past each end
+        inline void halfRow(u16 (*h)[kHalfW + 2], u32 y, u32 c0, u32 c1) {
+            if (s_outW == 640 && !s_chainOn) {                   // the output's 2x2 sums
+                const u8* p0 = s_block + kOutOff + (2 * y * 640 + 2 * c0) * 4;
+                const u8* p1 = p0 + 640 * 4;
+                for (u32 x = c0; x < c1; x += 8, p0 += 64, p1 += 64) {
+                    __builtin_prefetch(p0 + 4 * 640 * 4, 0, 0);    // (two half rows ahead: over 4 KB)
+                    __builtin_prefetch(p1 + 4 * 640 * 4, 0, 0);
+                    const uint8x16x4_t a = vld4q_u8(p0), b = vld4q_u8(p1);
+                    for (u32 c = 0; c < 3; ++c)
+                        vst1q_u16(&h[c][1 + x], vpadalq_u8(vpaddlq_u8(a.val[c]), b.val[c]));
+                }
+            } else {                                             // means already: the VIC's 320x180, or a 320 output
+                const u8* p = (s_chainOn ? s_scratch : s_block + kOutOff) + (y * kHalfW + c0) * 4;
+                for (u32 x = c0; x < c1; x += 16, p += 64) {
+                    __builtin_prefetch(p + 4 * kHalfW * 4, 0, 0);
+                    const uint8x16x4_t a = vld4q_u8(p);
+                    for (u32 c = 0; c < 3; ++c) {
+                        vst1q_u16(&h[c][1 + x], vshll_n_u8(vget_low_u8(a.val[c]), 2));
+                        vst1q_u16(&h[c][9 + x], vshll_n_u8(vget_high_u8(a.val[c]), 2));
+                    }
+                }
+            }
+            for (u32 c = 0; c < 3; ++c) {
+                h[c][c0] = h[c][1 + c0];
+                h[c][1 + c1] = h[c][c1];
+            }
+        }
+
+        // [1 3 3 1] across, cells [x0, x1): cell x from half columns 2x-1 .. 2x+2 (at most 8160)
+        inline void tentAcross(const u16 (*h)[kHalfW + 2], u16 (*o)[kSrcW], u32 x0, u32 x1) {
+            for (u32 c = 0; c < 3; ++c)
+                for (u32 x = x0; x < x1; x += 8) {
+                    const uint16x8x2_t a = vld2q_u16(&h[c][2 * x]), b = vld2q_u16(&h[c][2 * x + 2]);
+                    vst1q_u16(&o[c][x], vmlaq_n_u16(vaddq_u16(a.val[0], b.val[1]), vaddq_u16(a.val[1], b.val[0]), 3));
+                }
+        }
+
+        // The groups [g0, g1) of `small` from the copy: [1 3 3 1] down over the rows made across (a band:
+        // its 45 cell rows from 90 half rows)
+        inline void tentCells(u8* small, u32 g0, u32 g1) {
+            const u32 c0 = g0 * 16, c1 = g1 * 16, x0 = g0 * 8, x1 = g1 * 8, nh = s_outH / 2;
+            if (s_chainOn) {                                     // (the VIC wrote it: cached lines dropped)
+                if (g0 == 0 && g1 == kGroups) armDCacheFlush(s_scratch, kHalfW * 4 * nh);
+                else for (u32 y = 0; y < nh; ++y) armDCacheFlush(s_scratch + (y * kHalfW + c0) * 4, (c1 - c0) * 4);
+            }
+            alignas(16) u16 h[3][kHalfW + 2];
+            alignas(16) u16 rows[4][3][kSrcW];
+            u16 (*r[4])[kSrcW] = { rows[0], rows[1], rows[2], rows[3] };
+            auto across = [&](u32 hy, u16 (*o)[kSrcW]) {
+                halfRow(h, hy, c0, c1);
+                tentAcross(h, o, x0, x1);
+            };
+            across(0, r[1]);
+            memcpy(r[0], r[1], sizeof(rows[0]));                 // (row -1: the edge)
+            for (u32 y = 0; y < nh / 2; ++y) {
+                across(2 * y + 1, r[2]);                         // r[0] .. r[3]: half rows 2y-1 .. 2y+2
+                if (2 * y + 2 < nh) across(2 * y + 2, r[3]);
+                else memcpy(r[3], r[2], sizeof(rows[0]));
+                u8* sp = small + (y * kSrcW + x0) * 3;
+                for (u32 x = x0; x < x1; x += 8, sp += 24) {
+                    uint8x8x3_t px;
+                    for (u32 c = 0; c < 3; ++c) {
+                        const uint16x8_t v = vmlaq_n_u16(vaddq_u16(vld1q_u16(&r[0][c][x]), vld1q_u16(&r[3][c][x])),
+                                                         vaddq_u16(vld1q_u16(&r[1][c][x]), vld1q_u16(&r[2][c][x])), 3);
+                        px.val[c] = vrshrn_n_u16(v, 8);         // (weights 64, sums of 4)
+                    }
+                    vst3_u8(sp, px);
+                }
+                std::swap(r[0], r[2]);                           // (2y+1, 2y+2 are the next one's 2y-1, 2y)
+                std::swap(r[1], r[3]);
+            }
         }
 
         // Submits the job in the block and waits for it: 1 done, 0 failed (counted in s_fails), -1 still
@@ -4250,6 +4251,15 @@ namespace ult::glass {
             // render thread, so as few as possible: the first after s_firstNs, then every 250 us, up to
             // ~20 ms. s_firstNs follows the copies (done at the first read: 1/16 shorter next time; not
             // yet: 125 us longer; 0.2..2 ms), so it sits just past the copy's own time: ~1 read a copy.
+            // The fence comes back filled in: from then on the syncpoint isn't read before a submit (one
+            // request to nvservices less on each copy). One without it, with nothing read before: not used
+            // (when it's done can't be told), and the next reads the value first again.
+            if (!d[12] && s_fenceBack) {
+                s_fenceBack = false;
+                ++s_fails;
+                return 0;
+            }
+            s_fenceBack = d[12] != 0;
             const u32 fence = d[12] ? d[12] : before + 1;
             u32 now = before;
             bool reached = false;
@@ -4311,11 +4321,8 @@ namespace ult::glass {
             if (r == 0) s_fails = fails;                 // (a check doesn't count against the VIC)
             if (r <= 0) return;
             u8* const out = s_block + kOutOff;
-            if (s_chainOn) fromCells(s_whole, 0, kGroups);
-            else {
-                flushOut(out, 0, kGroups);
-                toSmall(out, s_whole, 0, kGroups);
-            }
+            if (!s_chainOn) flushOut(out, 0, kGroups);
+            tentCells(s_whole, 0, kGroups);
             u32 diff = 0, largest = 0;
             for (u32 y = 0; y < kSrcH; ++y)
                 for (u32 i = (y * kSrcW + g0 * 8) * 3, e = (y * kSrcW + g1 * 8) * 3; i < e; ++i) {
@@ -4437,9 +4444,9 @@ namespace ult::glass {
                 }
         #endif
                 // Our syncpoint before the copy (others move it too: the copy is done when it reaches the
-                // submit's fence)
+                // submit's fence), while the submits don't give the fence back
                 u32 before = 0;
-                if (!syncptRead(before)) {
+                if (!s_fenceBack && !syncptRead(before)) {
                     ++s_fails;
                     return false;
                 }
@@ -4465,8 +4472,7 @@ namespace ult::glass {
             #else
                 u8* const dst = small;
             #endif
-                if (s_chainOn) fromCells(dst, g0, g1);
-                else toSmall(out, dst, g0, g1);
+                tentCells(dst, g0, g1);
         #if ULT_GLASS_REGIONS
             }
             s_smallR0 = !s_band || passes == 2 ? 0 : cb - 45;
@@ -4989,6 +4995,7 @@ namespace ult::glass {
             s_marker = nullptr;
             s_fails = 0;
             s_pending = false;
+            s_fenceBack = false;
             s_state = -1;
         }
     } // namespace vic

@@ -1384,7 +1384,7 @@ namespace tsl {
          * @param f wrapped function
          */
         template<typename F>
-        static inline void doWithSmSession(F f) {
+        [[gnu::noinline]] static inline void doWithSmSession(F f) {
             smInitialize();
             f();
             smExit();
@@ -7854,7 +7854,7 @@ namespace tsl {
              * @brief Exits the renderer and layer
              *
              */
-            void exit() {
+            [[gnu::noinline]] void exit() {
                 if (!this->m_initialized)
                     return;
                 
@@ -8550,7 +8550,7 @@ namespace tsl {
              *
              * @param direction Direction to shake highlight in
              */
-            void inline shakeHighlight(FocusDirection direction, const bool skipFeedback = false) {
+            [[gnu::noinline]] void inline shakeHighlight(FocusDirection direction, const bool skipFeedback = false) {
                 this->m_highlightShaking = true;
                 this->m_highlightShakingDirection = direction;
                 this->m_highlightShakingStartTime = ult::nowNs(); // Changed
@@ -12784,7 +12784,7 @@ namespace tsl {
             // filled accent circle with a pure-white center when selected (i.e. when
             // m_value == ult::CHECKMARK_SYMBOL). When Switch2 style is off this flag
             // has no effect, so the classic checkmark/value rendering is preserved.
-            inline void setRadioSelector(bool enable = true) {
+            [[gnu::noinline]] inline void setRadioSelector(bool enable = true) {
                 if (m_flags.m_radioSelector != enable) {
                     m_flags.m_radioSelector = enable;
                     m_maxWidth = 0;   // force width recalculation on next draw
@@ -12822,15 +12822,15 @@ namespace tsl {
                 }
             }
 
-            inline void disableClickAnimation() {
+            [[gnu::noinline]] inline void disableClickAnimation() {
                 m_flags.m_useClickAnimation = false;
             }
 
-            inline void enableClickAnimation() {
+            [[gnu::noinline]] inline void enableClickAnimation() {
                 m_flags.m_useClickAnimation = true;
             }
 
-            inline void enableShortHoldKey() {
+            [[gnu::noinline]] inline void enableShortHoldKey() {
                 m_flags.m_useShortThreshold = true;
             }
 

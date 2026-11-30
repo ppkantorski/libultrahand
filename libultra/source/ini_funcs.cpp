@@ -90,6 +90,8 @@ namespace ult {
      * @param filePath The path to the INI file.
      * @return The package header structure.
      */
+    PackageHeader::PackageHeader() = default;
+
     PackageHeader getPackageHeaderFromIni(const std::string& filePath) {
         auto fileMutex = getFileMutex(filePath);
         std::shared_lock<std::shared_mutex> lock(*fileMutex);

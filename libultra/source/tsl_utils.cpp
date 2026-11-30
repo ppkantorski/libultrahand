@@ -360,8 +360,8 @@ namespace ult {
                     // seconds since the epoch, the zone's offset taken out
                     const long long days = ((long long)t->tm_year - 69) / 4 - (t->tm_year - 1) / 100 +
                                            (t->tm_year + 299) / 400 + (t->tm_year - 70) * 365 + t->tm_yday;
-                    len = putInt(&s[count], maxsize - count,
-                                 ((days * 24 + t->tm_hour) * 60 + t->tm_min) * 60 + t->tm_sec - zoneEast(t->tm_isdst), 1);
+                    const long long secs = ((days * 24 + t->tm_hour) * 60 + t->tm_min) * 60 + t->tm_sec;
+                    len = putInt(&s[count], maxsize - count, secs - zoneEast(t->tm_isdst), 1);
                     if (!fits()) return 0;
                     break;
                 }
@@ -600,7 +600,7 @@ namespace ult {
     
     u16 activeHeaderHeight = 98;
 
-    bool consoleIsDocked() {
+    [[gnu::noinline]] bool consoleIsDocked() {
         Result rc = apmInitialize();
         if (R_FAILED(rc)) return false;
         
@@ -1421,7 +1421,7 @@ namespace ult {
     // Glass memory and wallpaper take turns in one block (glass::sharedAlloc): with glass off
     // and a wallpaper about to load, the glass memory goes first (it is taken back when glass
     // is switched on again).
-    static inline void releaseGlassForWallpaper() {
+    [[gnu::noinline]] static inline void releaseGlassForWallpaper() {
     #if !IS_STATUS_MONITOR_DIRECTIVE
         if (!limitedMemory) glass::release();
     #endif

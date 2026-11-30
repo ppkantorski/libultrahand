@@ -692,7 +692,7 @@ namespace ult::anim {
         }
     }
 
-    bool startFromPath(const std::string& path, bool resume) {
+    [[gnu::noinline]] bool startFromPath(const std::string& path, bool resume) {
         stop();
         if (path.empty()) return false;
 

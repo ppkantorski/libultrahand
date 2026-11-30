@@ -30,7 +30,7 @@ namespace ult {
         return std::string(buffer);
     }
     
-    int stoi(const std::string& str, std::size_t* pos, int base) {
+    [[gnu::noinline]] int stoi(const std::string& str, std::size_t* pos, int base) {
         char* end;
         const long result = std::strtol(str.c_str(), &end, base);
     

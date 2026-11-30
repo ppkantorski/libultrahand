@@ -238,7 +238,7 @@ namespace ult {
     // Reads WAV → rawBuf (16-bit, native channels, no volume applied).
     // Rejects source rates > 48 kHz. Calls growPlayBuf() after a successful load.
     // Must be called under m_audioMutex.
-    bool Audio::loadSoundFromWav(SoundType type, const char* path) {
+    [[gnu::noinline]] bool Audio::loadSoundFromWav(SoundType type, const char* path) {
         const uint32_t idx = static_cast<uint32_t>(type);
         if (!m_initialized || idx >= static_cast<uint32_t>(SoundType::Count)) return false;
 

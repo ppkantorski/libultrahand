@@ -56,7 +56,7 @@ namespace ult {
 
     // Returns the appropriate preset based on the current controller mode.
     // Handheld mode uses handheldHapticsPreset; all others use defaultHapticsPreset.
-    static inline const HidVibrationValue& getHapticsPreset() {
+    [[gnu::noinline]] static inline const HidVibrationValue& getHapticsPreset() {
         return cachedHandheldStyle ? handheldHapticsPreset : defaultHapticsPreset;
     }
 
@@ -147,7 +147,7 @@ namespace ult {
         sendVibration(&vibrationStop);
     }
 
-    void rumbleHoldBeat(int pct) {
+    [[gnu::noinline]] void rumbleHoldBeat(int pct) {
         if (pct < 0) {
             sendVibration(&vibrationStop);
             return;
