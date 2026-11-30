@@ -1243,7 +1243,14 @@ namespace ult::glass {
         inline u32  s_dcSlot = ~0u;              // slot the display shows (or shows next), ~0u: none of ours
         inline bool s_dcCovered = false;         // something large is up besides it
         inline bool s_dcFlip = false;            // s_dcSlot moved (a new frame went to the display)
-        inline u64  s_dcCachePid = 0, s_dcCacheBase = 0, s_dcCacheK = 0;   // kept for the next attach
+        inline bool s_dcLeft = false;            // vi's buffer was on screen and another one took its place
+        // Kept for the next attach, for the game and for vi's buffer (two entries: going to HOME and
+        // back, vi's used to replace the game's, so on return the game's slots weren't known)
+        inline u64  s_dcCachePid[2] = {}, s_dcCacheBase[2] = {}, s_dcCacheK[2] = {};
+        inline u64  s_dcCacheScene[2][4] = {};   // the display addresses of each entry's slots
+        inline bool s_dcCacheUi[2] = {};         // the entry is vi's buffer
+        inline u8   s_dcCacheNext = 0;
+        inline bool s_dcSceneOk = false;         // the last poll read the display's scene
 
         inline u32 dcSlotOf(u64 a) {
             const u32 n = s_slots < 4 ? s_slots : 4;
@@ -1291,23 +1298,60 @@ namespace ult::glass {
 
             if (best < 2 || (nBest != 1 && nUsed != 1)) return;
             const u64 bestK = nBest == 1 ? kBest : kUsed;
+            // Already known for these slots: their place for the display doesn't change while they're
+            // mapped, so another constant means another set of buffers laid out the same way is on
+            // screen (hbmenu started from the Album over the HOME menu: three 1280x720 slots too).
+            // Taking it made the display "show" our slots while it showed the applet: no capture
+            // checks, and the glass kept the HOME menu until the overlay was reopened.
+            if (s_dcKnown && bestK != s_dcK) {
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                static u64 s_loggedK = 0;
+                if (bestK != s_loggedK) {
+                    s_loggedK = bestK;
+                    GLASS_LOG("display controller: other buffers laid out like ours (offset 0x%lx) -> not ours",
+                              (unsigned long)bestK);
+                }
+            #endif
+                return;
+            }
         #if USING_LIVE_LOGGING_DIRECTIVE
             if (!s_dcKnown || bestK != s_dcK) GLASS_LOG("display controller: shows this swapchain (offset 0x%lx)", (unsigned long)bestK);
         #endif
             s_dcK = bestK;
             s_dcKnown = true;
-            s_dcCachePid = s_pid;
-            s_dcCacheBase = s_slotAddr[0];
-            s_dcCacheK = bestK;
+            u32 e = 0;
+            while (e < 2 && !(s_dcCachePid[e] == s_pid && s_dcCacheBase[e] == s_slotAddr[0])) ++e;
+            if (e == 2) {
+                e = s_dcCacheNext;
+                s_dcCacheNext ^= 1;
+            }
+            s_dcCachePid[e] = s_pid;
+            s_dcCacheBase[e] = s_slotAddr[0];
+            s_dcCacheK[e] = bestK;
+            s_dcCacheUi[e] = s_ui;
+            for (u32 i = 0; i < 4; ++i) s_dcCacheScene[e][i] = i < n ? s_slotAddr[i] + bestK : ~0ull;
+        }
+
+        // Is this display address one of a known game's slots? (gameKnown: a game's entry is cached)
+        inline bool dcIsKnownGame(u64 a, bool& gameKnown) {
+            for (u32 e = 0; e < 2; ++e) {
+                if (s_dcCacheUi[e] || !s_dcCachePid[e]) continue;
+                gameKnown = true;
+                for (u64 g : s_dcCacheScene[e])
+                    if (g == a) return true;
+            }
+            return false;
         }
 
         // Every poll (trackSlots): which slot the display shows, and the picture size inside it.
         [[gnu::noinline]] inline void dcPoll() {
             const u32 was = s_dcSlot;
             s_dcSlot = ~0u;
+            s_dcSceneOk = false;
             dc::Scene sc;
 
             if (!dc::scene(sc)) return;
+            s_dcSceneOk = true;
         #if USING_LIVE_LOGGING_DIRECTIVE
             if (sc.covered != s_dcCovered) GLASS_LOG("display controller: %s", sc.covered ? "another large window is up" : "only the scene and ours");
         #endif
@@ -1329,7 +1373,15 @@ namespace ult::glass {
             #endif
             }
 
-            if (!s_dcKnown || (s_dcSlot = dcSlotOf(sc.addr)) == ~0u) return;
+            if (!s_dcKnown || (s_dcSlot = dcSlotOf(sc.addr)) == ~0u) {
+                // vi's buffer (HOME menu, applets) was full screen and something else now is (an
+                // applet's own buffers): have the worker check the screen at once (see dcLearn)
+                if (s_ui && s_dcKnown && was < 4 && !sc.covered) {
+                    bool gameKnown = false;              // (the game's own slots: a game starting, not an applet)
+                    if (!dcIsKnownGame(sc.addr, gameKnown) && gameKnown) s_dcLeft = true;
+                }
+                return;
+            }
             if (s_dcSlot != was) s_dcFlip = true;
 
             // What the window reads of the slot is the picture (often 1280x720 in a 1920x1152 slot):
@@ -1350,6 +1402,29 @@ namespace ult::glass {
             const bool r = s_dcFlip;
             s_dcFlip = false;
             return r;
+        }
+
+        // The game's slots are known and the display shows none of them: drawing, but not in front
+        // (a suspended game can still hand over a frame now and then, e.g. back at the HOME menu
+        // from an applet)
+        inline bool dcElsewhere() {
+            return !s_ui && s_dcKnown && s_dcSceneOk && s_dcSlot == ~0u;
+        }
+
+        // Read the display now (attached or not): a full-screen buffer that is neither vi's nor the game's
+        // (both known) is up and nothing large covers it: an applet with buffers of its own (hbmenu).
+        // It blocks captures while it starts; the glass keeps its last picture until they work.
+        inline bool dcAppletNow() {
+            dc::Scene sc;
+            if (!dc::scene(sc) || sc.covered) return false;
+            bool vi = false, game = false;
+            for (u32 e = 0; e < 2; ++e) {
+                if (!s_dcCachePid[e]) continue;
+                (s_dcCacheUi[e] ? vi : game) = true;
+                for (u64 a : s_dcCacheScene[e])
+                    if (a == sc.addr) return false;
+            }
+            return vi && game;
         }
 
         // The display shows one of the slots, nothing large is up besides it, and the picture size
@@ -1895,8 +1970,14 @@ namespace ult::glass {
             for (auto& v : s_dcSeen) v = 0;
             s_dcSlot = ~0u;
             s_dcFlip = false;
-            s_dcK = s_dcCacheK;                          // same swapchain as last time: known at once
-            s_dcKnown = s_dcCachePid == s_pid && s_dcCacheBase == s_slotAddr[0];
+            s_dcLeft = false;
+            s_dcKnown = false;                           // same swapchain as before: known at once
+            s_dcSceneOk = false;
+            for (u32 e = 0; e < 2; ++e)
+                if (s_dcCachePid[e] == s_pid && s_dcCacheBase[e] == s_slotAddr[0]) {
+                    s_dcK = s_dcCacheK[e];
+                    s_dcKnown = true;
+                }
         #if USING_LIVE_LOGGING_DIRECTIVE
             if (ult::glassLog) {
                 s_statChanges = s_statTicks = 0;
@@ -5023,6 +5104,16 @@ namespace ult::glass {
         return sum < 8u * n;
     }
 
+    // Black, or one flat colour: what the screen shows for a moment between the HOME menu and a game
+    inline bool stripIsBlank(const Strip& a, u32 n) {
+        u8 lo = 255, hi = 0;
+        for (u32 i = 0; i < n; ++i) {
+            lo = a.rgb[i] < lo ? a.rgb[i] : lo;
+            hi = a.rgb[i] > hi ? a.rgb[i] : hi;
+        }
+        return hi - lo <= 6 || stripIsDark(a, n);
+    }
+
     // Capture:           capture service (no game, or not readable)
     // Live:              the game's frames
     // LiveVerify:        live, until a capture confirms the game is what's on screen
@@ -5218,6 +5309,8 @@ namespace ult::glass {
         u64 mismatchNs = 0;
         u32 captureFails = 0;                      // consecutive capture-service failures
         bool gameInFront = true;                   // hint per showing (appInFocus), corrected live
+        u64 frontChangeNs = 0;                     // when gameInFront last changed (a transition)
+        u64 keepLastNs = 0;                        // a blocked capture kept the last picture (see below)
         u64 gpuOnlyPollNs = 0;
 
         // GPU-only region: capture check every 2 s until one works
@@ -5261,6 +5354,7 @@ namespace ult::glass {
                                          (src == Source::Live || src == Source::LiveVerify));
         };
         auto setGameInFront = [&](bool v) {
+            if (v != gameInFront) frontChangeNs = ult::nowNs();
             gameInFront = v;
             if (v) {
                 live::s_uiHeld = false;
@@ -5716,6 +5810,7 @@ namespace ult::glass {
                         GLASS_LOG("HOME pressed: focus log says the game is out of focus -> reading the HOME menu");
                     #endif
                         s_pressFromGame = false;
+                        live::s_uiBlockedUntilNs = 0;      // (a HOME press: an earlier block of vi no longer applies)
                         setGameInFront(false);
                         screenEvtNs = 0;
                     }
@@ -5834,6 +5929,19 @@ namespace ult::glass {
                     verifyPending = 1;
                 }
 
+                // vi's buffer (HOME menu, applets) left the screen for other buffers: check what's
+                // there now rather than at the next still-check (up to 4 s later)
+                if (live::s_dcLeft) {
+                    live::s_dcLeft = false;
+                    if (src == Source::Live && verifyPending == 0) {
+                        staticVerified = false;
+                        verifyPending = 1;
+                    #if USING_LIVE_LOGGING_DIRECTIVE
+                        GLASS_LOG("display controller: vi's buffer left the screen -> checking it");
+                    #endif
+                    }
+                }
+
                 const bool flip = live::takeDcFlip();         // the display took a new frame
                 bool fresh = live::takeNewestReady() || newFrame || flip;
                 if (fresh) {
@@ -5861,7 +5969,7 @@ namespace ult::glass {
 
                     // Found off screen and drawing: shown again only once a capture confirms it (the
                     // live strip is checked before it's shown); the glass stays on the capture meanwhile
-                    if (src == Source::CaptureGameHidden && gameOffScreen) {
+                    if (src == Source::CaptureGameHidden && (gameOffScreen || live::dcElsewhere())) {
                         if (t0 - offScreenCheckNs >= 1'000'000'000ULL) {
                             offScreenCheckNs = t0;
                             src = Source::LiveVerify;
@@ -6279,11 +6387,20 @@ namespace ult::glass {
                             } else if (!excluded) {
                                 // Our layer couldn't be taken out of the screenshot stacks in time (overlay hiding):
                                 // skip this check and keep the live frame.
+                            #if USING_LIVE_LOGGING_DIRECTIVE
+                                GLASS_LOG("verify: our layer not out of the screenshot in time -> checked again later");
+                            #endif
                                 staticVerified = false;
                                 s_work = s_verify;
                             } else {
                                 verifyFirst = false;
-                                if (unsureRun || live::s_unsure || s_capsMissing || t0 - live::s_lastChangeNs < 300'000'000ULL) {
+                                // Reading vi's buffer with an applet's own buffers on screen (hbmenu, which blocks the
+                                // capture): the HOME menu keeps drawing under it, so "drawing, trust it" would keep the
+                                // HOME menu on the glass. Otherwise (e.g. a game starting, captures blocked a moment)
+                                // as before.
+                                const bool drewLately = t0 - live::s_lastChangeNs < 300'000'000ULL;
+                                const bool appletNow = live::dcAppletNow();
+                                if (s_capsMissing || (!appletNow && (unsureRun || live::s_unsure || drewLately))) {
                                     // Capture blocked but the game is drawing: a title that blocks screenshots (or one still
                                     // booting), so trust the live frame. The same when caps:sc can't be had at all.
                                     src = Source::Live;
@@ -6294,19 +6411,28 @@ namespace ult::glass {
                                     // Capture blocked and the game is still: an applet is on top (Album, hbmenu as an
                                     // applet...) with the game suspended. Its last frame isn't what's on screen, so no glass
                                     // until the game draws again or captures work.
+                                    // Except for an applet with buffers of its own (hbmenu), or whenever vi was read
+                                    // (something just replaced the HOME menu: an applet or a game starting): captures
+                                    // are blocked while it starts, then work, so the glass keeps its last picture until
+                                    // the first one (retried every 150 ms) instead of going to the normal background.
+                                    const bool ownBuffers = appletNow || live::s_ui;
+                                    if (ownBuffers) keepLastNs = t0;
                                 #if USING_LIVE_LOGGING_DIRECTIVE
                                     if (src != Source::CaptureGameHidden || !s_unavailable.load(std::memory_order_acquire))
-                                        GLASS_LOG("verify: capture blocked, game still -> applet on top, no glass");
+                                        GLASS_LOG("verify: capture blocked, game still -> applet on top, %s",
+                                                  ownBuffers ? "its own buffers: last picture kept" : "no glass");
                                 #endif
                                     if (live::s_ui) {
                                         live::detach("capture blocked");
-                                        live::blockUi(t0);
+                                        // (not for its own buffers: that may be a game starting, and a blocked vi
+                                        // then kept the game on the glass at the next HOME press)
+                                        if (!ownBuffers) live::blockUi(t0);
                                         lastAttachTryNs = 0;
                                     }
 
                                     src = Source::CaptureGameHidden;
-                                    s_unavailable.store(true, std::memory_order_release);
-                                    captureFails = 2;
+                                    if (!ownBuffers) s_unavailable.store(true, std::memory_order_release);
+                                    captureFails = ownBuffers ? 1 : 2;   // (1: the next try after 150 ms)
                                     got = false;
                                 }
                             }
@@ -6413,15 +6539,22 @@ namespace ult::glass {
                 #if USING_LIVE_LOGGING_DIRECTIVE
                     if (early) GLASS_LOG("capture refused (transition?) -> retry in 50 ms");
                 #endif
-                    if (++captureFails >= 2 && !early && !s_unavailable.exchange(true, std::memory_order_acq_rel)) {
+                    // Something starting (an applet with its own buffers, or right after a blocked capture kept
+                    // the last picture, see keepLastNs): its captures work once it's up, so the glass keeps its
+                    // last picture meanwhile instead of going to the normal background, and retries soon.
+                    const bool keepingLast = live::dcAppletNow() || t0 - keepLastNs < 3'000'000'000ULL;
+                    if (++captureFails >= 2 && !early && !keepingLast &&
+                        !s_unavailable.exchange(true, std::memory_order_acq_rel)) {
                     #if USING_LIVE_LOGGING_DIRECTIVE
                         GLASS_LOG("captures refused -> no glass (normal background) until they work again");
                     #endif
                     }
 
                     // First refusal: retry soon (a one-off failure shouldn't blank the glass for long, and a
-                    // real block is confirmed within ~0.2 s), then back off.
-                    const u64 backoff = early ? 50'000'000ULL : (captureFails <= 1 ? 150'000'000ULL : kFailBackoffNs);
+                    // real block is confirmed within ~0.2 s), then back off. Not while the last picture is
+                    // kept for something starting (Album, hbmenu): its first picture would come up to 1 s late.
+                    const u64 backoff = early ? 50'000'000ULL :
+                                        (captureFails <= 1 || keepingLast ? 150'000'000ULL : kFailBackoffNs);
                     for (u64 slept = 0; slept < backoff && !s_quit.load(std::memory_order_acquire) &&
                                         s_wantCapture.load(std::memory_order_acquire) &&
                                         s_session.load(std::memory_order_acquire) == session; slept += 50'000'000ULL)
@@ -6456,7 +6589,22 @@ namespace ult::glass {
             // the HOME frost is up (see homeFade).
             const bool heldForHome = homeFade && screenEvtNs && got &&
                                      (src == Source::Live || src == Source::LiveVerify);
-            if (!heldForHome && session == s_session.load(std::memory_order_acquire) &&
+            // Going between the HOME menu and a game the screen is black (or one colour) for a moment:
+            // the glass keeps what it showed instead (up to 1.5 s after the switch, or while HOME is
+            // being checked). A blank picture after that is shown as it is.
+            const bool switching = screenEvtNs || (frontChangeNs && t0 - frontChangeNs < 1'500'000'000ULL);
+            const u32 blankBytes = stripBytes(stripX);
+            const bool holdBlank = switching && s_gen != 0 && s_curX == stripX && stripIsBlank(s_work, blankBytes) &&
+                                   !stripIsBlank(s_cur, blankBytes);
+        #if USING_LIVE_LOGGING_DIRECTIVE
+            {
+                static bool s_blankLogged = false;
+                if (holdBlank && !s_blankLogged)
+                    GLASS_LOG("switching: a blank picture -> the glass keeps the last one");
+                s_blankLogged = holdBlank;
+            }
+        #endif
+            if (!heldForHome && !holdBlank && session == s_session.load(std::memory_order_acquire) &&
                 s_wantCapture.load(std::memory_order_acquire)) {
                 std::lock_guard<std::mutex> lk(s_mtx);
                 if (session != lastSession) {

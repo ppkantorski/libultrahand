@@ -6770,9 +6770,28 @@ namespace tsl {
                 // Simply set the position to what was requested - no automatic right alignment
                 cfg::LayerPosX = x;
                 cfg::LayerPosY = y;
-                
+            #if ULT_GLASS_REGIONS
+                // Panels (Status Monitor's movable modes, UltraGB's Free 3x): the new place is used at once
+                // (cfg::LayerPosX / Y, so this frame's panel glass is made for it) but given to vi only in
+                // flushThenWaitVSync, before the vsync wait: vi applies a position at the next refresh, the
+                // one showing this frame (as applyLayerMove). Given at once, vi showed the last frame (its
+                // glass made for the old place) at the new place for a refresh: dragged, the glass wobbled.
+                s_layerPosPending = true;
+            #else
                 ASSERT_FATAL(viSetLayerPosition(&this->m_layer, cfg::LayerPosX, cfg::LayerPosY));
+            #endif
             }
+        #if ULT_GLASS_REGIONS
+            static inline bool s_layerPosPending = false;
+
+            // A position setLayerPosImpl held back: to vi now (right before the vsync wait)
+            inline void applyLayerPos() {
+                if (s_layerPosPending) {
+                    s_layerPosPending = false;
+                    ASSERT_FATAL(viSetLayerPosition(&this->m_layer, cfg::LayerPosX, cfg::LayerPosY));
+                }
+            }
+        #endif
 
 
         #if USING_WIDGET_DIRECTIVE
@@ -7677,6 +7696,9 @@ namespace tsl {
             // vsync. Same work and order as libnx's framebufferEnd (flush after the last write,
             // then queue). A linear-buffer framebuffer (not used here) still uses framebufferEnd.
             inline void flushThenWaitVSync() {
+            #if ULT_GLASS_REGIONS
+                this->applyLayerPos();                   // (see setLayerPosImpl)
+            #endif
                 Framebuffer* const fb = &this->m_framebuffer;
                 if (fb->has_init && !fb->buf_linear) {
                     armDCacheFlush(static_cast<u8*>(fb->buf) + fb->win->cur_slot * fb->fb_size, fb->fb_size);
@@ -8103,6 +8125,9 @@ namespace tsl {
                                       this->m_fcHave && sig == this->m_fcLastSig && bgKey == this->m_fcLastBgKey &&
                                       this->m_cgOn == this->m_fcLastGlass;
                     if (same) {
+                    #if ULT_GLASS_REGIONS
+                        this->applyLayerPos();           // (moved with nothing else changed: still moves)
+                    #endif
                         this->waitForVSync();
                         // Nothing changed: the frame stays up on purpose. Not a stutter, so the
                         // next present's gap isn't measured (live logging stats only).
