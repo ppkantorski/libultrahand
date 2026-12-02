@@ -152,6 +152,7 @@ inline std::atomic<bool> wasRendering{false};
 inline LEvent renderingStopEvent;
 inline bool FullMode = true;
 inline bool deactivateOriginalFooter = false;
+inline bool fullModeHeader = false;   // Status Monitor's Full mode: logo centred like Ultrahand's (versions off), version at its right, no bottom line
 inline bool disableJumpTo = false;
 
 inline std::string lastMode;
@@ -1296,6 +1297,7 @@ namespace tsl {
     
     class Overlay;
     namespace elm { class Element; }
+    inline bool notificationShowing();   // a notification is up (defined with `notification`, below)
     
     void shiftItemFocus(elm::Element* element); // forward declare
 
@@ -2181,6 +2183,16 @@ namespace tsl {
             static inline const u8* s_fcCutBot = nullptr;
             static inline u8 s_fcCutTopN = 0, s_fcCutBotN = 0;
             static inline s16 s_fcWallRowOff = 0;
+        #if IS_STATUS_MONITOR_DIRECTIVE
+            // UI reuse (Status Monitor Full mode, full colour with glass): the mode sets s_keepUi in
+            // update() when nothing it draws changed since the last frame. HeaderOverlayFrame then
+            // draws only the glass (s_keepUiNow: drawGlassBackdrop leaves the UI buffer uncleared) and
+            // the UI buffer keeps the last frame's UI, which composes exactly as before. s_uiValid: the
+            // last frame drew the whole UI on the glass path, at full opacity, with no notification.
+            static inline bool s_keepUi = false, s_keepUiNow = false, s_uiValid = false;
+            // Wait for a glass strip in flight (Status Monitor Full mode): see endFrame
+            static inline bool s_waitForStrip = false;
+        #endif
             // Draw glyphs with the thin black outline (banner logo only; set around its drawing).
             static inline bool s_glyphOutline = false;
             // Text Border (all text but the banner logo): set per frame in startFrame.
@@ -2192,6 +2204,11 @@ namespace tsl {
             // refresh that shows the frame queued right after the wait, so both change together.
             // Without glass (or after 250 ms) the render loop applies it.
             static inline s32  s_moveLayerX = -1;
+            // A GUI about to switch to one with glass, drawing none itself (Status Monitor's Full mode
+            // without glass -> its menu with glass): the worker captures for s_prewarmEdge meanwhile, so
+            // the GUI can switch once a fresh strip is in (ult::glass::freshFor). Nothing is drawn with it.
+            static inline bool s_glassPrewarm = false;
+            static inline u32  s_prewarmEdge = 0;
             static inline u32  s_moveEdge = 0;
             static inline u64  s_moveNs = 0;
             static inline bool s_moveReady = false;     // this frame's glass is for the new place
@@ -5335,17 +5352,22 @@ namespace tsl {
                        !ult::glass::s_failed.load(std::memory_order_acquire);
             }
         #endif
+            bool fullColorUi() const { return this->m_fullColor; }   // UI drawn into m_uiBuf (full colour layer)
+
             inline bool drawGlassBackdrop() {
+                // The glass was off (a mode without it, or the setting): the next frame with it is a
+                // "resume" (see s_resumeNs below)
+                static bool s_backdropOff = false;
             #if IS_STATUS_MONITOR_DIRECTIVE
                 // Status Monitor: glass on its menus (main menu, Battery, Misc, Configurator...) and
                 // in Full mode (deactivateOriginalFooter; the same 448x720 frame, so the same glass,
                 // full colour included). Mini / Micro / FPS Counter / FPS Graph / Resolutions set
                 // FullMode = false and draw panels (drawGlassPanel).
-                if (!FullMode) return false;
+                if (!FullMode) { s_backdropOff = true; return false; }
             #endif
                 // Glass is drawn as a fixed 448x720 area: other frame sizes don't get it.
                 if (s_glassPanelOnly || !ult::useFrostedGlass || ult::limitedMemory || !ult::correctFrameSize ||
-                    cfg::FramebufferWidth != 448u || cfg::FramebufferHeight != 720u) return false;
+                    cfg::FramebufferWidth != 448u || cfg::FramebufferHeight != 720u) { s_backdropOff = true; return false; }
                 if (ult::glassFallback.load(std::memory_order_acquire)) return false;   // wallpaper in its place
             #if USING_LIVE_LOGGING_DIRECTIVE
                 GlassPrepTimer prepTimer;
@@ -5395,6 +5417,12 @@ namespace tsl {
                         s_seenGen = 0; s_haveShown = false; s_fullGen = 0;
                     }
                 }
+                // Back to the glass after it was off in the same showing (Status Monitor: Full mode
+                // without glass -> its menu with glass): the first new strip is shown at once, not
+                // faded in from what was on screen before the glass went off. (The GUI leaving waits
+                // for a fresh strip first, s_glassPrewarm, so that one is the screen as it is now.)
+                static bool s_resumeCut = false;
+                if (std::exchange(s_backdropOff, false)) s_resumeCut = true;
                 const u32 genBefore = s_seenGen;
                 const bool fetched = fetch(s_seenGen, s_rCur, s_rPrev, s_rHasPrev, s_rTick, s_rX);
             #if USING_LIVE_LOGGING_DIRECTIVE
@@ -5426,7 +5454,8 @@ namespace tsl {
                     // New frame: fade from exactly what is displayed right now, so a frame
                     // arriving mid-fade never pops.
                     s_fromTint = !s_haveShown;
-                    s_cut = s_haveShown && s_rX != s_shownX;
+                    const bool resumed = std::exchange(s_resumeCut, false);   // (one new frame only, shown or not)
+                    s_cut = s_haveShown && (s_rX != s_shownX || resumed);
                     s_shownX = s_rX;
                     if (s_moveLayerX >= 0 && s_rX == s_moveEdge) s_moveReady = true;   // made for the new place
                     if (s_haveShown) s_from = s_shown;
@@ -5617,7 +5646,11 @@ namespace tsl {
                     this->m_cgOn = true; this->m_cgA8 = a8; this->m_cgMix = s_mix2;
                     this->m_cgDirty = this->m_cgDirty || dirty;     // either call this frame
                     this->m_cgIy = s_iy4; this->m_cgWy = s_wy4;
+                #if IS_STATUS_MONITOR_DIRECTIVE
+                    if (!this->m_cgLate && !s_keepUiNow) this->clearScreen();   // only on the frame-start call (UI reuse: kept)
+                #else
                     if (!this->m_cgLate) this->clearScreen();      // only on the frame-start call
+                #endif
                     return true;
                 }
 
@@ -6355,6 +6388,7 @@ namespace tsl {
                             const size_t remainingLength = itStrEnd - itStr;
                             
                             for (const auto& symbol : *specialSymbols) {
+                                if (symbol.empty()) continue;   // (would match without advancing: an endless loop)
                                 if (remainingLength >= symbol.length() &&
                                     std::equal(symbol.begin(), symbol.end(), itStr)) {
                                     
@@ -8038,7 +8072,10 @@ namespace tsl {
             #if IS_STATUS_MONITOR_DIRECTIVE
                 // Frame limiter: wait before the frame is drawn rather than before it's presented,
                 // so what's shown is one interval fresher.
-                if (isRendering) {
+                // Not with frosted glass at 60 (a mode with glass runs at 60): the vsync wait already
+                // paces the frames, and a 16.7 ms wait on top of it made some frames miss their refresh
+                // and show for two, so a moving picture behind the glass juddered against its motion.
+                if (isRendering && !(ult::useFrostedGlass && TeslaFPS >= 60)) {
                     static u32 lastFPS = 0;
                     static u64 cachedIntervalNs = 1000000000ULL / 60;
                     
@@ -8059,7 +8096,14 @@ namespace tsl {
                 if (ult::wallpaperAdjustLive.load(std::memory_order_acquire) &&
                     ult::isHidden.load(std::memory_order_acquire))
                     ult::endWallpaperAdjustEdit();
-                ult::anim::frame();                    // animated wallpaper: decode the frame that's due
+                // Animated wallpaper: decode the frame that's due. Not while the frosted glass is the
+                // background (the wallpaper is drawn only when the glass isn't, see drawGlassBackdrop):
+                // Status Monitor keeps its wallpaper loaded under the glass, and each decode (~5 ms, on
+                // this thread, before the frame's own work) pushed every other frame of Full mode past
+                // the 60 Hz refresh. Back to the wallpaper, it carries on from that moment (anim::frame).
+                if (!(ult::useFrostedGlass && !ult::glassFallback.load(std::memory_order_acquire) &&
+                      ult::glass::inUse(ult::nowNs())))
+                    ult::anim::frame();
                 // Text Border: not on 4 MB heaps (each glyph's border costs ~140 B).
                 {
                     const bool on = ult::useTextBorder && !ult::limitedMemory;
@@ -8114,6 +8158,44 @@ namespace tsl {
                     #endif
                         return (this->m_cgOn && this->m_cgDirty) ? this->m_cgBands : 0ull;
                     };
+                #if IS_STATUS_MONITOR_DIRECTIVE
+                    // No new glass for this frame, but the VIC is copying the game's next frame right now
+                    // (its strip ~5 ms away): wait for it (up to 4 ms) rather than show the last one
+                    // again. Copies landing just after this point made the frame repeat, and the next
+                    // take two strips at once (one never shown): about 4 a second in Full mode, seen as
+                    // a skip-and-hold in the glass. Waiting here, early in the refresh (the UI reused,
+                    // the compose ~7 ms spread over the cores), still leaves the compose its time.
+                    if (s_waitForStrip && this->m_cgOn && glassBandsNow() == 0ull) {
+                        const u64 w0 = ult::nowNs();
+                        u64 now = w0;
+                        bool waited = false;
+                        while (ult::glass::copyInFlight(now, 8'000'000ULL) && now - w0 < 4'000'000ULL) {
+                            svcSleepThread(250'000ULL);
+                            now = ult::nowNs();
+                            waited = true;
+                        }
+                        if (waited) { this->m_cgLate = true; this->drawGlassBackdrop(); this->m_cgLate = false; }
+                    #if USING_LIVE_LOGGING_DIRECTIVE
+                        if (ult::glassLog) {   // one line per ~5 s
+                            static u32 s_waits = 0, s_got = 0;
+                            static u64 s_waitNs = 0, s_t0 = 0;
+                            if (waited) {
+                                ++s_waits;
+                                s_waitNs += now - w0;
+                                if (glassBandsNow() != 0ull) ++s_got;
+                            }
+                            if (!s_t0) s_t0 = now;
+                            else if (now - s_t0 >= 5'000'000'000ULL) {
+                                ult::glass::live::log("full mode: waited for a glass strip %u times (%u arrived), %lu us avg",
+                                                      s_waits, s_got, (unsigned long)(s_waits ? s_waitNs / s_waits / 1000 : 0));
+                                s_waits = s_got = 0;
+                                s_waitNs = 0;
+                                s_t0 = now;
+                            }
+                        }
+                    #endif
+                    }
+                #endif
                     const bool hashUi = glassBandsNow() != kFcAllBands;
                     const bool glassNew0 = glassBandsNow() != 0ull;
                     const u64 sig = hashUi ? this->uiSignature() : 0ull;
@@ -9828,7 +9910,33 @@ namespace tsl {
                 
                 
                 if (FullMode == true) {
-                    if (renderer->drawGlassBackdrop()) {
+                    // UI reuse (see Renderer::s_keepUi): nothing the mode draws changed, the last frame drew
+                    // it all on the glass path: only the glass this frame, the UI buffer keeps the rest
+                    const bool notif = tsl::notificationShowing();
+                    const bool keepUi = gfx::Renderer::s_keepUi && gfx::Renderer::s_uiValid && renderer->fullColorUi() &&
+                                        gfx::Renderer::s_opacity >= 1.0f && !notif;
+                    gfx::Renderer::s_keepUi = false;           // (one frame per request)
+                    gfx::Renderer::s_keepUiNow = keepUi;
+                    const bool glassDrawn = renderer->drawGlassBackdrop();
+                    gfx::Renderer::s_keepUiNow = false;
+                #if USING_LIVE_LOGGING_DIRECTIVE
+                    if (ult::glassLog) {   // one line per ~5 s: how often the UI was reused
+                        static u32 s_reused = 0, s_all = 0;
+                        static u64 s_t0 = 0;
+                        const u64 nowU = ult::nowNs();
+                        ++s_all;
+                        if (glassDrawn && keepUi) ++s_reused;
+                        if (!s_t0) s_t0 = nowU;
+                        else if (nowU - s_t0 >= 5'000'000'000ULL) {
+                            ult::glass::live::log("full mode: UI reused in %u of %u frames", s_reused, s_all);
+                            s_reused = s_all = 0;
+                            s_t0 = nowU;
+                        }
+                    }
+                #endif
+                    if (glassDrawn && keepUi) return;
+                    gfx::Renderer::s_uiValid = glassDrawn && renderer->fullColorUi() && gfx::Renderer::s_opacity >= 1.0f && !notif;
+                    if (glassDrawn) {
                         // frosted glass (Status Monitor menus and Full mode, as the menus draw it; see drawGlassBackdrop)
                     } else if (!gfx::Renderer::glassExpected() &&
                         (lastMode.empty() || (lastMode.compare("returning") == 0)) &&
@@ -9849,10 +9957,30 @@ namespace tsl {
                 const std::string& renderTitle = m_title;
                 const std::string& renderSubtitle = m_subtitle;
                 
-                renderer->drawString(renderTitle, false, 20, 50, 32, defaultOverlayColor);
-                renderer->drawStringWithColoredSections(renderSubtitle, false, tsl::s_dividerSpecialChars, 20, y+2+23, 15, bannerVersionTextColor, separatorColor);
+                if (fullModeHeader) {
+                    // Full mode: the title centred between the top of the screen and the top of the first
+                    // section's title (baseline 101, letters from ~89): letters ~23 px tall, centred at
+                    // y 44.5 -> baseline 56; the version on the same line (digits ~11 px tall -> 50),
+                    // left-aligned where "<version> | SaltyNX x.y.z" ends at the right margin, so it
+                    // starts at the same place with or without SaltyNX; no footer, so no bottom line
+                    static constexpr s32 kTitleBase = 56, kVersionBase = 50, kRight = 448 - 20;
+                    renderer->drawString(renderTitle, false, 20, kTitleBase, 32, defaultOverlayColor);
+                    static std::string s_verFor;
+                    static s32 s_verX = 0;
+                    if (s_verFor != renderSubtitle) {
+                        s_verFor = renderSubtitle;
+                        const std::string ref = renderSubtitle.find(ult::DIVIDER_SYMBOL) != std::string::npos
+                                                ? renderSubtitle : renderSubtitle + " " + ult::DIVIDER_SYMBOL + " SaltyNX 0.0.0";
+                        s_verX = kRight - renderer->getTextDimensions(ref, false, 15).first - 2;   // (2 px nearer the title)
+                    }
+                    renderer->drawStringWithColoredSections(renderSubtitle, false, tsl::s_dividerSpecialChars,
+                                                            s_verX, kVersionBase, 15, bannerVersionTextColor, separatorColor);
+                } else {
+                    renderer->drawString(renderTitle, false, 20, 50, 32, defaultOverlayColor);
+                    renderer->drawStringWithColoredSections(renderSubtitle, false, tsl::s_dividerSpecialChars, 20, y+2+23, 15, bannerVersionTextColor, separatorColor);
+                }
                 
-                if (FullMode == true && ult::useBottomLine)
+                if (FullMode == true && ult::useBottomLine && !fullModeHeader)
                     renderer->drawRect(15, tsl::cfg::FramebufferHeight - 73, tsl::cfg::FramebufferWidth - 30, 1, a(bottomSeparatorColor));
                 
                 // Set initial button position
@@ -16591,6 +16719,7 @@ namespace tsl {
     };
 
     inline NotificationPrompt* notification = nullptr;
+    inline bool notificationShowing() { return notification && notification->isActive(); }
 
 
     // GUI
@@ -17351,7 +17480,11 @@ namespace tsl {
                     ult::glass::stopHeldCheck();
                 }
             #endif
-                const bool glassOn = ult::useFrostedGlass && !ult::limitedMemory &&
+                if (gfx::Renderer::s_glassPrewarm) {          // (see s_glassPrewarm)
+                    ult::glass::markUsed(loopNowNs);
+                    ult::glass::ensureRunning();
+                }
+                const bool glassOn = (ult::useFrostedGlass || gfx::Renderer::s_glassPrewarm) && !ult::limitedMemory &&
                                      !ult::glassFallback.load(std::memory_order_acquire) &&
                                      ult::glass::s_running.load(std::memory_order_acquire) &&
                                      (ult::glass::inUse(loopNowNs) || (loopStalled && s_prevGlassOn));
@@ -17364,11 +17497,13 @@ namespace tsl {
                 {   // A monitoring mode's panel drew glass recently: its region instead of the layer's column.
                     const u32 region = ult::glass::s_regionKey.load(std::memory_order_acquire);
                     const bool panel = region && loopNowNs - ult::glass::s_regionNs.load(std::memory_order_acquire) < 500'000'000ULL;
-                    ult::glass::s_stripX.store(panel ? region : (gfx::Renderer::s_moveLayerX >= 0 ? gfx::Renderer::s_moveEdge : ult::layerEdge),
+                    ult::glass::s_stripX.store(gfx::Renderer::s_glassPrewarm ? gfx::Renderer::s_prewarmEdge :
+                                               panel ? region : (gfx::Renderer::s_moveLayerX >= 0 ? gfx::Renderer::s_moveEdge : ult::layerEdge),
                                                std::memory_order_release);
                 }
             #else
-                ult::glass::s_stripX.store(gfx::Renderer::s_moveLayerX >= 0 ? gfx::Renderer::s_moveEdge : ult::layerEdge,
+                ult::glass::s_stripX.store(gfx::Renderer::s_glassPrewarm ? gfx::Renderer::s_prewarmEdge :
+                                           gfx::Renderer::s_moveLayerX >= 0 ? gfx::Renderer::s_moveEdge : ult::layerEdge,
                                            std::memory_order_release);
             #endif
                 if (glassOn && ult::glass::s_needExclude.load(std::memory_order_acquire)) {
@@ -17441,12 +17576,18 @@ namespace tsl {
                 }
                 if (holdForGlass) {
                     renderer.clearScreen();
+                #if IS_STATUS_MONITOR_DIRECTIVE
+                    gfx::Renderer::s_uiValid = false;   // (the UI buffer is empty now: not reused next frame)
+                #endif
                 } else {
                     this->animationLoop();
                     this->getCurrentGui()->update();
                     this->getCurrentGui()->draw(&renderer);
                 #if IS_STATUS_MONITOR_DIRECTIVE
-                    if (gfx::Renderer::s_panelHold) renderer.clearScreen();
+                    if (gfx::Renderer::s_panelHold) {
+                        renderer.clearScreen();
+                        gfx::Renderer::s_uiValid = false;
+                    }
                 #endif
                 }
 
@@ -17462,6 +17603,9 @@ namespace tsl {
                     }
                 }
                 renderer.clearScreen();
+            #if IS_STATUS_MONITOR_DIRECTIVE
+                gfx::Renderer::s_uiValid = false;
+            #endif
             }
         
             // Notification handling — safe, consistent, and null-guarded
@@ -18488,11 +18632,11 @@ namespace tsl {
             }
             tsl::hlp::ScopeGuard captureButtonEventGuard([&] { eventClose(&captureButtonPressEvent); });
 
-            // apm stays open while this thread runs: consoleIsDocked() (underscan check every 300 ms,
-            // audio dock check) opens and closes it per call, and with this reference held that is
-            // only a refcount change, not a new session (sm lookup + open + 2 closes).
-            const bool apmHeld = R_SUCCEEDED(apmInitialize());
-            tsl::hlp::ScopeGuard apmGuard([&] { if (apmHeld) apmExit(); });
+            // (No apm session held for this thread's life: since 8.0.0 "apm" is served by AM, the applet
+            // manager that launches games and homebrew, and from 2.6.0 to 2.6.3 a permanent reference
+            // here coincided with games and homebrew failing to launch while the overlay system was
+            // loaded (issue #350; fixed by going back to 2.5.4 or Exit Overlay System). consoleIsDocked()
+            // opens and closes it per call again, as in 2.5.4.)
             
         
             // Allow only Player 1 and handheld mode
@@ -18550,6 +18694,7 @@ namespace tsl {
             // Global underscan monitoring - run at most once every 300ms
             auto lastUnderscanPixels = std::make_pair(0, 0);
             bool firstUnderscanCheck = true;
+            bool underscanStale = false;   // nothing was drawn for a while: check as soon as something is
             u64 lastUnderscanCheckNs = 0;  // store last execution in nanoseconds
             constexpr u64 UNDERSCAN_INTERVAL_NS = 300'000'000ULL; // 300ms in ns
 
@@ -18716,7 +18861,14 @@ namespace tsl {
                         }
                     }
 
-                    if (firstUnderscanCheck || (nowNs - lastUnderscanCheckNs) >= UNDERSCAN_INTERVAL_NS) {
+                    // Underscan (docked TV setting) only matters while something is drawn: an open
+                    // overlay, a monitoring mode, or a notification. Hidden, nothing is checked (each
+                    // check opens and closes apm, which since 8.0.0 is served by AM, the applet manager);
+                    // the first frame drawn after that checks at once.
+                    const bool layerDrawn = !ult::isHidden.load(std::memory_order_acquire) || notificationShowing();
+                    if (!layerDrawn) underscanStale = true;
+                    else if (firstUnderscanCheck || underscanStale || (nowNs - lastUnderscanCheckNs) >= UNDERSCAN_INTERVAL_NS) {
+                        underscanStale = false;
                         currentUnderscanPixels = tsl::gfx::getUnderscanPixels();
                     
                         if (firstUnderscanCheck || currentUnderscanPixels != lastUnderscanPixels) {
@@ -19630,6 +19782,9 @@ namespace tsl {
                     case PscPmState_ReadySleepCritical:
                         leventClear(&wakeEvent);
                         systemSleeping.store(true, std::memory_order_release);
+                        // The glass lets go of the game, vi and its pinned buffers before the ack
+                        // (waits for it, 300 ms at most)
+                        ult::glass::systemSleep(true);
                         break;
 
                     case PscPmState_ReadyAwaken:
@@ -19637,6 +19792,7 @@ namespace tsl {
                     case PscPmState_ReadyShutdown:
                         systemSleeping.store(false, std::memory_order_release);
                         leventSignal(&wakeEvent);
+                        ult::glass::systemSleep(false);
                         break;
 
                     default:
@@ -19831,6 +19987,10 @@ namespace tsl {
                 collect(triggerSettingsSound,     ult::Audio::SoundType::Settings);
                 collect(triggerMainSettingsSound, ult::Audio::SoundType::MainSettings);
                 collect(triggerMoveSound,         ult::Audio::SoundType::Move);
+                // A notification while everything is hidden: the dock state (docked: half volume) was
+                // last read when an overlay opened, so it is read again for this one
+                if (triggerNotificationSound.load(std::memory_order_acquire) && ult::isHidden.load(std::memory_order_acquire))
+                    ult::Audio::reloadIfDockedChanged();
                 collect(triggerNotificationSound, ult::Audio::SoundType::Notification, !ult::silenceNotifications);
                 collect(triggerNavigationSound,   ult::Audio::SoundType::Navigate);
                 collect(triggerHoldSound,         ult::Audio::SoundType::Hold);

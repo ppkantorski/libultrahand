@@ -138,6 +138,8 @@ namespace ult::glass {
 
     // ── Worker control / frames ──────────────────────────────────────────────────
     void ensureRunning();
+    bool freshFor(u64 sinceTick, u32 x);
+    void systemSleep(bool sleeping);               // the console goes to sleep / wakes (tesla's PSC module; see glass.cpp)           // a strip for x published at or after sinceTick (armGetSystemTick)
     bool reserve();                                // allocate all glass memory now (kept until release())
     bool reserved();                               // ... already allocated
     // Stops the worker and frees all glass memory (glass off): a wallpaper about to load takes
@@ -174,6 +176,9 @@ namespace ult::glass {
     void screenChanged();                          // HOME button pressed: check what's on screen soon
     void screenChanged(bool staysShown);           // the same, and whether the overlay stays on screen
     bool hasFrame();                               // this showing has a glass frame
+    // A VIC copy of a new game frame started under maxAgeNs ago and not published yet: its strip is
+    // a few ms away (the renderer may wait for it rather than show the last one again)
+    bool copyInFlight(u64 nowNs, u64 maxAgeNs);
     bool unavailable();                            // no glass for now (normal background): nothing to wait for
     // The game in front (or vi at HOME) is held by another debugger, so the glass can't show it
     // (Switch Frame Tap streaming, the cheat engine) and the VIC can't either. The renderer then
