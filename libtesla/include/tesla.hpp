@@ -119,6 +119,23 @@
 using namespace std::literals::string_literals;
 using namespace std::literals::chrono_literals; // potentially unused, restored for softare compatibility
 
+// Full-colour images (Renderer::drawBitmapFullColor): only for overlays built with
+// USING_FULL_COLOR_IMAGE_DIRECTIVE=1, so no other overlay has any of it (not Status
+// Monitor, whose full colour works differently)
+#if USING_FULL_COLOR_IMAGE_DIRECTIVE && !IS_STATUS_MONITOR_DIRECTIVE
+#define TSL_FC_IMAGES 1
+#else
+#define TSL_FC_IMAGES 0
+#endif
+
+// Glass skip (Renderer::s_glassRowY0 ...): only for overlays built with
+// USING_GLASS_SKIP_DIRECTIVE=1, so no other overlay has any of it
+#if USING_GLASS_SKIP_DIRECTIVE && !IS_STATUS_MONITOR_DIRECTIVE
+#define TSL_GLASS_SKIP 1
+#else
+#define TSL_GLASS_SKIP 0
+#endif
+
 #if IS_STATUS_MONITOR_DIRECTIVE
 
 struct KeyPairHash {
@@ -211,6 +228,9 @@ inline std::atomic<bool> mainComboHasTriggered{false};
 // the end of the close re-arms comboEvent for it instead of dropping it with the stale events.
 inline std::atomic<bool> reopenRequested{false};
 inline std::atomic<bool> launchComboHasTriggered{false};
+// This overlay was exited while a notification showed: hidden, it waits for the notification to
+// end before returning to ovlmenu. Its own mode combo then launches it again, not a combo return.
+inline std::atomic<bool> exitWaitingOnNotification{false};
 
 // Opt-in (set by the host overlay, e.g. Status Monitor): when true, pressing the
 // mode-combo of the mode you are CURRENTLY in returns to that overlay's OWN main
@@ -2183,12 +2203,23 @@ namespace tsl {
             static inline const u8* s_fcCutBot = nullptr;
             static inline u8 s_fcCutTopN = 0, s_fcCutBotN = 0;
             static inline s16 s_fcWallRowOff = 0;
+        #if TSL_GLASS_SKIP
+            // Glass skip (overlays built with USING_GLASS_SKIP_DIRECTIVE=1): drawGlassBackdrop's
+            // RGBA4444 glass leaves out what the caller covers this frame with opaque pixels of its
+            // own (written, not blended): the rows outside [s_glassRowY0, s_glassRowY1), and the hole
+            // (x0, y0, x1, y1; x0 and x1 multiples of 8). Set before drawGlassBackdrop, reset every
+            // frame (startFrame). Full colour doesn't need it: its compose skips the glass under
+            // opaque UI already.
+            static inline u16 s_glassRowY0 = 0, s_glassRowY1 = 720;
+            static inline u16 s_glassHoleX0 = 0, s_glassHoleY0 = 0, s_glassHoleX1 = 0, s_glassHoleY1 = 0;
+        #endif
         #if IS_STATUS_MONITOR_DIRECTIVE
-            // UI reuse (Status Monitor Full mode, full colour with glass): the mode sets s_keepUi in
+            // UI reuse (Status Monitor modes, full colour with glass): the mode sets s_keepUi in
             // update() when nothing it draws changed since the last frame. HeaderOverlayFrame then
-            // draws only the glass (s_keepUiNow: drawGlassBackdrop leaves the UI buffer uncleared) and
-            // the UI buffer keeps the last frame's UI, which composes exactly as before. s_uiValid: the
-            // last frame drew the whole UI on the glass path, at full opacity, with no notification.
+            // draws only the glass (Full mode: s_keepUiNow, drawGlassBackdrop leaves the UI buffer
+            // uncleared; the others: their last panel's glass) and the UI buffer keeps the last frame's
+            // UI, which composes exactly as before. s_uiValid: the last frame drew the whole UI over
+            // the glass, at full opacity, with no notification.
             static inline bool s_keepUi = false, s_keepUiNow = false, s_uiValid = false;
             // Wait for a glass strip in flight (Status Monitor Full mode): see endFrame
             static inline bool s_waitForStrip = false;
@@ -2448,6 +2479,10 @@ namespace tsl {
             // so a failed thread never aborts the draw. One copy for all callers (runParallel adapts
             // their lambdas).
             using HelperJob = void (*)(const void* ctx, u32 part);
+        #if USING_LIVE_LOGGING_DIRECTIVE
+            // Live log: ticks the helper threads ran on each core (frame log, per frame)
+            static inline std::atomic<u64> s_helperCoreTicks[4] = {};
+        #endif
             [[gnu::noinline]] static void runParallelImpl(u32 n, HelperJob job, const void* ctx) {
                 struct Part { HelperJob job; const void* ctx; u32 i; };
                 Thread th[4];
@@ -2465,6 +2500,14 @@ namespace tsl {
                     if (R_FAILED(threadCreate(&th[i], [](void* p) {
                             const Part* const pt = static_cast<const Part*>(p);
                             pt->job(pt->ctx, pt->i);
+                        #if USING_LIVE_LOGGING_DIRECTIVE
+                            if (ult::glassLog)
+                                for (u64 c = 0; c < 4; ++c) {
+                                    u64 v = 0;
+                                    if (R_SUCCEEDED(svcGetInfo(&v, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, c)))
+                                        s_helperCoreTicks[c].fetch_add(v, std::memory_order_relaxed);
+                                }
+                        #endif
                         }, &part[i], s_helperStacks + i * kHelperStackSize, kHelperStackSize, 0x3B, -2)))
                         continue;
                     svcSetThreadCoreMask(th[i].handle, -1, s_helperCores);
@@ -4212,7 +4255,13 @@ namespace tsl {
                     const u32 yPart = blockLinearYPart(baseY, owv);
                     const u8* const rowPtr = preprocessedData + (y1 * bytesPerRow);
 
+                #if TSL_FC_IMAGES
+                    // A scissor that doesn't cut the image's columns (rows are checked above): the
+                    // fast path gives the same pixels
+                    if (__builtin_expect(!hasScissor || (x >= scissor.x && x + u32(imageW) <= scissor.x_max), 1)) {
+                #else
                     if (__builtin_expect(!hasScissor, 1)) {
+                #endif
                         // ── Fast path: no scissor ─────────────────────────────────────────
                         // NEON constants live here, not at function entry: the scissor path
                         // is scalar-only and never uses them.  Hoisting them unconditionally
@@ -4870,6 +4919,103 @@ namespace tsl {
                 return all;
             }
 
+        #if TSL_FC_IMAGES
+            // A full-colour image this frame (see drawBitmapFullColor)
+            struct FcImage {
+                const u8* px;            // RGBA8888, w x h, row by row
+                s32 x, y;
+                u32 w;
+                u32 x0, y0, x1, y1;      // the part that shows (screen, scissor)
+                u32 a;                   // overlay fade, 0..255
+                bool opaque;             // every pixel's alpha is 255
+                u64 key;                 // what it shows (for the band signatures)
+            };
+
+            // Full-colour images in the UI signature: the bands they cover change with them
+            inline u64 fcImagesSig(u64 sig) {
+                for (u32 i = 0; i < this->m_fcImgN; ++i) {
+                    const FcImage& im = this->m_fcImg[i];
+                    for (u32 b = im.y0 >> 4; b <= (im.y1 - 1u) >> 4 && b < kFcBands; ++b)
+                        this->m_fcBandSig[b] = (this->m_fcBandSig[b] ^ im.key) * 0x100000001B3ull;
+                    sig = (sig ^ im.key) * 0x100000001B3ull + i;
+                }
+                return sig;
+            }
+
+            // Rows images are put in: not the rounded corners' rows (composeFullColor scales those)
+            static inline void fcImageRows(u32& cy0, u32& cy1) {
+                cy0 = s_fcClipY0 + (s_fcCutTop ? s_fcCutTopN : 0u);
+                cy1 = s_fcClipY1 - (s_fcCutBot ? s_fcCutBotN : 0u);
+            }
+
+            // The first opaque image at full opacity on row y: composeFullColor uses it as the
+            // backdrop for the 8-px groups fully inside it, [x0, x1) (no glass or wallpaper there).
+            // Returns its index, or -1.
+            static inline s32 fcInnerSpan(const FcImage* imgs, u32 n, u32 y, u32 cy0, u32 cy1, u32& x0, u32& x1) {
+                if (y < cy0 || y >= cy1)
+                    return -1;
+                for (u32 i = 0; i < n; ++i) {
+                    const FcImage& im = imgs[i];
+                    if (!im.opaque || im.a < 255u || y < im.y0 || y >= im.y1)
+                        continue;
+                    x0 = (im.x0 + 7u) & ~7u;
+                    x1 = im.x1 & ~7u;
+                    return x0 < x1 ? s32(i) : -1;
+                }
+                return -1;
+            }
+
+            // Puts the full-colour images into the bands composeFullColor just composed, under the
+            // UI (the groups composeFullColor already did aside). All premultiplied, as there:
+            // out = U + I * (1 - uA) + (out - U) * (1 - iA), with U the UI pixel and out - U what was
+            // composed under it (glass, wallpaper).
+            __attribute__((optimize("O3"))) inline void composeFcImages(u32* const out, u64 bands) {
+                const u16* const ui = static_cast<const u16*>(this->m_uiBuf);
+                u32 cy0, cy1;
+                fcImageRows(cy0, cy1);
+                for (u32 i = 0; i < this->m_fcImgN; ++i) {
+                    const FcImage& im = this->m_fcImg[i];
+                    const bool fade = im.a < 255u;
+                    for (u32 y = std::max(im.y0, cy0); y < std::min(im.y1, cy1); ++y) {
+                        if (!(bands >> (y >> 4) & 1u))
+                            continue;   // band kept from before: it has the image already
+                        const u32 rowBase = ((y >> 7) * 28u) * 2048u + ((y >> 3) & 15u) * 128u +
+                                            ((y & 6u) << 3) + ((y & 1u) << 2);
+                        const u32 yPart = blockLinearYPart(y, offsetWidthVar);
+                        u32 sx0 = 0, sx1 = 0;   // done by composeFullColor
+                        if (fcInnerSpan(this->m_fcImg, this->m_fcImgN, y, cy0, cy1, sx0, sx1) != s32(i))
+                            sx0 = sx1 = 0;
+                        const u8* src = im.px + ((size_t(s32(y) - im.y) * im.w + size_t(s32(im.x0) - im.x)) << 2);
+                        for (u32 x = im.x0; x < im.x1; ++x, src += 4) {
+                            if (x == sx0 && sx0 < sx1) {
+                                src += (sx1 - x) * 4u;
+                                x = sx1;
+                                if (x >= im.x1)
+                                    break;
+                            }
+                            const u16 u = ui[blockLinearOffset(x, yPart)];
+                            const u32 ia = fade ? (src[3] * im.a + 127u) / 255u : src[3];
+                            u32& px = out[rowBase + (x >> 4) * 2048u + ((x & 8u) << 3) + ((x & 4u) << 1) + (x & 3u)];
+                            if (!u && ia == 255u) {   // nothing over it and opaque: the image as it is
+                                px = src[0] | u32(src[1]) << 8 | u32(src[2]) << 16 | 0xFF000000u;
+                                continue;
+                            }
+                            const u32 keepU = 255u - (u >> 12) * 17u, keepO = 255u - ia;
+                            u32 r = 0;
+                            for (u32 c = 0; c < 4; ++c) {
+                                const u32 U = ((u >> (c * 4u)) & 0xFu) * 17u;
+                                const u32 I = c < 3u ? (src[c] * ia + 127u) / 255u : ia;
+                                const u32 o = (px >> (c * 8u)) & 0xFFu;
+                                const u32 v = U + (I * keepU + 127u) / 255u + ((o > U ? o - U : 0u) * keepO + 127u) / 255u;
+                                r |= std::min(v, 255u) << (c * 8u);
+                            }
+                            px = r;
+                        }
+                    }
+                }
+            }
+        #endif
+
             __attribute__((optimize("O3"))) inline void composeFullColor(u32* const out, u64 bands) {
                 using namespace ult::glass;
                 static constexpr u32 kW = 448u, kH = 720u;
@@ -4955,6 +5101,12 @@ namespace tsl {
             #endif
                 const u32 clipY0 = s_fcClipY0, clipY1 = s_fcClipY1;
                 const s32 wRowOff = s_fcWallRowOff;
+            #if TSL_FC_IMAGES
+                const FcImage* const imgL = this->m_fcImg;
+                const u32 nImgL = this->m_fcImgN;
+                u32 fcy0, fcy1;
+                fcImageRows(fcy0, fcy1);
+            #endif
                 u32 ringA = 0, curIy = ~0u;
                 for (u32 y = yBeg; y < yEnd; ++y) {
                     // Outside the clip: transparent
@@ -4996,11 +5148,45 @@ namespace tsl {
                         g0 = h8[ringA][1]; g1 = h8[ringA ^ 1u][1];
                         b0 = h8[ringA][2]; b1 = h8[ringA ^ 1u][2];
                     }
+                #if TSL_FC_IMAGES
+                    // An opaque image on this row: the backdrop of the groups inside it
+                    u32 fx0 = 0, fx1 = 0;
+                    const u8* frow = nullptr;   // the image's row (its first column)
+                    s32 fimX = 0;               // where that column is
+                    if (nImgL) {
+                        const s32 fi = fcInnerSpan(imgL, nImgL, y, fcy0, fcy1, fx0, fx1);
+                        if (fi >= 0) {
+                            frow = imgL[fi].px + size_t(s32(y) - imgL[fi].y) * imgL[fi].w * 4u;
+                            fimX = imgL[fi].x;
+                        }
+                    }
+                #endif
                     for (u32 x = 0; x < kW; x += 8) {
                         const uint16x8_t u  = vld1q_u16(uiL + blockLinearOffset(x, yPart));   // 8 contiguous px
                         const uint16x8_t ua = vshrq_n_u16(u, 12);
                         const u16 aMax = vmaxvq_u16(ua);
                         const u32 base = rowBase + (x >> 4) * 2048u + ((x & 8u) << 3);
+                    #if TSL_FC_IMAGES
+                        // Inside an opaque image: it is what the UI goes over (no glass or wallpaper)
+                        if (x >= fx0 && x < fx1) {
+                            const uint8x8x4_t im = vld4_u8(frow + size_t(s32(x) - fimX) * 4u);
+                            uint8x8_t r8 = im.val[0], g8 = im.val[1], b8 = im.val[2], a8 = vdup_n_u8(255u);
+                            if (aMax != 0u) {
+                                const uint16x8_t k = vmulq_u16(vsubq_u16(v15L, ua), v17L);   // 255 - uiA*17
+                                r8 = overL(vandq_u16(u, vMaskL), vmovl_u8(im.val[0]), k);
+                                g8 = overL(vandq_u16(vshrq_n_u16(u, 4), vMaskL), vmovl_u8(im.val[1]), k);
+                                b8 = overL(vandq_u16(vshrq_n_u16(u, 8), vMaskL), vmovl_u8(im.val[2]), k);
+                                a8 = overL(ua, vdupq_n_u16(255u), k);
+                            }
+                            const uint8x8x2_t rg = vzip_u8(r8, g8);
+                            const uint8x8x2_t ba = vzip_u8(b8, a8);
+                            const uint16x4x2_t lo = vzip_u16(vreinterpret_u16_u8(rg.val[0]), vreinterpret_u16_u8(ba.val[0]));
+                            const uint16x4x2_t hi = vzip_u16(vreinterpret_u16_u8(rg.val[1]), vreinterpret_u16_u8(ba.val[1]));
+                            vst1q_u16(reinterpret_cast<u16*>(outL + base),     vcombine_u16(lo.val[0], lo.val[1]));
+                            vst1q_u16(reinterpret_cast<u16*>(outL + base + 8), vcombine_u16(hi.val[0], hi.val[1]));
+                            continue;
+                        }
+                    #endif
                         // Fast path (~75% of the groups): UI fully transparent over the glass --
                         // the output is the glass alone; no UI unpacking, no blend branches.
                         if (aMax == 0u && glassL) {
@@ -5169,6 +5355,35 @@ namespace tsl {
                 wt[m] = static_cast<u8>(wt[m] + 256 - sum);
             }
 
+            // Everything this frame's panel glass is made from (its colour mix, column table and
+            // place), 0 when there is no panel: the same value, the same glass.
+            [[gnu::noinline]] u64 panelSig() const {
+                if (!this->m_pgOn || !s_gd) return 0;
+                u64 h = 0xCBF29CE484222325ull;
+                auto mixIn = [&h](const void* src, size_t n) {
+                    const u8* const b = static_cast<const u8*>(src);
+                    size_t i = 0;
+                    for (; i + 8 <= n; i += 8) {
+                        u64 v;
+                        std::memcpy(&v, b + i, 8);
+                        h = (h ^ v) * 0x100000001B3ull;
+                        h ^= h >> 29;
+                    }
+                    for (; i < n; ++i) h = (h ^ b[i]) * 0x100000001B3ull;
+                };
+                mixIn(s_gd->mix.rgb, size_t(this->m_pgGW) * this->m_pgGH * 3u);
+                mixIn(s_gd->mix2, size_t(this->m_pgW) * 8u);
+                const s32 place[9] = { this->m_pgX0, this->m_pgY0, static_cast<s32>(this->m_pgW), static_cast<s32>(this->m_pgH),
+                                       this->m_pgX, this->m_pgY, this->m_pgPW, this->m_pgPH, this->m_pgRad };
+                mixIn(place, sizeof(place));
+                const u32 strip[3] = { this->m_pgGW, this->m_pgGH, this->m_pgGY };
+                mixIn(strip, sizeof(strip));
+                mixIn(&this->m_pgOy, sizeof(float));
+                mixIn(&this->m_pgSy, sizeof(float));
+                mixIn(&this->m_pgA8, 1);
+                return h | 1u;
+            }
+
             // Full colour at any framebuffer size: composes the UI over this frame's panel glass.
             // The glass is built in 8-bit from the mix and column table drawGlassPanel left.
             __attribute__((optimize("O3"))) inline void composePanel(u32* const out) {
@@ -5183,22 +5398,7 @@ namespace tsl {
                 const u8* const colTab = panel ? s_gd->mix2 : nullptr;
                 const u8* const mixRgb = panel ? s_gd->mix.rgb : nullptr;
                 u16* const ring = panel ? s_gd->bsTmp : nullptr;   // 4 cell rows, planar RGB
-                s32 slotRow[4] = { -1, -1, -1, -1 };
                 const u32 gW = this->m_pgGW, gH = this->m_pgGH;
-                // Resamples cell row cr across the panel
-                auto across = [&](u32 cr) -> const u16* {
-                    u16* const dst = ring + (cr & 3u) * 3u * pw;
-                    if (slotRow[cr & 3u] == static_cast<s32>(cr)) return dst;
-                    slotRow[cr & 3u] = static_cast<s32>(cr);
-                    const u8* const src = mixRgb + cr * gW * 3;
-                    for (u32 i = 0; i < pw; ++i) {
-                        const u8* e = colTab + i * 8;
-                        for (u32 c = 0; c < 3; ++c)
-                            dst[c * pw + i] = static_cast<u16>(e[4] * src[e[0] * 3 + c] + e[5] * src[e[1] * 3 + c] +
-                                                               e[6] * src[e[2] * 3 + c] + e[7] * src[e[3] * 3 + c]);
-                    }
-                    return dst;
-                };
                 auto tap = [gH](s32 i) -> u32 { return static_cast<u32>(i < 0 ? 0 : (i >= static_cast<s32>(gH) ? static_cast<s32>(gH) - 1 : i)); };
                 const float rad = static_cast<float>(this->m_pgRad);
                 const uint16x8_t vMask = vdupq_n_u16(0xFu), v15 = vdupq_n_u16(15u), v17 = vdupq_n_u16(17u);
@@ -5221,116 +5421,157 @@ namespace tsl {
                 const u32 slot = fbSize ? static_cast<u32>((reinterpret_cast<const u8*>(out) - static_cast<const u8*>(this->m_framebuffer.buf)) / fbSize) & 3u : 0u;
                 const u32 oldLo = this->m_pgLo[slot], oldHi = this->m_pgHi[slot];
                 u32 newLo = 0xFFFFu, newHi = 0;
-                for (u32 y = 0; y < H; ++y) {
-                    const u32 yPart = blockLinearYPart(y, owv);
-                    const bool panelRow = panel && static_cast<s32>(y) >= this->m_pgY0 && static_cast<s32>(y) < this->m_pgY0 + static_cast<s32>(this->m_pgH);
-                    if (!panelRow) {
-                        // Empty UI row: transparent. Only cleared if this buffer had something there.
-                        uint16x8_t acc = vdupq_n_u16(0);
-                        for (u32 x = 0; x < W; x += 8) acc = vorrq_u16(acc, vld1q_u16(ui + blockLinearOffset(x, yPart)));
-                        if (vmaxvq_u16(vshrq_n_u16(acc, 12)) == 0u) {
-                            if (y >= oldLo && y < oldHi) {
-                                const u32 rb = ((y >> 7) * gobs) * 2048u + ((y >> 3) & 15u) * 128u + ((y & 6u) << 3) + ((y & 1u) << 2);
-                                for (u32 x = 0; x < W; x += 8)
-                                    store(rb + (x >> 4) * 2048u + ((x & 8u) << 3), z8, z8, z8, z8);
-                            }
-                            continue;
+                // Columns [xa, xb) of every row (multiples of 8; rows holding something into lo / hi). A
+                // part with nothing in a row clears its piece only where the buffer had something, so
+                // the columns can be split over the helper threads with the same pixels. The ring is
+                // shared: each part resamples only its own columns into it.
+                auto cols = [&](const u32 xa, const u32 xb, u32& newLo, u32& newHi) {
+                    const u32 X0 = static_cast<u32>(this->m_pgX0);
+                    const u32 ia = xa > X0 ? std::min(xa - X0, pw) : 0u, ib = xb > X0 ? std::min(xb - X0, pw) : 0u;
+                    s32 slotRow[4] = { -1, -1, -1, -1 };
+                    // Resamples cell row cr across this part of the panel
+                    auto across = [&](u32 cr) -> const u16* {
+                        u16* const dst = ring + (cr & 3u) * 3u * pw;
+                        if (slotRow[cr & 3u] == static_cast<s32>(cr)) return dst;
+                        slotRow[cr & 3u] = static_cast<s32>(cr);
+                        const u8* const src = mixRgb + cr * gW * 3;
+                        for (u32 i = ia; i < ib; ++i) {
+                            const u8* e = colTab + i * 8;
+                            for (u32 c = 0; c < 3; ++c)
+                                dst[c * pw + i] = static_cast<u16>(e[4] * src[e[0] * 3 + c] + e[5] * src[e[1] * 3 + c] +
+                                                                   e[6] * src[e[2] * 3 + c] + e[7] * src[e[3] * 3 + c]);
                         }
-                    }
-                    if (y < newLo) newLo = y;
-                    newHi = y + 1;
-                    const u32 rowBase = ((y >> 7) * gobs) * 2048u + ((y >> 3) & 15u) * 128u + ((y & 6u) << 3) + ((y & 1u) << 2);
-                    // This row's panel glass into bg (premultiplied by the glass alpha)
-                    s32 gx0 = 0, gx1 = 0;
-                    if (panelRow) {
-                        u32 L = 0, R = 0;   // rounded corners
-                        if (this->m_pgRad > 0) {
-                            const s32 py = static_cast<s32>(y) - this->m_pgY;
-                            float dy = -1.0f;
-                            if (py < this->m_pgRad) dy = rad - py - 0.5f;
-                            else if (py >= this->m_pgPH - this->m_pgRad) dy = py - (this->m_pgPH - this->m_pgRad) + 0.5f;
-                            if (dy >= 0.0f) {
-                                const float in = rad - std::sqrt(std::max(0.0f, rad * rad - dy * dy));
-                                const s32 inset = static_cast<s32>(in + 0.5f);
-                                L = static_cast<u32>(std::max(0, this->m_pgX + inset - this->m_pgX0));
-                                R = static_cast<u32>(std::max(0, this->m_pgX0 + static_cast<s32>(pw) - (this->m_pgX + this->m_pgPW - inset)));
-                            }
-                        }
-                        if (L + R < pw) {
-                            gx0 = this->m_pgX0 + static_cast<s32>(L);
-                            gx1 = this->m_pgX0 + static_cast<s32>(pw - R);
-                            const u32 c0 = static_cast<u32>(gx0) & ~7u, c1 = std::min(W, (static_cast<u32>(gx1) + 7u) & ~7u);
-                            std::memset(bg + c0 * 4u, 0, (c1 - c0) * 4u);
-                            const float v = (this->m_pgOy + (y + 0.5f) * this->m_pgSy - this->m_pgGY) / 8.0f - 0.5f;
-                            const s32 iv = static_cast<s32>(v < 0 ? v - 1.0f : v);
-                            u8 wy[4];
-                            glassBspline256(v - iv, wy);
-                            const u16* const t0 = across(tap(iv - 1));
-                            const u16* const t1 = across(tap(iv));
-                            const u16* const t2 = across(tap(iv + 1));
-                            const u16* const t3 = across(tap(iv + 2));
-                            const u16* const nrow = kBlueNoise64 + (y & 63u) * 64u;
-                            const u8 a8 = this->m_pgA8;
-                            // t <= 65280, so the weighted sum fits in 32 bits. One output step is 65536.
-                            auto px1 = [&](u32 i) {
-                                const u32 fx = static_cast<u32>(this->m_pgX0) + i;
-                                const u32 n = (nrow[fx & 63u] >> 4) << 8;   // noise below one output step
-                                u8* const p = bg + fx * 4u;
-                                for (u32 c = 0; c < 3; ++c)
-                                    p[c] = static_cast<u8>((u32(wy[0]) * t0[c * pw + i] + u32(wy[1]) * t1[c * pw + i] +
-                                                            u32(wy[2]) * t2[c * pw + i] + u32(wy[3]) * t3[c * pw + i] + n) >> 16);
-                                p[3] = a8;
-                            };
-                            u32 i = L;
-                            const u32 end = pw - R;
-                            for (; i < end && ((static_cast<u32>(this->m_pgX0) + i) & 7u); ++i) px1(i);
-                            const uint8x8_t vA8 = vdup_n_u8(a8);
-                            for (; i + 8 <= end; i += 8) {   // 8 px at a time
-                                const u32 fx = static_cast<u32>(this->m_pgX0) + i;
-                                const uint16x8_t n = vshrq_n_u16(vld1q_u16(nrow + (fx & 63u)), 4);
-                                const uint32x4_t nL = vshll_n_u16(vget_low_u16(n), 8), nH = vshll_n_u16(vget_high_u16(n), 8);
-                                uint8x8x4_t o;
-                                for (u32 c = 0; c < 3; ++c) {
-                                    const uint16x8_t a0 = vld1q_u16(t0 + c * pw + i), a1 = vld1q_u16(t1 + c * pw + i);
-                                    const uint16x8_t a2 = vld1q_u16(t2 + c * pw + i), a3 = vld1q_u16(t3 + c * pw + i);
-                                    uint32x4_t L = vmlal_n_u16(nL, vget_low_u16(a0), wy[0]);
-                                    uint32x4_t Hh = vmlal_n_u16(nH, vget_high_u16(a0), wy[0]);
-                                    L = vmlal_n_u16(L, vget_low_u16(a1), wy[1]);
-                                    Hh = vmlal_n_u16(Hh, vget_high_u16(a1), wy[1]);
-                                    L = vmlal_n_u16(L, vget_low_u16(a2), wy[2]);
-                                    Hh = vmlal_n_u16(Hh, vget_high_u16(a2), wy[2]);
-                                    L = vmlal_n_u16(L, vget_low_u16(a3), wy[3]);
-                                    Hh = vmlal_n_u16(Hh, vget_high_u16(a3), wy[3]);
-                                    o.val[c] = vmovn_u16(vcombine_u16(vshrn_n_u32(L, 16), vshrn_n_u32(Hh, 16)));
+                        return dst;
+                    };
+                    for (u32 y = 0; y < H; ++y) {
+                        const u32 yPart = blockLinearYPart(y, owv);
+                        const bool panelRow = panel && static_cast<s32>(y) >= this->m_pgY0 && static_cast<s32>(y) < this->m_pgY0 + static_cast<s32>(this->m_pgH);
+                        if (!panelRow) {
+                            // Empty UI row: transparent. Only cleared if this buffer had something there.
+                            uint16x8_t acc = vdupq_n_u16(0);
+                            for (u32 x = xa; x < xb; x += 8) acc = vorrq_u16(acc, vld1q_u16(ui + blockLinearOffset(x, yPart)));
+                            if (vmaxvq_u16(vshrq_n_u16(acc, 12)) == 0u) {
+                                if (y >= oldLo && y < oldHi) {
+                                    const u32 rb = ((y >> 7) * gobs) * 2048u + ((y >> 3) & 15u) * 128u + ((y & 6u) << 3) + ((y & 1u) << 2);
+                                    for (u32 x = xa; x < xb; x += 8)
+                                        store(rb + (x >> 4) * 2048u + ((x & 8u) << 3), z8, z8, z8, z8);
                                 }
-                                o.val[3] = vA8;
-                                vst4_u8(bg + fx * 4u, o);
+                                continue;
                             }
-                            for (; i < end; ++i) px1(i);
+                        }
+                        if (y < newLo) newLo = y;
+                        newHi = y + 1;
+                        const u32 rowBase = ((y >> 7) * gobs) * 2048u + ((y >> 3) & 15u) * 128u + ((y & 6u) << 3) + ((y & 1u) << 2);
+                        // This row's panel glass into bg (premultiplied by the glass alpha)
+                        s32 gx0 = 0, gx1 = 0;
+                        if (panelRow) {
+                            u32 L = 0, R = 0;   // rounded corners
+                            if (this->m_pgRad > 0) {
+                                const s32 py = static_cast<s32>(y) - this->m_pgY;
+                                float dy = -1.0f;
+                                if (py < this->m_pgRad) dy = rad - py - 0.5f;
+                                else if (py >= this->m_pgPH - this->m_pgRad) dy = py - (this->m_pgPH - this->m_pgRad) + 0.5f;
+                                if (dy >= 0.0f) {
+                                    const float in = rad - std::sqrt(std::max(0.0f, rad * rad - dy * dy));
+                                    const s32 inset = static_cast<s32>(in + 0.5f);
+                                    L = static_cast<u32>(std::max(0, this->m_pgX + inset - this->m_pgX0));
+                                    R = static_cast<u32>(std::max(0, this->m_pgX0 + static_cast<s32>(pw) - (this->m_pgX + this->m_pgPW - inset)));
+                                }
+                            }
+                            const u32 i0 = std::max(L, ia), i1 = std::min(pw - R, ib);
+                            if (L + R < pw) {
+                                gx0 = this->m_pgX0 + static_cast<s32>(L);
+                                gx1 = this->m_pgX0 + static_cast<s32>(pw - R);
+                            }
+                            if (L + R < pw && i0 < i1) {
+                                const u32 c0 = (X0 + i0) & ~7u, c1 = std::min(W, (X0 + i1 + 7u) & ~7u);
+                                std::memset(bg + c0 * 4u, 0, (c1 - c0) * 4u);
+                                const float v = (this->m_pgOy + (y + 0.5f) * this->m_pgSy - this->m_pgGY) / 8.0f - 0.5f;
+                                const s32 iv = static_cast<s32>(v < 0 ? v - 1.0f : v);
+                                u8 wy[4];
+                                glassBspline256(v - iv, wy);
+                                const u16* const t0 = across(tap(iv - 1));
+                                const u16* const t1 = across(tap(iv));
+                                const u16* const t2 = across(tap(iv + 1));
+                                const u16* const t3 = across(tap(iv + 2));
+                                const u16* const nrow = kBlueNoise64 + (y & 63u) * 64u;
+                                const u8 a8 = this->m_pgA8;
+                                // t <= 65280, so the weighted sum fits in 32 bits. One output step is 65536.
+                                auto px1 = [&](u32 i) {
+                                    const u32 fx = static_cast<u32>(this->m_pgX0) + i;
+                                    const u32 n = (nrow[fx & 63u] >> 4) << 8;   // noise below one output step
+                                    u8* const p = bg + fx * 4u;
+                                    for (u32 c = 0; c < 3; ++c)
+                                        p[c] = static_cast<u8>((u32(wy[0]) * t0[c * pw + i] + u32(wy[1]) * t1[c * pw + i] +
+                                                                u32(wy[2]) * t2[c * pw + i] + u32(wy[3]) * t3[c * pw + i] + n) >> 16);
+                                    p[3] = a8;
+                                };
+                                u32 i = i0;
+                                const u32 end = i1;
+                                for (; i < end && ((static_cast<u32>(this->m_pgX0) + i) & 7u); ++i) px1(i);
+                                const uint8x8_t vA8 = vdup_n_u8(a8);
+                                for (; i + 8 <= end; i += 8) {   // 8 px at a time
+                                    const u32 fx = static_cast<u32>(this->m_pgX0) + i;
+                                    const uint16x8_t n = vshrq_n_u16(vld1q_u16(nrow + (fx & 63u)), 4);
+                                    const uint32x4_t nL = vshll_n_u16(vget_low_u16(n), 8), nH = vshll_n_u16(vget_high_u16(n), 8);
+                                    uint8x8x4_t o;
+                                    for (u32 c = 0; c < 3; ++c) {
+                                        const uint16x8_t a0 = vld1q_u16(t0 + c * pw + i), a1 = vld1q_u16(t1 + c * pw + i);
+                                        const uint16x8_t a2 = vld1q_u16(t2 + c * pw + i), a3 = vld1q_u16(t3 + c * pw + i);
+                                        uint32x4_t L = vmlal_n_u16(nL, vget_low_u16(a0), wy[0]);
+                                        uint32x4_t Hh = vmlal_n_u16(nH, vget_high_u16(a0), wy[0]);
+                                        L = vmlal_n_u16(L, vget_low_u16(a1), wy[1]);
+                                        Hh = vmlal_n_u16(Hh, vget_high_u16(a1), wy[1]);
+                                        L = vmlal_n_u16(L, vget_low_u16(a2), wy[2]);
+                                        Hh = vmlal_n_u16(Hh, vget_high_u16(a2), wy[2]);
+                                        L = vmlal_n_u16(L, vget_low_u16(a3), wy[3]);
+                                        Hh = vmlal_n_u16(Hh, vget_high_u16(a3), wy[3]);
+                                        o.val[c] = vmovn_u16(vcombine_u16(vshrn_n_u32(L, 16), vshrn_n_u32(Hh, 16)));
+                                    }
+                                    o.val[3] = vA8;
+                                    vst4_u8(bg + fx * 4u, o);
+                                }
+                                for (; i < end; ++i) px1(i);
+                            }
+                        }
+                        for (u32 x = xa; x < xb; x += 8) {
+                            const uint16x8_t u  = vld1q_u16(ui + blockLinearOffset(x, yPart));
+                            const uint16x8_t ua = vshrq_n_u16(u, 12);
+                            const u32 base = rowBase + (x >> 4) * 2048u + ((x & 8u) << 3);
+                            const bool gHere = gx1 > gx0 && static_cast<s32>(x + 8u) > gx0 && static_cast<s32>(x) < gx1;
+                            if (!gHere && vmaxvq_u16(ua) == 0u) {   // nothing here
+                                store(base, z8, z8, z8, z8);
+                                continue;
+                            }
+                            const uint16x8_t ur = vandq_u16(u, vMask);
+                            const uint16x8_t ug = vandq_u16(vshrq_n_u16(u, 4), vMask);
+                            const uint16x8_t ub = vandq_u16(vshrq_n_u16(u, 8), vMask);
+                            if (!gHere) {   // UI alone
+                                store(base, vmovn_u16(vmulq_u16(ur, v17)), vmovn_u16(vmulq_u16(ug, v17)),
+                                            vmovn_u16(vmulq_u16(ub, v17)), vmovn_u16(vmulq_u16(ua, v17)));
+                                continue;
+                            }
+                            const uint8x8x4_t gp = vld4_u8(bg + x * 4u);   // the glass, 0 where there is none
+                            const uint16x8_t k = vmulq_u16(vsubq_u16(v15, ua), v17);   // 255 - uiA*17
+                            store(base, over(ur, vmovl_u8(gp.val[0]), k), over(ug, vmovl_u8(gp.val[1]), k),
+                                        over(ub, vmovl_u8(gp.val[2]), k), over(ua, vmovl_u8(gp.val[3]), k));
                         }
                     }
-                    for (u32 x = 0; x < W; x += 8) {
-                        const uint16x8_t u  = vld1q_u16(ui + blockLinearOffset(x, yPart));
-                        const uint16x8_t ua = vshrq_n_u16(u, 12);
-                        const u32 base = rowBase + (x >> 4) * 2048u + ((x & 8u) << 3);
-                        const bool gHere = gx1 > gx0 && static_cast<s32>(x + 8u) > gx0 && static_cast<s32>(x) < gx1;
-                        if (!gHere && vmaxvq_u16(ua) == 0u) {   // nothing here
-                            store(base, z8, z8, z8, z8);
-                            continue;
-                        }
-                        const uint16x8_t ur = vandq_u16(u, vMask);
-                        const uint16x8_t ug = vandq_u16(vshrq_n_u16(u, 4), vMask);
-                        const uint16x8_t ub = vandq_u16(vshrq_n_u16(u, 8), vMask);
-                        if (!gHere) {   // UI alone
-                            store(base, vmovn_u16(vmulq_u16(ur, v17)), vmovn_u16(vmulq_u16(ug, v17)),
-                                        vmovn_u16(vmulq_u16(ub, v17)), vmovn_u16(vmulq_u16(ua, v17)));
-                            continue;
-                        }
-                        const uint8x8x4_t gp = vld4_u8(bg + x * 4u);   // the glass, 0 where there is none
-                        const uint16x8_t k = vmulq_u16(vsubq_u16(v15, ua), v17);   // 255 - uiA*17
-                        store(base, over(ur, vmovl_u8(gp.val[0]), k), over(ug, vmovl_u8(gp.val[1]), k),
-                                    over(ub, vmovl_u8(gp.val[2]), k), over(ua, vmovl_u8(gp.val[3]), k));
+                };
+                // Large frames (Mini, Micro): 4 column parts on the helper threads (any core), as Full
+                // mode's compose (~93% of it off core 3 at HOME).
+                if (W * H >= kThreadedMinPx) {
+                    u32 lo[4] = { 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu }, hi[4] = {};
+                    runParallel(4, [&](u32 t) {
+                        const u32 xa = (W * t / 4u) & ~31u, xb = t < 3u ? (W * (t + 1u) / 4u) & ~31u : W;
+                        cols(xa, xb, lo[t], hi[t]);
+                    });
+                    for (u32 t = 0; t < 4u; ++t) {
+                        newLo = std::min(newLo, lo[t]);
+                        newHi = std::max(newHi, hi[t]);
                     }
+                } else {
+                    cols(0, W, newLo, newHi);
                 }
                 this->m_pgLo[slot] = static_cast<u16>(newLo > 0xFFFFu ? 0xFFFFu : newLo);
                 this->m_pgHi[slot] = static_cast<u16>(newHi);
@@ -5353,6 +5594,46 @@ namespace tsl {
             }
         #endif
             bool fullColorUi() const { return this->m_fullColor; }   // UI drawn into m_uiBuf (full colour layer)
+        #if TSL_FC_IMAGES
+            // Full-colour images (overlays built with USING_FULL_COLOR_IMAGE_DIRECTIVE=1). On the
+            // RGBA8888 layer (fullColorUi(): heap > 8 MB with glass) an RGBA8888 image keeps its 8 bits
+            // per channel: it is put in at the end of the frame, under the UI (anything drawn over it,
+            // like a notification, stays on top as drawn), clipped by the scissor and faded with the
+            // overlay. gen must change whenever the pixels do, and the pixels must stay as they are
+            // until the frame ends. opaque: every alpha is 255, so nothing under it is composed.
+            // Returns false when not in full colour (or more than kFcImageMax this frame): draw it
+            // the normal way then.
+            bool drawBitmapFullColor(s32 x, s32 y, u32 w, u32 h, const u8* rgba, u64 gen, bool opaque = false) {
+                if (!this->m_fullColor || !rgba || this->m_fcImgN >= kFcImageMax)
+                    return false;
+                s32 x0 = std::max(x, 0), y0 = std::max(y, 0);
+                s32 x1 = std::min(x + s32(w), 448), y1 = std::min(y + s32(h), 720);
+                if (this->m_scissorDepth) {
+                    const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
+                    x0 = std::max(x0, s32(sc.x));
+                    y0 = std::max(y0, s32(sc.y));
+                    x1 = std::min(x1, s32(sc.x_max));
+                    y1 = std::min(y1, s32(sc.y_max));
+                }
+                const u32 a = static_cast<u32>(255.0f * s_opacity + 0.5f);
+                if (x0 >= x1 || y0 >= y1 || !a)
+                    return true;   // nothing of it shows
+                u64 key = reinterpret_cast<uintptr_t>(rgba) ^ gen * 0x9E3779B97F4A7C15ull;
+                for (const u64 v : { u64(u32(x)) | u64(u32(y)) << 32, u64(w) | u64(h) << 32,
+                                     u64(x0) | u64(y0) << 16 | u64(x1) << 32 | u64(y1) << 48, u64(a) | u64(opaque) << 8 })
+                    key = (key ^ v) * 0x100000001B3ull;
+                this->m_fcImg[this->m_fcImgN++] = { rgba, x, y, w, u32(x0), u32(y0), u32(x1), u32(y1), a, opaque, key };
+                return true;
+            }
+        #endif
+        #if IS_STATUS_MONITOR_DIRECTIVE
+            bool panelOn() const { return this->m_pgOn; }                   // a panel's glass this frame (full colour)
+            // UI reuse in a monitoring mode: the last frame's panel glass again (false: none to draw)
+            bool redrawLastPanel() {
+                return this->m_fullColor &&
+                       this->drawGlassPanel(this->m_pgX, this->m_pgY, this->m_pgPW, this->m_pgPH, this->m_pgRad, this->m_pgColor);
+            }
+        #endif
 
             inline bool drawGlassBackdrop() {
                 // The glass was off (a mode without it, or the setting): the next frame with it is a
@@ -5683,7 +5964,15 @@ namespace tsl {
                 const u16 nFlip = (s_ditherFrame & 1u) ? 0xFFFFu : 0u;          // odd frames: complement
                 const u16 nAdd  = (s_ditherFrame & 1u) ? 4081u : 0u;
                 u32 ringA = 0, curIy = ~0u;      // ring[ringA] holds row curIy, the other curIy+1
+            #if TSL_GLASS_SKIP
+                const u32 skipX0 = s_glassHoleX0 & ~7u, skipX1 = s_glassHoleX1 & ~7u;
+            #endif
                 for (u32 y = 0; y < kH; ++y) {
+                #if TSL_GLASS_SKIP
+                    if (y < s_glassRowY0 || y >= s_glassRowY1)
+                        continue;   // the caller's (the ring catches up on the next row drawn)
+                    const bool holeRow = skipX0 < skipX1 && y >= s_glassHoleY0 && y < s_glassHoleY1;
+                #endif
                     const u32 iy = s_iy4[y];
                     if (iy != curIy) {
                         if (curIy != ~0u && iy == curIy + 1) {
@@ -5708,6 +5997,12 @@ namespace tsl {
                     const u16* nrow = s_noise + (y & 63u) * 64u;
                     const u32 yPart = blockLinearYPart(y, offsetWidthVar);
                     for (u32 x = 0; x < kW; x += 8) {
+                    #if TSL_GLASS_SKIP
+                        if (holeRow && x == skipX0) {   // the caller's hole
+                            x = skipX1 - 8u;
+                            continue;
+                        }
+                    #endif
                         const u16x8 n = (*reinterpret_cast<const u16x8*>(nrow + (x & 63u)) ^ nFlip) + nAdd;
                         const u16x8 vr = *reinterpret_cast<const u16x8*>(r0 + x) * wy0 + *reinterpret_cast<const u16x8*>(r1 + x) * wy + n;
                         const u16x8 vg = *reinterpret_cast<const u16x8*>(g0 + x) * wy0 + *reinterpret_cast<const u16x8*>(g1 + x) * wy + n;
@@ -6042,14 +6337,16 @@ namespace tsl {
                 const u32 owv = offsetWidthVar;
                 const u16 aBits = static_cast<u16>(outA) << 12;
                 const float rad = static_cast<float>(radius);
-                auto rows = [&](u32 r0, u32 r1, u16* ring) {
+                // Columns [ia, ib) only (a column part: ia a multiple of 8 px on the framebuffer, or 0);
+                // parts sharing a ring each resample only their own columns into it.
+                auto rows = [&](u32 r0, u32 r1, u16* ring, u32 ia, u32 ib) {
                     s32 slotRow[4] = { -1, -1, -1, -1 };
                     auto across = [&](u32 cr) -> const u16* {    // cell row cr resampled across (planar R, G, B)
                         u16* const dst = ring + (cr & 3u) * 3u * pw;
                         if (slotRow[cr & 3u] == static_cast<s32>(cr)) return dst;
                         slotRow[cr & 3u] = static_cast<s32>(cr);
                         const u8* const src = mix.rgb + cr * g.w * 3;
-                        for (u32 i = 0; i < pw; ++i) {
+                        for (u32 i = ia; i < ib; ++i) {
                             const u8* e = colTab + i * 8;
                             for (u32 c = 0; c < 3; ++c)
                                 dst[c * pw + i] = static_cast<u16>(e[4] * src[e[0] * 3 + c] + e[5] * src[e[1] * 3 + c] +
@@ -6075,6 +6372,17 @@ namespace tsl {
                             }
                         }
                         if (L + R >= pw) continue;
+                        // This row's spans: [a0, a1) and, through the hole, [b0, b1); within [ia, ib)
+                        const u32 end = pw - R;
+                        u32 a0 = L, a1 = end, b0 = 0, b1 = 0;
+                        if (hole && fy >= hole[1] && fy < hole[3]) {
+                            a1 = static_cast<u32>(std::clamp<s32>(hole[0] - cx0, static_cast<s32>(L), static_cast<s32>(end)));
+                            b0 = static_cast<u32>(std::clamp<s32>(hole[2] - cx0, static_cast<s32>(a1), static_cast<s32>(end)));
+                            b1 = end;
+                        }
+                        a0 = std::max(a0, ia); a1 = std::min(a1, ib);
+                        b0 = std::max(b0, ia); b1 = std::min(b1, ib);
+                        if (a0 >= a1 && b0 >= b1) continue;
                         const float v = (oy + (fy + 0.5f) * sy - g.y) / 8.0f - 0.5f;
                         const s32 iv = static_cast<s32>(v < 0 ? v - 1.0f : v);
                         u8 wy[4];
@@ -6110,16 +6418,8 @@ namespace tsl {
                             }
                             for (; i < end; ++i) px1(i);
                         };
-                        // A row through the hole: the parts left and right of it
-                        const u32 end = pw - R;
-                        if (hole && fy >= hole[1] && fy < hole[3]) {
-                            const u32 h0 = static_cast<u32>(std::clamp<s32>(hole[0] - cx0, static_cast<s32>(L), static_cast<s32>(end)));
-                            const u32 h1 = static_cast<u32>(std::clamp<s32>(hole[2] - cx0, static_cast<s32>(h0), static_cast<s32>(end)));
-                            span(L, h0);
-                            span(h1, end);
-                        } else {
-                            span(L, end);
-                        }
+                        if (a0 < a1) span(a0, a1);
+                        if (b0 < b1) span(b0, b1);
                     }
                 };
                 // Rings: s_gd->bsTmp (one), or for a large panel 4: as many as fit in bsTmp, the
@@ -6135,8 +6435,23 @@ namespace tsl {
                     const s32 hh = std::min(hole[3], cy1) - std::max(hole[1], cy0);
                     if (hw > 0 && hh > 0) drawn -= static_cast<u32>(hw * hh);
                 }
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                const u64 tGlass0 = ult::glassLog ? armGetSystemTick() : 0;
+            #endif
                 if (s_glassPanelOnly) {
-                    rows(0, ph, reinterpret_cast<u16*>(s_gd->from.rgb));
+                    // One ring (in `from`), so a large panel is split by columns: 4 parts on the helper
+                    // threads (any core), split at multiples of 32 px, each resampling its own columns.
+                    u16* const ring = reinterpret_cast<u16*>(s_gd->from.rgb);
+                    if (drawn >= 64u * 1024u) {
+                        const u32 x0 = static_cast<u32>(cx0), x1 = static_cast<u32>(cx1);
+                        auto edge = [x0, x1](u32 t) { return t == 0 ? x0 : t >= 4u ? x1 : std::max(x0, (x0 + (x1 - x0) * t / 4u) & ~31u); };
+                        runParallel(4, [&](u32 t) {
+                            const u32 xa = edge(t), xb = edge(t + 1u);
+                            if (xa < xb) rows(0, ph, ring, xa - x0, xb - x0);
+                        });
+                    } else {
+                        rows(0, ph, ring, 0, pw);
+                    }
                 } else if (drawn >= 160u * 1024u && nA + nB >= 4u) {
                     u16* const ringsA = s_gd->bsTmp;
                     u16* const ringsB = reinterpret_cast<u16*>(colTab + tabBytes);
@@ -6144,11 +6459,14 @@ namespace tsl {
                     runParallel(4, [&](u32 t) {
                         u16* const ring = t < nA ? ringsA + t * (ringBytes / sizeof(u16)) : ringsB + (t - nA) * (ringBytes / sizeof(u16));
                         const u32 r0 = t * chunk, r1 = std::min(ph, r0 + chunk);
-                        if (r0 < r1) rows(r0, r1, ring);
+                        if (r0 < r1) rows(r0, r1, ring, 0, pw);
                     });
                 } else {
-                    rows(0, ph, s_gd->bsTmp);
+                    rows(0, ph, s_gd->bsTmp, 0, pw);
                 }
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                if (ult::glassLog) s_f4.glass += armGetSystemTick() - tGlass0;
+            #endif
                 s_waitNs = 0;
                 s_panelHold = false;
                 return true;
@@ -7621,6 +7939,12 @@ namespace tsl {
             bool   m_fullColor = false;   // layer is RGBA8888, UI draws into m_uiBuf
             void*  m_uiBuf = nullptr;     // off-screen RGBA4444 UI buffer (448x720 block-linear)
             size_t m_uiBufSize = 0;
+        #if TSL_FC_IMAGES
+            // Full-colour images this frame (see drawBitmapFullColor, FcImage)
+            static constexpr u32 kFcImageMax = 4;
+            FcImage m_fcImg[kFcImageMax];
+            u32     m_fcImgN = 0;
+        #endif
             bool   m_cgOn = false;        // glass drawn this frame
             bool   m_cgDirty = false;     // glass changed since last frame
         #if USING_LIVE_LOGGING_DIRECTIVE
@@ -7661,6 +7985,7 @@ namespace tsl {
             Color  m_pgColor;                                       // tint, for the late fetch in endFrame
             // Per layer buffer: rows [lo, hi) that may hold anything; the others are transparent
             u16    m_pgLo[4] = {}, m_pgHi[4] = { 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF };
+            u64    m_pgShown = 0;                                   // panelSig() of the frame on screen
         #endif
             
             // Inline scissor stack — replaces std::stack<std::deque> to eliminate heap
@@ -8053,6 +8378,9 @@ namespace tsl {
                 return v;
             }
             static inline FrameTimes s_ft;                 // zero-initialised
+            // RGBA4444 frames (no full colour): draw time and its panel glass, per ~5 s
+            struct Frames4 { u64 t0, draw, run, glass, present; u32 n; };
+            static inline Frames4 s_f4;
             struct DrawTimer {                         // adds the time of its scope to s_ft.bd[i]
                 u32 i;
                 u64 t = armGetSystemTick();
@@ -8114,6 +8442,10 @@ namespace tsl {
                     if (s_textBorder && !on) FontManager::clearTextBorders();
                     s_textBorder = on;
                 }
+            #if TSL_GLASS_SKIP
+                s_glassRowY0 = 0; s_glassRowY1 = 720;   // (glass skip: set again by the caller each frame)
+                s_glassHoleX0 = s_glassHoleY0 = s_glassHoleX1 = s_glassHoleY1 = 0;
+            #endif
             #if USING_LIVE_LOGGING_DIRECTIVE
                 if (ult::glassLog) { s_ft.frameStart = armGetSystemTick(); s_ft.glassPrep = 0; s_ft.runStart = threadRunTicks(); }
             #endif
@@ -8122,6 +8454,9 @@ namespace tsl {
                     this->m_pgOn = false;
                 #endif
                     this->m_currentFramebuffer = this->m_uiBuf;
+                #if TSL_FC_IMAGES
+                    this->m_fcImgN = 0;
+                #endif
                     this->m_cgOn = false;
                     this->m_cgDirty = false;
                     this->m_cgBands = 0;
@@ -8151,11 +8486,16 @@ namespace tsl {
                     // Bands whose glass changed (none if it was rebuilt to the same picture). The UI
                     // signatures are skipped when the glass changed everywhere, since the whole frame
                     // is composed anyway.
+                #if IS_STATUS_MONITOR_DIRECTIVE
+                    // A panel: composed again when its glass differs from the frame on screen (a new
+                    // picture, a move, the fade) or it came or went; else only a UI change does it.
+                    const u64 pgSig = this->panelSig();
+                    auto glassBandsNow = [this, pgSig]() -> u64 {
+                        if (this->m_pgOn || this->m_pgShown)
+                            return pgSig != this->m_pgShown ? kFcAllBands : 0ull;
+                #else
                     auto glassBandsNow = [this]() -> u64 {
-                    #if IS_STATUS_MONITOR_DIRECTIVE
-                        if (this->m_pgOn)
-                            return kFcAllBands;   // a panel is composed every frame
-                    #endif
+                #endif
                         return (this->m_cgOn && this->m_cgDirty) ? this->m_cgBands : 0ull;
                     };
                 #if IS_STATUS_MONITOR_DIRECTIVE
@@ -8198,7 +8538,11 @@ namespace tsl {
                 #endif
                     const bool hashUi = glassBandsNow() != kFcAllBands;
                     const bool glassNew0 = glassBandsNow() != 0ull;
+                #if TSL_FC_IMAGES
+                    const u64 sig = hashUi ? this->fcImagesSig(this->uiSignature()) : 0ull;
+                #else
                     const u64 sig = hashUi ? this->uiSignature() : 0ull;
+                #endif
                     const u64 bgKey = this->m_bgWall
                         ? (1ull | (u64)this->m_wOp8 << 8 | (u64)this->m_wBgA8 << 16 |
                            (u64)ult::wallpaperGeneration.load(std::memory_order_acquire) << 32)
@@ -8270,6 +8614,9 @@ namespace tsl {
                     #else
                         if (out) this->composeFullColor(static_cast<u32*>(out), bands);
                     #endif
+                    #if TSL_FC_IMAGES
+                        if (out && this->m_fcImgN) this->composeFcImages(static_cast<u32*>(out), bands);
+                    #endif
                     #if USING_LIVE_LOGGING_DIRECTIVE
                         const u64 tComp = tick();
                         const u64 runC1 = ult::glassLog ? threadRunTicks() : 0;
@@ -8323,6 +8670,14 @@ namespace tsl {
                                     ult::glass::live::log("text (us per frame, calls): drawString %lu (%u, glyphs above included) + measuring %lu (%u)",
                                                           (unsigned long)(armTicksToNs(s_ft.bd[4] / s_ft.n) / 1000ULL), s_ft.bn[4],
                                                           (unsigned long)(armTicksToNs(s_ft.bd[5] / s_ft.n) / 1000ULL), s_ft.bn[5]);
+                                {   // where the helper threads ran
+                                    u64 hc[4];
+                                    for (u32 c = 0; c < 4; ++c) hc[c] = s_helperCoreTicks[c].exchange(0, std::memory_order_relaxed);
+                                    if (hc[0] | hc[1] | hc[2] | hc[3])
+                                        ult::glass::live::log("helper threads (us per frame on each core): core 0 %lu, core 1 %lu, core 2 %lu, core 3 %lu",
+                                                              (unsigned long)(armTicksToNs(hc[0] / s_ft.n) / 1000ULL), (unsigned long)(armTicksToNs(hc[1] / s_ft.n) / 1000ULL),
+                                                              (unsigned long)(armTicksToNs(hc[2] / s_ft.n) / 1000ULL), (unsigned long)(armTicksToNs(hc[3] / s_ft.n) / 1000ULL));
+                                }
                                 if (s_ft.ageN)
                                     ult::glass::live::log("latency: strip published -> overlay frame queued %lu us avg (%u new strips; shown at the next refresh after that)",
                                                           (unsigned long)(armTicksToNs(s_ft.ageSum / s_ft.ageN) / 1000ULL), s_ft.ageN);
@@ -8332,15 +8687,44 @@ namespace tsl {
                         }
                     #endif
                         this->m_fcHave = out != nullptr;
+                    #if IS_STATUS_MONITOR_DIRECTIVE
+                        this->m_pgShown = this->panelSig();   // (after the late fetch: what was composed)
+                    #endif
                         this->m_fcLastSig = sig;
                         this->m_fcSigValid = hashUi;
                         this->m_fcLastGlass = this->m_cgOn;
                         this->m_fcLastBgKey = bgKey;
                     }
                 } else {
+                #if USING_LIVE_LOGGING_DIRECTIVE
+                    const u64 tDraw = ult::glassLog ? armGetSystemTick() : 0;
+                    const u64 runDraw = ult::glassLog ? threadRunTicks() : 0;
+                #endif
                     if (s_moveReady) applyLayerMove();       // see s_moveLayerX
                     this->flushThenWaitVSync();
                     this->queueFrame();
+                #if USING_LIVE_LOGGING_DIRECTIVE
+                    if (ult::glassLog && s_ft.frameStart) {   // one line per ~5 s
+                        const u64 now = armGetSystemTick();
+                        s_f4.draw += tDraw - s_ft.frameStart;
+                        s_f4.run += runDraw - s_ft.runStart;
+                        s_f4.present += now - tDraw;
+                        ++s_f4.n;
+                        if (!s_f4.t0) s_f4.t0 = now;
+                        else if (armTicksToNs(now - s_f4.t0) >= 5'000'000'000ULL) {
+                            auto us = [](u64 t, u32 n) { return (unsigned long)(armTicksToNs(t / n) / 1000ULL); };
+                            u64 hc[4];
+                            for (u32 c = 0; c < 4; ++c) hc[c] = s_helperCoreTicks[c].exchange(0, std::memory_order_relaxed);
+                            ult::glass::live::log("frame, RGBA4444 (us, avg of %u): draw %lu (this thread ran %lu, on core %u), of it panel glass %lu"
+                                                  " | flush + vsync wait + queue %lu | helper threads: core 0 %lu, core 1 %lu, core 2 %lu, core 3 %lu",
+                                                  s_f4.n, us(s_f4.draw, s_f4.n), us(s_f4.run, s_f4.n), svcGetCurrentProcessorNumber(),
+                                                  us(s_f4.glass, s_f4.n), us(s_f4.present, s_f4.n),
+                                                  us(hc[0], s_f4.n), us(hc[1], s_f4.n), us(hc[2], s_f4.n), us(hc[3], s_f4.n));
+                            s_f4 = Frames4{};
+                            s_f4.t0 = now;
+                        }
+                    }
+                #endif
                 }
                 this->m_currentFramebuffer = nullptr;
 
@@ -9947,6 +10331,30 @@ namespace tsl {
                         renderer->fillScreen(a(defaultBackgroundColor));
                     }
                 } else {
+                #if IS_STATUS_MONITOR_DIRECTIVE
+                    // UI reuse in a monitoring mode (Mini, Micro, FPS Counter / Graph, Game Resolutions):
+                    // as in Full mode, with the last panel's glass (s_uiValid is set below).
+                    const bool keepUi = gfx::Renderer::s_keepUi && gfx::Renderer::s_uiValid && renderer->fullColorUi() &&
+                                        gfx::Renderer::s_opacity >= 1.0f && !tsl::notificationShowing();
+                    gfx::Renderer::s_keepUi = false;           // (one frame per request)
+                    const bool reused = keepUi && renderer->redrawLastPanel();
+                #if USING_LIVE_LOGGING_DIRECTIVE
+                    if (ult::glassLog) {   // one line per ~5 s: how often the UI was reused
+                        static u32 s_reused = 0, s_all = 0;
+                        static u64 s_t0 = 0;
+                        const u64 nowU = ult::nowNs();
+                        ++s_all;
+                        if (reused) ++s_reused;
+                        if (!s_t0) s_t0 = nowU;
+                        else if (nowU - s_t0 >= 5'000'000'000ULL) {
+                            ult::glass::live::log("mode: UI reused in %u of %u frames", s_reused, s_all);
+                            s_reused = s_all = 0;
+                            s_t0 = nowU;
+                        }
+                    }
+                #endif
+                    if (reused) return;
+                #endif
                     renderer->fillScreen({ 0x0, 0x0, 0x0, 0x0});
                 }
                 
@@ -10018,6 +10426,11 @@ namespace tsl {
 
                 if (FullMode)
                     drawEdgeSeparator(renderer);
+            #if IS_STATUS_MONITOR_DIRECTIVE
+                else   // a monitoring mode: its UI can be reused next frame if it was drawn over panel glass
+                    gfx::Renderer::s_uiValid = renderer->panelOn() && renderer->fullColorUi() &&
+                                               gfx::Renderer::s_opacity >= 1.0f && !tsl::notificationShowing();
+            #endif
             }
             
 
@@ -16426,6 +16839,7 @@ namespace tsl {
             bool showTime            = true;
             bool hasIcon             = false;
             bool iconPending         = false;
+            bool silent              = false;   // no notification sound
             Alignment alignment      = Alignment::Center;
             SplitType splitType      = SplitType::Auto;
         };
@@ -16469,7 +16883,8 @@ namespace tsl {
                   bool immediately = false, bool resume = false, bool showTime = true,
                   std::string_view alignment = {},
                   std::string_view splitType = {},
-                  std::string_view timestamp = {}) {
+                  std::string_view timestamp = {},
+                  bool silent = false) {
 
             if (msg.empty()) return;
             if (isStale()) return;
@@ -16497,6 +16912,7 @@ namespace tsl {
                               : static_cast<u16>(std::clamp(durationMs, 500u, 30000u));
             data.priority     = static_cast<u8>(immediately ? 0u : priority);
             data.showTime     = showTime;
+            data.silent       = silent;
             data.alignment    = parseAlignment(alignment, !title.empty());
             // "char" / "word" explicit; anything else (including unset) = auto
             data.splitType    = splitType.empty()     ? SplitType::Auto
@@ -16566,8 +16982,9 @@ namespace tsl {
                      bool showTime = true,
                      const std::string& fileName = {},
                      std::string_view alignment = {},
-                     std::string_view splitType = {}) {
-            show(msg, fontSize, 0u, fileName, title, durationMs, true, false, showTime, alignment, splitType);
+                     std::string_view splitType = {},
+                     bool silent = false) {
+            show(msg, fontSize, 0u, fileName, title, durationMs, true, false, showTime, alignment, splitType, {}, silent);
         }
 
         [[nodiscard]] bool hasActiveFile(std::string_view fname) const;
@@ -17108,6 +17525,33 @@ namespace tsl {
             this->m_shouldCloseAfter = true;
 
         }
+
+    #if IS_LAUNCHER_DIRECTIVE
+        // The open combo or swipe while an exit waited on a notification (hidden). True: the
+        // overlay put its first page up fresh and is shown again in place of a relaunch.
+        virtual bool reopenFresh() { return false; }
+
+        // Drops every page (their destructors run as on any pop) and their scroll places
+        void dropPages() {
+            while (!this->m_guiStack.empty())
+                this->m_guiStack.pop();
+        #if USING_PAGE_SCROLL_MEMORY
+            for (auto& e : s_pageScroll) e = {};
+            s_pageScrollNext = 0;
+        #endif
+        }
+
+        // Builds G as the first page, after dropPages()
+        template<typename G, typename ...Args>
+        void startWith(Args&&... args) {
+            std::unique_ptr<tsl::Gui> gui = std::make_unique<G>(std::forward<Args>(args)...);
+        #if USING_PAGE_SCROLL_MEMORY
+            gui->m_pageTag = &s_pageTagOf<G>;
+        #endif
+            gui->m_topElement = gui->createUI();
+            this->m_guiStack.push(std::move(gui));
+        }
+    #endif
         
         /**
          * @brief Gets the Overlay instance
@@ -18925,6 +19369,7 @@ namespace tsl {
                                             int priority, fontSize;
                                             int duration = 0;
                                             bool showTime;
+                                            bool silent = false;   // "silent": no sound
                                             std::string alignment;
                                             std::string splitTypeStr; // "char"/"word" explicit, empty = auto
                                             char timestamp[10] = {}; 
@@ -19013,6 +19458,7 @@ namespace tsl {
                                             const cJSON* showTimeObj = cJSON_GetObjectItemCaseSensitive(cr, "show_time");
                                             const cJSON* alignmentObj = cJSON_GetObjectItemCaseSensitive(cr, "alignment");
                                             const cJSON* splitTypeObj = cJSON_GetObjectItemCaseSensitive(cr, "split_type");
+                                            const cJSON* silentObj    = cJSON_GetObjectItemCaseSensitive(cr, "silent");
 
                                             // Shown time: when the file was written (like a phone's post time), so
                                             // one that waited while the overlay was closed keeps its own time. Both
@@ -19021,6 +19467,9 @@ namespace tsl {
                                             if (haveTime && mtime.tv_sec <= time(nullptr))
                                                 ult::formatTimestamp(mtime.tv_sec, nd.timestamp, sizeof(nd.timestamp));
                                             nd.showTime = !(cJSON_IsString(showTimeObj) && showTimeObj->valuestring && strcmp(showTimeObj->valuestring, ult::FALSE_STR.c_str()) == 0);
+                                            // "silent": "true" (or true): shown without the notification sound
+                                            nd.silent   = cJSON_IsTrue(silentObj) ||
+                                                          (cJSON_IsString(silentObj) && silentObj->valuestring && strcmp(silentObj->valuestring, ult::TRUE_STR.c_str()) == 0);
                                             nd.fname    = fname;
                                             nd.text     = textObj->valuestring;
                                             nd.title    = (cJSON_IsString(titleObj) && titleObj->valuestring) ? titleObj->valuestring : "";
@@ -19066,7 +19515,8 @@ namespace tsl {
                                                                    false, firstPoll, nd.showTime,
                                                                    nd.alignment,
                                                                    nd.splitTypeStr,
-                                                                   nd.timestamp);
+                                                                   nd.timestamp,
+                                                                   nd.silent);
                                             }
                                         }
 
@@ -19404,8 +19854,10 @@ namespace tsl {
                                 ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
                                     ult::ULTRAHAND_PROJECT_NAME, "to_packages", ult::FALSE_STR);
                     
+                                // Exited (waiting on a notification): the same combo launches it again
+                                const bool comboReturns = !exitWaitingOnNotification.load(std::memory_order_acquire);
                     #if !IS_LAUNCHER_DIRECTIVE
-                                if (lastOverlayFilename == overlayFileName && lastOverlayMode == modeArg) {
+                                if (comboReturns && lastOverlayFilename == overlayFileName && lastOverlayMode == modeArg) {
                                     // Opt-in: return to the overlay's OWN main menu instead of
                                     // ovlmenu. Relaunch this same overlay with no mode arg (so it
                                     // boots its default/menu Gui) and --lastSelectedItem <label>
@@ -19468,7 +19920,7 @@ namespace tsl {
                                 }
                     #else
                                 // Case 1 — overlay/mode match (quick-launch, status-monitor, etc.)
-                                if (lastOverlayFilename == overlayFileName && lastOverlayMode == modeArg) {
+                                if (comboReturns && lastOverlayFilename == overlayFileName && lastOverlayMode == modeArg) {
                                     ult::setIniFileValue(
                                         ult::ULTRAHAND_CONFIG_INI_PATH,
                                         ult::ULTRAHAND_PROJECT_NAME,
@@ -19509,7 +19961,7 @@ namespace tsl {
                                 // always fails inside IS_LAUNCHER.
                                 {
                                     static const std::string pkgPrefix = "--package ";
-                                    if (!modeArg.empty() && modeArg.rfind(pkgPrefix, 0) == 0) {
+                                    if (comboReturns && !modeArg.empty() && modeArg.rfind(pkgPrefix, 0) == 0) {
                                         const std::string comboPackagePath = modeArg.substr(pkgPrefix.size());
                                         // lastOpenPackagePath always ends with '/' (e.g. "sdmc:/…/FolderName/").
                                         // getNameFromPath returns "" for trailing-slash paths, so strip it first.
@@ -19630,6 +20082,14 @@ namespace tsl {
                                     fputs(tick, f);
                                     fclose(f);
                                 }
+                            }
+                            {
+                                // Wake sys-tune (if running): the system changes the game's volume
+                                // right after a HOME press. Connect and close at once: it never waits
+                                // on sys-tune (fails at once when the port isn't there or is full).
+                                Handle port = INVALID_HANDLE;
+                                if (R_SUCCEEDED(svcConnectToNamedPort(&port, "tunehome")))
+                                    svcCloseHandle(port);
                             }
                             // If the overlay stays open across this HOME transition
                             // (disableHiding game sessions), am will re-arm the newly
@@ -20527,6 +20987,7 @@ namespace tsl {
             
             bool exitAfterPrompt = false;
             bool comboBreakout = false;
+            bool reopenMenu = false;   // open combo while an exit waited on a notification
             bool firstLoop = !ult::firstBoot;
         #if USING_LIVE_LOGGING_DIRECTIVE
             bool firstWait = true;   // startup timing only
@@ -20602,6 +21063,9 @@ namespace tsl {
                         
                         if (mainComboHasTriggered.exchange(false, std::memory_order_acq_rel)) {
                             comboBreakout = true;
+                            // An exit was waiting for the notification (hidden): the combo opens a
+                            // fresh ovlmenu now, not this overlay as it was left
+                            reopenMenu = exitAfterPrompt;
                             exitAfterPrompt = false;
                             break;
                         }
@@ -20618,6 +21082,29 @@ namespace tsl {
                         }
                     }
                     
+                    if (reopenMenu && shData.running.load(std::memory_order_acquire)) {
+                        reopenMenu = false;
+                    #if IS_LAUNCHER_DIRECTIVE
+                        // ovlmenu: its first page, fresh, shown in place (no relaunch, no blink)
+                        if (overlay->reopenFresh()) {
+                            exitWaitingOnNotification.store(false, std::memory_order_release);
+                            skipInitialShowRumbleClick = true;   // silent, as --silentLaunch
+                        } else
+                    #endif
+                        {
+                            // Shown on launch (the open combo was pressed), like a combo return
+                            ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME,
+                                                 ult::IN_OVERLAY_STR, ult::TRUE_STR);
+                            std::scoped_lock lock(shData.dataMutex);
+                            exitLaunching();
+                            ult::launchingOverlay.store(true, std::memory_order_release);
+                            launchComboHasTriggered.store(true, std::memory_order_release); // for isolating sound effect
+                            tsl::setNextOverlay(returnOverlayPath, "--silentLaunch");   // opens without a sound
+                            hlp::requestForeground(false);
+                            break;
+                        }
+                    }
+
                     if (!comboBreakout || !shData.running.load(std::memory_order_acquire)) {
                         {
                             if (!ult::launchingOverlay.load(std::memory_order_acquire)) {
@@ -20692,7 +21179,10 @@ namespace tsl {
                         if (shouldFireEvent) {
                             shouldFireEvent = false;
                             
-                            if (!comboReturn) {
+                            // --silentLaunch: opened by the open combo while an exit waited on a
+                            // notification, with no sound
+                            const bool silent = silentLaunch.exchange(false, std::memory_order_acq_rel);
+                            if (!comboReturn && !silent) {
                                 triggerExitFeedback();
                             }
                         }
@@ -20761,8 +21251,16 @@ namespace tsl {
                                 break;
                             } else {
                                 exitAfterPrompt = true;
+                                exitWaitingOnNotification.store(true, std::memory_order_release);
                             #if IS_STATUS_MONITOR_DIRECTIVE
                                 pendingExit = true;
+                            #endif
+                            #if !IS_LAUNCHER_DIRECTIVE
+                                // Hidden until the notification is over: the close sound now, as it
+                                // hides (ovlmenu plays its own on B). The end of the process then
+                                // plays none (launchComboHasTriggered is set on the way out).
+                                if (!skipClosingExitFeedback)
+                                    triggerExitFeedback();
                             #endif
                             }
                         }

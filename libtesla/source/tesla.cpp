@@ -1612,7 +1612,7 @@ void NotificationPrompt::placeInSlot_NoLock(int idx, NotifEntry&& e,
     const bool placedInBounds = (ty + static_cast<float>(NOTIF_HEIGHT) <= static_cast<float>(tsl::cfg::FramebufferHeight));
     slot.flags = SLOT_ACTIVE
                | (isShowNow                          ? SLOT_SHOW_NOW      : 0)
-               | ((suppressSound && placedInBounds)  ? 0                  : SLOT_SOUND_PENDING);
+               | ((slot.data.silent || (suppressSound && placedInBounds)) ? 0 : SLOT_SOUND_PENDING);
 }
 
 void NotificationPrompt::repackSlots_NoLock(u64 now) {

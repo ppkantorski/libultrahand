@@ -600,13 +600,15 @@ namespace ult {
     
     u16 activeHeaderHeight = 98;
 
+    // Opens plain "apm" for one read and closes it. apmInitialize() would also open
+    // a second session that this read never uses (apm has only a few sessions).
     [[gnu::noinline]] bool consoleIsDocked() {
-        Result rc = apmInitialize();
-        if (R_FAILED(rc)) return false;
+        Service apm;
+        if (R_FAILED(smGetService(&apm, "apm"))) return false;
         
-        ApmPerformanceMode perfMode = ApmPerformanceMode_Invalid;
-        rc = apmGetPerformanceMode(&perfMode);
-        apmExit();
+        u32 perfMode = 0;
+        const Result rc = glass::request(&apm, 1, nullptr, 0, &perfMode, sizeof(perfMode));  // GetPerformanceMode
+        serviceClose(&apm);
         
         return R_SUCCEEDED(rc) && (perfMode == ApmPerformanceMode_Boost);
     }
