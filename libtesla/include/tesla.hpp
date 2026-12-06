@@ -13954,6 +13954,9 @@ namespace tsl {
                 }
             }
 
+            // The value drawn in the off colour (setValue's faint); a locked toggle's always is
+            virtual bool faintValue() const { return m_flags.m_faint; }
+
             virtual void drawValue(gfx::Renderer* renderer, s32 yOffset, bool useClickTextColor) {
                 (void)yOffset;
                 const s32 xPosition = getX() + m_maxWidth + 47;
@@ -14000,10 +14003,10 @@ namespace tsl {
                     if (isRunning && (m_value.find(ult::DOWNLOAD_SYMBOL) != std::string::npos ||
                                      m_value.find(ult::UNZIP_SYMBOL) != std::string::npos ||
                                      m_value.find(ult::COPY_SYMBOL) != std::string::npos))
-                        return m_flags.m_faint ? offTextColor : inprogressTextColor;
+                        return faintValue() ? offTextColor : inprogressTextColor;
                 #endif
-                    if (m_value == ult::INPROGRESS_SYMBOL) return m_flags.m_faint ? offTextColor : inprogressTextColor;
-                    if (m_value == ult::CROSSMARK_SYMBOL)  return m_flags.m_faint ? offTextColor : invalidTextColor;
+                    if (m_value == ult::INPROGRESS_SYMBOL) return faintValue() ? offTextColor : inprogressTextColor;
+                    if (m_value == ult::CROSSMARK_SYMBOL)  return faintValue() ? offTextColor : invalidTextColor;
                 }
 
                 // ;footer_color= override: takes priority over ;footer_highlight=
@@ -14013,13 +14016,13 @@ namespace tsl {
 
                 if (m_value == ult::DROPDOWN_SYMBOL || m_value == ult::OPTION_SYMBOL) {
                     return useClickTextColor ? clickTextColor :
-                           (m_flags.m_faint ? offTextColor :
+                           (faintValue() ? offTextColor :
                                ((m_focused && ult::useSelectionText) ? selectedTextColor : defaultTextColor));
                 }
 
                 return (m_focused && ult::useSelectionValue)
                     ? (useClickTextColor ? clickTextColor : selectedValueTextColor)
-                    : (m_flags.m_hasBaseValueColor ? m_baseValueColor : (m_flags.m_faint ? offTextColor : onTextColor));
+                    : (m_flags.m_hasBaseValueColor ? m_baseValueColor : (faintValue() ? offTextColor : onTextColor));
             }
 
             void drawThrobber(gfx::Renderer* renderer, s32 xPosition, s32 yPosition, s32 fontSize, Color textColor) {
@@ -14345,6 +14348,11 @@ namespace tsl {
                 return false;
             }
 
+            // Locked (or only shown so): On in the off colour too, as the switch's off track
+            virtual bool faintValue() const override {
+                return m_flags.m_faint || this->isLocked || this->m_lockedLook;
+            }
+
             // In Switch2 style draw the sliding switch instead of the ON/OFF text.
             virtual void drawValue(gfx::Renderer* renderer, s32 yOffset, bool useClickTextColor) override {
                 if (ult::useSwitch2Style)
@@ -14409,9 +14417,10 @@ namespace tsl {
                 const Color onColor     = s2ToggleOnColor;     // 0x06EF
                 const Color offColor    = s2ToggleOffColor;    // 0x555F
                 // Locked (or only shown so, setLockedLook): the theme's locked circle colour
-                // (s2_toggle_locked_circle_color)
-                const Color circleColor = (this->isLocked || this->m_lockedLook) ? s2ToggleLockedCircleColor : s2ToggleCircleColor;
-                const Color trackColor = lerpColor(onColor, offColor, p);  // p=1 on, p=0 off
+                // (s2_toggle_locked_circle_color) on the off track, on or off
+                const bool locked = this->isLocked || this->m_lockedLook;
+                const Color circleColor = locked ? s2ToggleLockedCircleColor : s2ToggleCircleColor;
+                const Color trackColor = locked ? offColor : lerpColor(onColor, offColor, p);  // p=1 on, p=0 off
 
                 renderer->drawUniformRoundedRect(trackX, trackY, kTrackW, kTrackH, a(trackColor));
 
