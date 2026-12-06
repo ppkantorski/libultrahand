@@ -237,6 +237,7 @@ Color s2RadioInnerColor;
 Color s2ToggleOnColor;
 Color s2ToggleOffColor;
 Color s2ToggleCircleColor;
+Color s2ToggleLockedCircleColor;
 
 
 // Prepare a map of default settings
@@ -310,6 +311,7 @@ constexpr ThemeDefault defaultThemeSettings[] = {
     {"s2_table_border_color_4",         "AA9988"},
     {"s2_table_border_color_4_deep",    "775555"},
     {"s2_toggle_circle_color",          "FFFFFF"},
+    {"s2_toggle_locked_circle_color",   "606060"},   // missing: the theme's trackbar_slider_color (see below)
     {"s2_toggle_off_color",             "555555"},
     {"s2_toggle_on_color",              "0066EE"},
     {"s2_widget_border_color_1",        "7755FF"},
@@ -520,6 +522,12 @@ static void initializeThemeVarsFrom(const std::map<std::string, std::map<std::st
     s2ToggleOnColor              = getColor("s2_toggle_on_color");
     s2ToggleOffColor             = getColor("s2_toggle_off_color");
     s2ToggleCircleColor          = getColor("s2_toggle_circle_color");
+    // Locked toggle circle: a theme without its own takes its locked trackbar knob colour
+    {
+        const auto sectionIt = themeData.find(ult::THEME_STR);
+        const bool own = sectionIt != themeData.end() && sectionIt->second.count("s2_toggle_locked_circle_color");
+        s2ToggleLockedCircleColor = getColor(own ? "s2_toggle_locked_circle_color" : "trackbar_slider_color");
+    }
 }
 
 
@@ -540,7 +548,11 @@ static std::map<std::string, std::map<std::string, std::string>> initializeTheme
     for (size_t i = 0; i < tsl::defaultThemeSettingsCount; ++i) {
         const auto& setting = tsl::defaultThemeSettings[i];
         if (!hasThemeSection || themeSection.count(setting.key) == 0) {
-            themeSection[setting.key] = setting.value;
+            // The locked toggle circle starts as the theme's own locked trackbar knob colour
+            const auto knob = themeSection.find("trackbar_slider_color");
+            themeSection[setting.key] = (std::strcmp(setting.key, "s2_toggle_locked_circle_color") == 0 &&
+                                         knob != themeSection.end() && !knob->second.empty())
+                                        ? knob->second : std::string(setting.value);
             needsUpdate = true;
         }
     }
@@ -933,6 +945,17 @@ namespace impl {
         ult::useButtonHaptics       = getBool("button_haptics", getBool("haptic_feedback"));
         ult::useTouchHaptics        = getBool("touch_haptics",  getBool("haptic_feedback", true));
         ult::useAutoNTPSync         = getBool("auto_ntp_sync",        true);
+        {
+            const std::string mode = getStr("master_volume_mode", "both");
+            ult::masterVolumeMode.store(mode == "handheld" ? ult::MasterVolumeHandheld :
+                                        mode == "docked"   ? ult::MasterVolumeDocked : ult::MasterVolumeBoth,
+                                        std::memory_order_release);
+        }
+        {
+            const std::string mv = getStr("master_volume");
+            ult::savedMasterVolume.store(ult::isValidNumber(mv) ? std::clamp(ult::stoi(mv), 0, 150) : -1,
+                                         std::memory_order_release);
+        }
         ult::useStickNavigation     = getBool("stick_navigation",     true);
         ult::useSwipeToOpen         = getBool("swipe_to_open",        true);
         ult::useTextBorder          = getBool("text_border",          true);

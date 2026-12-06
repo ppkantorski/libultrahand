@@ -158,6 +158,23 @@ namespace ult {
     extern bool useButtonHaptics;
     extern bool useTouchHaptics;
     extern bool useAutoNTPSync;
+    // Master Volume (Ultrahand's settings, config.ini master_volume_mode: both / handheld / docked,
+    // both by default). Both: as before. Handheld: the master volume is the saved one (config.ini
+    // master_volume, 0-150) except while the sound goes to the TV, where it is 100%. Docked: only
+    // while it goes to the TV, 100% otherwise. savedMasterVolume -1: none saved. Read at start
+    // (tesla.cpp); Ultrahand changes them live.
+    enum : u8 { MasterVolumeBoth = 0, MasterVolumeHandheld = 1, MasterVolumeDocked = 2 };
+    extern std::atomic<u8>  masterVolumeMode;
+    extern std::atomic<int> savedMasterVolume;
+    // The master volume is held at 100% in this mode with the sound on the TV (onTv) or not
+    inline bool masterVolumeHeld(u8 mode, bool onTv) {
+        return (mode == MasterVolumeHandheld && onTv) || (mode == MasterVolumeDocked && !onTv);
+    }
+    // The background poller's check (tesla.hpp, every 300 ms while it applies; false: it doesn't,
+    // forget the last output). Puts the master volume right when the output goes to / leaves the TV.
+    void masterVolumeDockCheck(bool active);
+    // The mode changed: the next check acts on the output as it is (any thread)
+    void masterVolumeResync();
     extern bool useStickNavigation;
     extern bool usePageSwap;
     extern std::atomic<bool> noClickableItems;
@@ -216,6 +233,9 @@ namespace ult {
     #endif
     extern std::atomic<bool> inOverlaysPage;
     extern std::atomic<bool> inPackagesPage;
+    // The main menu's packages page holds only commands (Inline Packages, or no package but the
+    // root one): its footer name is "Controls" (launcher)
+    extern std::atomic<bool> packagesPageIsControls;
     
     extern std::atomic<bool> hasNextPageButton;
 
@@ -414,7 +434,10 @@ namespace ult {
     extern std::string NTP_SYNC_DOWNLOADS;
 
     extern std::string MENU_SETTINGS;
-    extern std::string PACKAGES_MENU;
+    extern std::string INLINE_PACKAGES;
+    extern std::string ROOT_PACKAGE_FIRST;
+    extern std::string SINGLE_PAGE;
+    extern std::string CONTROLS;
     extern std::string USER_GUIDE;
     extern std::string SHOW_HIDDEN;
     extern std::string SHOW_DELETE;
@@ -567,6 +590,12 @@ namespace ult {
     extern std::string SHUTDOWN;
     extern std::string BOOT_ENTRY;
     extern std::string INI_ENTRY;
+    extern std::string MASTER_VOLUME;
+    extern std::string BOTH;
+    extern std::string HANDHELD;
+    extern std::string DOCKED;
+    extern std::string AIRPLANE_MODE;
+    extern std::string SLEEP_MODE;
     #endif
 
     extern std::string INCOMPATIBLE_WARNING;

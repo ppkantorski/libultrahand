@@ -670,6 +670,37 @@ namespace ult {
     bool useButtonHaptics = false;
     bool useTouchHaptics = true;
     bool useAutoNTPSync = true;
+    std::atomic<u8>  masterVolumeMode{MasterVolumeBoth};
+    std::atomic<int> savedMasterVolume{-1};
+
+    // Whether the sound went to the TV at the last check (1 / 0; -1: not known, so the next
+    // check acts). Set by the poller's thread; masterVolumeResync clears it.
+    static std::atomic<int> s_mvOnTv{-1};
+
+    void masterVolumeResync() { s_mvOnTv.store(-1, std::memory_order_release); }
+
+    // Read only from the audio service (not apm: served by AM, see the poller), one short
+    // session. Changes the master volume only when the output changes, so nothing else that
+    // sets it is fought: held (see masterVolumeHeld), 100%; else the saved one.
+    void masterVolumeDockCheck(bool active) {
+        if (!active) { s_mvOnTv.store(-1, std::memory_order_release); return; }
+        if (R_FAILED(audctlInitialize())) return;
+        AudioTarget target = AudioTarget_Invalid;
+        if (R_SUCCEEDED(audctlGetActiveOutputTarget(&target)) && target != AudioTarget_Invalid) {
+            const int onTv = (target == AudioTarget_Tv);
+            if (onTv != s_mvOnTv.load(std::memory_order_acquire)) {
+                const int saved = savedMasterVolume.load(std::memory_order_acquire);
+                const bool held = masterVolumeHeld(masterVolumeMode.load(std::memory_order_acquire), onTv);
+                const float want = held ? 1.0f : saved / 100.0f;
+                float now = -1.0f;
+                if (saved >= 0 && R_SUCCEEDED(audctlGetSystemOutputMasterVolume(&now)) &&
+                    (now < want - 0.004f || now > want + 0.004f))
+                    audctlSetSystemOutputMasterVolume(want);
+                s_mvOnTv.store(onTv, std::memory_order_release);
+            }
+        }
+        audctlExit();
+    }
     bool useStickNavigation = true;
     bool usePageSwap = false;
     bool useSwitch2Style = true;
@@ -713,6 +744,7 @@ namespace ult {
     std::atomic<bool> inSubSettingsMenu{false};
     std::atomic<bool> inOverlaysPage{false};
     std::atomic<bool> inPackagesPage{false};
+    std::atomic<bool> packagesPageIsControls{false};
 
     std::atomic<bool> hasNextPageButton{false};
     
@@ -901,7 +933,10 @@ namespace ult {
     std::string NTP_SYNC_DOWNLOADS;
 
     std::string MENU_SETTINGS;
-    std::string PACKAGES_MENU;
+    std::string INLINE_PACKAGES;
+    std::string ROOT_PACKAGE_FIRST;
+    std::string SINGLE_PAGE;
+    std::string CONTROLS;
     std::string USER_GUIDE;
     std::string SHOW_HIDDEN;
     std::string SHOW_DELETE;
@@ -1046,6 +1081,12 @@ namespace ult {
     std::string SHUTDOWN;
     std::string BOOT_ENTRY;
     std::string INI_ENTRY;
+    std::string MASTER_VOLUME;
+    std::string BOTH;
+    std::string HANDHELD;
+    std::string DOCKED;
+    std::string AIRPLANE_MODE;
+    std::string SLEEP_MODE;
     #endif
 
     std::string INCOMPATIBLE_WARNING;
@@ -1190,20 +1231,30 @@ namespace ult {
         }
     #if IS_LAUNCHER_DIRECTIVE
         else {
-            switch (text.length()) {
-                case 6:
-                    if (text == "Reboot") { text = REBOOT; }
-                    break;
-                case 8:
-                    if (text == "Shutdown") { text = SHUTDOWN; }
-                    break;
-                case 9:
-                    if (text == "Reboot To") { text = REBOOT_TO; }
-                    else if (text == "INI Entry") { text = INI_ENTRY; }
-                    break;
-                case 10:
-                    if (text == "Boot Entry") { text = BOOT_ENTRY; }
-                    break;
+            // A name may start with icons (private-use glyphs, U+E000-U+F8FF) and spaces, as in
+            // the default package ("\uE040  Shutdown"): the rest is matched, the icons kept
+            const size_t size = text.size();
+            size_t start = 0;
+            for (;;) {
+                // UTF-8 of U+E000-U+F8FF: EE xx xx, or EF 80-A3 xx
+                const unsigned char b0 = start + 2 < size ? text[start] : 0;
+                if (b0 == 0xEE || (b0 == 0xEF && static_cast<unsigned char>(text[start + 1]) <= 0xA3)) start += 3;
+                else if (start > 0 && start < size && text[start] == ' ') ++start;
+                else break;
+            }
+            if (start >= size) return;
+
+            static const struct { const char* name; std::string* to; } kNames[] = {
+                {"Reboot", &REBOOT}, {"Shutdown", &SHUTDOWN}, {"Reboot To", &REBOOT_TO},
+                {"INI Entry", &INI_ENTRY}, {"Boot Entry", &BOOT_ENTRY},
+                {"Sleep Mode", &SLEEP_MODE}, {"Airplane Mode", &AIRPLANE_MODE}, {"Controls", &CONTROLS},
+            };
+            for (const auto& n : kNames) {
+                if (text.compare(start, std::string::npos, n.name) == 0) {
+                    text.resize(start);
+                    text += *n.to;
+                    return;
+                }
             }
         }
     #endif

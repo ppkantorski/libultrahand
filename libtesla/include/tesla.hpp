@@ -641,6 +641,7 @@ namespace tsl {
     extern Color s2ToggleOnColor;
     extern Color s2ToggleOffColor;
     extern Color s2ToggleCircleColor;
+    extern Color s2ToggleLockedCircleColor;
 
     // -- Switch 2 rotating multicolor cursor ---------------------------------
     // The Switch 2 cursor projects a rotating 4-colour wheel radially outward
@@ -5601,10 +5602,13 @@ namespace tsl {
             // like a notification, stays on top as drawn), clipped by the scissor and faded with the
             // overlay. gen must change whenever the pixels do, and the pixels must stay as they are
             // until the frame ends. opaque: every alpha is 255, so nothing under it is composed.
-            // Returns false when not in full colour (or more than kFcImageMax this frame): draw it
-            // the normal way then.
+            // Returns false when not in full colour (or more than kFcImageMax this frame), or when
+            // this frame's background is a plain fill (no glass or wallpaper drawn under the UI, as
+            // while the glass is off for a game loading): the fill is in the UI layer, so the image
+            // would end up under it. Draw it the normal way then (call this after the background).
             bool drawBitmapFullColor(s32 x, s32 y, u32 w, u32 h, const u8* rgba, u64 gen, bool opaque = false) {
-                if (!this->m_fullColor || !rgba || this->m_fcImgN >= kFcImageMax)
+                if (!this->m_fullColor || !rgba || this->m_fcImgN >= kFcImageMax ||
+                    (!this->m_cgOn && !this->m_bgWall))
                     return false;
                 s32 x0 = std::max(x, 0), y0 = std::max(y, 0);
                 s32 x1 = std::min(x + s32(w), 448), y1 = std::min(y + s32(h), 720);
@@ -9471,6 +9475,10 @@ namespace tsl {
                 return this->m_focused;
             }
 
+            // A locked item (ListItem::isLocked): A does nothing but its "no" feedback, and the
+            // footer's OK draws greyed while it has the focus
+            virtual bool isLockedFocus() const { return false; }
+
             virtual bool matchesJumpCriteria(const std::string& jumpText, const std::string& jumpValue, bool contains) const {
                 return false; // Default implementation for non-ListItem elements
             }
@@ -9487,6 +9495,16 @@ namespace tsl {
                     valueMatches = (value == jumpValue);
                 } else { // contains check
                     textMatches = (text.find(jumpText) != std::string::npos);
+                    // A tagged target ("Name?id", the tag isn't drawn): the tag is the item's id, so
+                    // it must match whole ("Foo?foo" isn't "Foo?foo.ovl" or "Foo?foobar")
+                    if (textMatches) {
+                        const size_t q = jumpText.find('?');
+                        if (q != std::string::npos) {
+                            const size_t tq = text.find('?');
+                            textMatches = (tq != std::string::npos) &&
+                                          text.compare(tq, std::string::npos, jumpText, q, std::string::npos) == 0;
+                        }
+                    }
                     valueMatches = (value.find(jumpValue) != std::string::npos);
                 }
 
@@ -9968,7 +9986,7 @@ namespace tsl {
                         (ult::inMainMenu.load(std::memory_order_acquire) ?
                             (((m_menuMode == "packages") ? (ult::usePageSwap ? "\uE0EE" : "\uE0ED") :
                                                            (ult::usePageSwap ? "\uE0ED" : "\uE0EE")) +
-                             ult::GAP_2 + (ult::inOverlaysPage.load(std::memory_order_acquire) ? ult::PACKAGES : ult::OVERLAYS_ABBR)) : ""),
+                             ult::GAP_2 + (ult::inOverlaysPage.load(std::memory_order_acquire) ? (ult::packagesPageIsControls.load(std::memory_order_relaxed) ? ult::CONTROLS : ult::PACKAGES) : ult::OVERLAYS_ABBR)) : ""),
                         false, 23).first + gapWidth;
                     updateAtomicFloat(ult::nextPageWidth, _nextPageWidth);
                     if (ult::touchingNextPage.load(std::memory_order_acquire)) {
@@ -10005,9 +10023,9 @@ namespace tsl {
                     (!interpreterIsRunningNow
                         ? (!ult::usePageSwap
                             ? ((m_menuMode == "packages") ? "\uE0ED" + ult::GAP_2 + ult::OVERLAYS_ABBR
-                               : (m_menuMode == "overlays") ? "\uE0EE" + ult::GAP_2 + ult::PACKAGES : "")
+                               : (m_menuMode == "overlays") ? "\uE0EE" + ult::GAP_2 + (ult::packagesPageIsControls.load(std::memory_order_relaxed) ? ult::CONTROLS : ult::PACKAGES) : "")
                             : ((m_menuMode == "packages") ? "\uE0EE" + ult::GAP_2 + ult::OVERLAYS_ABBR
-                               : (m_menuMode == "overlays") ? "\uE0ED" + ult::GAP_2 + ult::PACKAGES : ""))
+                               : (m_menuMode == "overlays") ? "\uE0ED" + ult::GAP_2 + (ult::packagesPageIsControls.load(std::memory_order_relaxed) ? ult::CONTROLS : ult::PACKAGES) : ""))
                         : "") +
                     (!interpreterIsRunningNow && !translatedPageLeftName.empty()  ? "\uE0ED" + ult::GAP_2 + translatedPageLeftName  :
                      !interpreterIsRunningNow && !translatedPageRightName.empty() ? "\uE0EE" + ult::GAP_2 + translatedPageRightName : "");
@@ -13443,6 +13461,8 @@ namespace tsl {
                 return m_value;
             }
 
+            virtual bool isLockedFocus() const override { return isLocked; }
+
             virtual bool matchesJumpCriteria(const std::string& jumpText, const std::string& jumpValue, bool exactMatch=true) const {
                 return jumpMatches(m_text, m_value, jumpText, jumpValue, exactMatch);
             }
@@ -13515,6 +13535,20 @@ namespace tsl {
             
             void applyInitialTranslations(bool isValue = false) {
                 std::string& target = isValue ? m_value : m_text_clean;
+            #if IS_LAUNCHER_DIRECTIVE
+                // A package's own translation of a name comes before Ultrahand's built-in ones
+                // ("Shutdown", "Reboot To", ...: applyLangReplacements)
+                if (!isValue) {
+                    std::shared_lock<std::shared_mutex> readLock(tsl::gfx::s_translationCacheMutex);
+                    const auto it = ult::translationCache.find(target);
+                    if (it != ult::translationCache.end() && it->second != target) {
+                        target = it->second;
+                        readLock.unlock();
+                        ult::convertComboToUnicode(target);
+                        return;
+                    }
+                }
+            #endif
                 ult::applyLangReplacements(target, isValue);
                 ult::convertComboToUnicode(target);
 
@@ -14195,6 +14229,12 @@ namespace tsl {
 
                 // Handle KEY_A for toggling
                 if (keys & KEY_A && !(keys & ~KEY_A & ALL_KEYS_MASK)) {
+                    // Locked (isLocked): can't be changed now; the "no" (sound, rumble, shake) only
+                    if (this->isLocked) {
+                        triggerWallFeedback(true);
+                        this->shakeHighlight(FocusDirection::Right, true);
+                        return true;
+                    }
                     if (m_flags.m_useClickAnimation) {
                         // Normal toggle: play on/off sound immediately.
                         triggerRumbleClick.store(true, std::memory_order_release);
@@ -14264,6 +14304,9 @@ namespace tsl {
              *
              * @param stateChangedListener Listener with the current state passed in as parameter
              */
+            // The locked circle colour only: it still switches (isLocked: can't be switched)
+            void setLockedLook(bool on) { this->m_lockedLook = on; }
+
             void setStateChangedListener(std::function<void(bool)> stateChangedListener) {
                 this->m_stateChangedListener = std::move(stateChangedListener);
             }
@@ -14365,7 +14408,9 @@ namespace tsl {
                 // Colours given as 0xRGBA; decode nibbles (alpha forced opaque, faded by a()).
                 const Color onColor     = s2ToggleOnColor;     // 0x06EF
                 const Color offColor    = s2ToggleOffColor;    // 0x555F
-                const Color circleColor = s2ToggleCircleColor; // 0xFFFF
+                // Locked (or only shown so, setLockedLook): the theme's locked circle colour
+                // (s2_toggle_locked_circle_color)
+                const Color circleColor = (this->isLocked || this->m_lockedLook) ? s2ToggleLockedCircleColor : s2ToggleCircleColor;
                 const Color trackColor = lerpColor(onColor, offColor, p);  // p=1 on, p=0 off
 
                 renderer->drawUniformRoundedRect(trackX, trackY, kTrackW, kTrackH, a(trackColor));
@@ -14391,6 +14436,7 @@ namespace tsl {
             bool m_delayedHandle = false;
             
             std::function<void(bool)> m_stateChangedListener = [](bool){};
+            bool m_lockedLook = false;   // see setLockedLook
 
             #if IS_LAUNCHER_DIRECTIVE
             std::function<void(bool)> m_scriptKeyListener = nullptr;     // Script key listener (with state)
@@ -15889,6 +15935,11 @@ namespace tsl {
                   m_usingStepTrackbar(usingStepTrackbar), m_usingNamedStepTrackbar(usingNamedStepTrackbar), m_numSteps(numSteps), m_unlockedTrackbar(unlockedTrackbar), m_executeOnEveryTick(executeOnEveryTick) {
                 
                 m_isItem = true;
+
+                // The label as shown (no tag), translated now: m_label stays the config key
+                m_labelShown = m_label;
+                ult::removeTag(m_labelShown);
+                translateNow(m_labelShown);
             
                 if (maxValue < minValue) {
                     std::swap(minValue, maxValue);
@@ -16185,10 +16236,10 @@ namespace tsl {
             }
             
             virtual bool onTouch(TouchEvent event, s32 currX, s32 currY, s32 prevX, s32 prevY, s32 initialX, s32 initialY) override {
-                const u16 trackBarWidth = this->getWidth() - 95;
+                const u16 trackBarWidth = this->barWidth();
                 const u16 handlePos = (trackBarWidth * (this->m_value - m_minValue)) / (m_maxValue - m_minValue);
-                const s32 circleCenterX = this->getX() + 59 + int(ult::layerEdge) + handlePos;
-                const s32 circleCenterY = this->getY() + 40 + 16 - 1;
+                const s32 circleCenterX = this->barX() + int(ult::layerEdge) + handlePos;
+                const s32 circleCenterY = this->barCenterY() + 2;
                 static constexpr s32 circleRadius = 16;
                 static bool triggerOnce = true;
                 static s16 lastHapticSegment = -1;
@@ -16198,7 +16249,7 @@ namespace tsl {
                 
                 // CRITICAL FIX: Check if current touch is within valid horizontal bounds
                 // Allow vertical drift (top/bottom), only care about left/right bounds
-                const s32 trackBarLeft = this->getX() + 59 + int(ult::layerEdge);
+                const s32 trackBarLeft = this->barX() + int(ult::layerEdge);
                 const s32 trackBarRight = trackBarLeft + trackBarWidth;
                 const bool currentlyInHorizontalBounds = (currX >= trackBarLeft && currX <= trackBarRight);
                 const u8 axis = touchInCircle ? sliderTouchAxis(event, currX, currY, initialX, initialY) : 1;
@@ -16311,10 +16362,10 @@ namespace tsl {
             }
         
             virtual void draw(gfx::Renderer *renderer) override {
-                const u16 handlePos = (this->getWidth() - 95) * (this->m_value - m_minValue) / (m_maxValue - m_minValue);
-                const s32 xPos = this->getX() + 59;
-                const s32 yPos = this->getY() + 40 + 16 - 3;
-                const s32 width = this->getWidth() - 95;
+                const s32 width = this->barWidth();
+                const u16 handlePos = width * (this->m_value - m_minValue) / (m_maxValue - m_minValue);
+                const s32 xPos = this->barX();
+                const s32 yPos = this->barCenterY();
         
                 const bool shouldAppearLocked = m_unlockedTrackbar && m_keyRHeld;
                 const bool visuallyUnlocked = (m_unlockedTrackbar && !m_keyRHeld) || touchInSliderBounds;
@@ -16350,15 +16401,19 @@ namespace tsl {
                     renderer->drawCircle(xPos + x + handlePos, yPos + y, 12, true, a(focusedVisuallyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
                 }
                  
-                std::string labelPart = this->m_label;
-                ult::removeTag(labelPart);
+                if (!this->m_icon.empty())
+                    this->drawIcon(renderer);
+                if (!this->m_showLabel)
+                    return;
+
+                const std::string& labelPart = this->m_labelShown;
             
                 if (!m_usingNamedStepTrackbar) {
                     m_valuePart = (this->m_units.compare("%") == 0 || this->m_units.compare("°C") == 0 || this->m_units.compare("°F") == 0) 
                                   ? ult::to_string(this->m_value) + this->m_units 
                                   : ult::to_string(this->m_value) + (this->m_units.empty() ? "" : " ") + this->m_units;
                 } else
-                    m_valuePart = this->m_selection;
+                    m_valuePart = (static_cast<size_t>(m_index) < m_selectionShown.size()) ? m_selectionShown[m_index] : this->m_selection;
             
                 const auto valueWidth = renderer->getTextDimensions(m_valuePart, false, 16).first;
             
@@ -16542,6 +16597,11 @@ namespace tsl {
             void setSimpleCallback(SimpleValueChangeCallback callback) {
                 m_simpleCallback = std::move(callback);
             }
+
+            // ;icon=: an icon on the left, as tsl::elm::TrackBar (the bar starts after it)
+            void setIcon(std::string icon) { m_icon = std::move(icon); }
+            // ;show_label=false: no label or value, the bar in the middle of the row
+            void setShowLabel(bool show) { m_showLabel = show; }
         
             inline void disableClickAnimation() {
                 m_useClickAnimation = false;
@@ -16552,7 +16612,19 @@ namespace tsl {
             }
 
         protected:
+            // Translated at construction from the cache (the package's lang/): what the page that
+            // built the item had, so it holds where the cache is emptied (the root package's items
+            // on Ultrahand's main menu). A translated value isn't a key, so the draw's lookup is a no-op.
+            static void translateNow(std::string& s) {
+                std::shared_lock<std::shared_mutex> readLock(gfx::s_translationCacheMutex);
+                if (ult::translationCache.empty()) return;
+                const auto it = ult::translationCache.find(s);
+                if (it != ult::translationCache.end()) s = it->second;
+            }
+
             std::string m_label;
+            std::string m_labelShown;                    // m_label as drawn
+            std::vector<std::string> m_selectionShown;   // named steps as drawn (empty: as named)
             std::string m_packagePath;
             std::string m_selection;
             s16 m_value = 0;
@@ -16596,6 +16668,44 @@ namespace tsl {
 
             SimpleValueChangeCallback m_simpleCallback = nullptr;
             bool m_finalUpdate = false;
+
+            // ;icon= / ;show_label= (see setIcon / setShowLabel)
+            std::string m_icon;
+            bool m_showLabel = true;
+
+            // The bar: after the icon when there is one (its 23 px and a 14 px gap, as
+            // tsl::elm::TrackBar), and in the middle of the row without the label (11 px up).
+            // Drawing, touch and the step marks all use these.
+            static constexpr s32 kIconRoom = 37;
+            s32 barX() { return this->getX() + 59 + (this->m_icon.empty() ? 0 : kIconRoom); }
+            s32 barWidth() { return this->getWidth() - 95 - (this->m_icon.empty() ? 0 : kIconRoom); }
+            s32 barCenterY() { return this->getY() + 53 - (this->m_showLabel ? 0 : 11); }
+
+            // The icon where tsl::elm::TrackBar draws it (left, 30 px, in the label's colour). The
+            // volume icon at the lowest value: muted (its left half and a cross), as in sys-tune.
+            void drawIcon(gfx::Renderer* renderer) {
+                const Color color = (!this->m_focused || !ult::useSelectionText) ? defaultTextColor : selectedTextColor;
+                const s32 iconX = this->getX() + 42, iconBase = this->getY() + 54;
+                static constexpr const char* kVolumeIcon = "\uE13C";
+                if (this->m_value > this->m_minValue || this->m_icon != kVolumeIcon) {
+                    renderer->drawString(this->m_icon, false, iconX, iconBase, 30, color);
+                    return;
+                }
+                const auto [gw, gh] = renderer->getTextDimensions(kVolumeIcon, false, 30);
+                const s32 glyphW = static_cast<s32>(gw), glyphH = static_cast<s32>(gh);
+                const s32 top = std::max(iconBase - glyphH, static_cast<s32>(ult::activeHeaderHeight));
+                const s32 bottom = std::min(iconBase, static_cast<s32>(cfg::FramebufferHeight) - 73);
+                if (bottom > top) {
+                    renderer->enableScissoring(iconX, top, glyphW / 2, bottom - top);
+                    renderer->drawString(kVolumeIcon, false, iconX, iconBase, 30, color);
+                    renderer->disableScissoring();
+                }
+                const s32 crossSize = std::max(8, glyphH * 45 / 100);
+                const auto [cw, ch] = renderer->getTextDimensions("\uE14C", false, crossSize);
+                const s32 rightW = glyphW - glyphW / 2;
+                renderer->drawString("\uE14C", false, iconX + glyphW / 2 + (rightW - static_cast<s32>(cw)) / 2,
+                                     iconBase - glyphH / 2 + static_cast<s32>(ch) / 2 + 2, crossSize, color);
+            }
         };
         
         
@@ -16740,15 +16850,27 @@ namespace tsl {
                         this->m_selection = m_stepDescriptions[m_index];
                         currentDescIndex = m_index;
                     }
+
+                    // The step names as shown, translated now (m_selection keeps the name: commands
+                    // and config use it). Made only when one is translated.
+                    std::shared_lock<std::shared_mutex> readLock(gfx::s_translationCacheMutex);
+                    if (!ult::translationCache.empty()) {
+                        for (size_t i = 0; i < m_stepDescriptions.size(); ++i) {
+                            const auto it = ult::translationCache.find(m_stepDescriptions[i]);
+                            if (it == ult::translationCache.end() || it->second == m_stepDescriptions[i]) continue;
+                            if (m_selectionShown.empty()) m_selectionShown = m_stepDescriptions;
+                            m_selectionShown[i] = it->second;
+                        }
+                    }
                 }
             
             virtual ~NamedStepTrackBarV2() {}
                         
             virtual void draw(gfx::Renderer *renderer) override {
                 // Cache frequently used values
-                const u16 trackBarWidth = this->getWidth() - 95;
-                const u16 baseX = this->getX() + 59;
-                const u16 baseY = this->getY() + 44; // 50 - 3
+                const u16 trackBarWidth = this->barWidth();
+                const u16 baseX = this->barX();
+                const u16 baseY = this->barCenterY() - 9; // 50 - 3 (the bar's centre: 53)
                 const u8 numSteps = this->m_numSteps;
                 const u8 halfNumSteps = (numSteps - 1) / 2;
                 const u16 lastStepX = baseX + trackBarWidth - 1;
@@ -18158,6 +18280,10 @@ namespace tsl {
                         selectIsUsingFocusedColor = true;
                     }
                 }
+                // A locked item has the focus: OK greyed (it does nothing there); back as soon as
+                // the focus moves on (above)
+                if (currentFocus && currentFocus->isLockedFocus())
+                    selectIsUsingFocusedColor = false;
             }
 
             const bool interpreterIsRunning = ult::runningInterpreter.load(std::memory_order_acquire);
@@ -19029,6 +19155,35 @@ namespace tsl {
         
         static auto currentUnderscanPixels = std::make_pair(0, 0);
 
+        // Notifications are live unless "live": false (or 0): one written longer than its grace
+        // (3 s, or "live": <ms>) before the poller started, as one that waited while no libultrahand
+        // overlay ran, is dropped unseen. One written while it runs always shows, however long it
+        // queues. Its time is the system tick in its name ("<app>-<tick>.notify", as
+        // pushNotificationJson writes it): shared by every process, unaffected by clock changes; a
+        // tick past now is from before this boot. Without one, the file's time (seconds).
+        [[gnu::noinline]] static bool notificationIsStale(const cJSON* liveObj, const char* fname, u64 watchTick,
+                                                          time_t watchTime, bool haveTime, time_t mtimeSec) {
+            u64 graceMs = 3000;
+            if (cJSON_IsNumber(liveObj)) {
+                if (liveObj->valuedouble <= 0) return false;
+                graceMs = static_cast<u64>(std::clamp(liveObj->valuedouble, 500.0, 60000.0));
+            } else if (cJSON_IsFalse(liveObj) ||
+                       (cJSON_IsString(liveObj) && liveObj->valuestring && strcmp(liveObj->valuestring, ult::FALSE_STR.c_str()) == 0)) {
+                return false;
+            }
+
+            const char* dash = strrchr(fname, '-');
+            if (dash && dash[1] >= '0' && dash[1] <= '9') {
+                char* end;
+                const u64 tick = strtoull(dash + 1, &end, 10);
+                if (strcmp(end, ".notify") == 0)
+                    return tick > armGetSystemTick() ||
+                           (tick < watchTick && armTicksToNs(watchTick - tick) > graceMs * 1'000'000ULL);
+            }
+            return haveTime && mtimeSec < watchTime &&
+                   static_cast<u64>(watchTime - mtimeSec) * 1000ULL > graceMs + 999;   // seconds: 1 s slack
+        }
+
         /**
          * @brief Background event polling loop thread
          *
@@ -19046,6 +19201,10 @@ namespace tsl {
             ult::launchingOverlay.store(false, std::memory_order_release);
         
             SharedThreadData *shData = static_cast<SharedThreadData*>(args);
+
+            // When this poller started: notifications written before it waited unseen (notificationIsStale)
+            const u64 notifWatchTick = armGetSystemTick();
+            const time_t notifWatchTime = time(nullptr);
 
             const auto fireLaunch = [&]() __attribute__((noinline)) {
                 pendingExitPackage.store(true, std::memory_order_release);
@@ -19140,6 +19299,8 @@ namespace tsl {
             bool firstUnderscanCheck = true;
             bool underscanStale = false;   // nothing was drawn for a while: check as soon as something is
             u64 lastUnderscanCheckNs = 0;  // store last execution in nanoseconds
+            u64 lastMasterVolumeCheckNs = 0;   // Master Volume Docked (see below)
+            bool masterVolumeChecking = false;
             constexpr u64 UNDERSCAN_INTERVAL_NS = 300'000'000ULL; // 300ms in ns
 
             s32 idx;
@@ -19340,6 +19501,20 @@ namespace tsl {
                         lastUnderscanCheckNs = nowNs;
                     }
 
+                    // Master Volume set to Handheld or Docked (Ultrahand's settings) with a boost saved:
+                    // the master volume follows the output, read from the audio service every 300 ms
+                    // (held at 100% off its mode). Otherwise (Both, the default) nothing here.
+                    {
+                        const int mv = ult::savedMasterVolume.load(std::memory_order_relaxed);
+                        if (ult::masterVolumeMode.load(std::memory_order_relaxed) == ult::MasterVolumeBoth || mv < 0 || mv == 100) {
+                            if (masterVolumeChecking) { masterVolumeChecking = false; ult::masterVolumeDockCheck(false); }
+                        } else if (!masterVolumeChecking || nowNs - lastMasterVolumeCheckNs >= 300'000'000ULL) {
+                            masterVolumeChecking = true;
+                            lastMasterVolumeCheckNs = nowNs;
+                            ult::masterVolumeDockCheck(true);
+                        }
+                    }
+
                     // Process notification files every 300ms (the lock only when it is due)
                     if (armTicksToNs(nowTick - lastNotifCheck) >= 300'000'000ULL) {
                         std::lock_guard<std::mutex> jsonLock(notificationJsonMutex);
@@ -19440,6 +19615,13 @@ namespace tsl {
                                             const cJSON* textObj = cJSON_GetObjectItemCaseSensitive(cr, "text");
                                             if (!cJSON_IsString(textObj) || !textObj->valuestring || !textObj->valuestring[0])
                                                 continue;
+
+                                            // Waited unseen past its grace (live, the default): dropped
+                                            if (notificationIsStale(cJSON_GetObjectItemCaseSensitive(cr, "live"), fname,
+                                                                    notifWatchTick, notifWatchTime, haveTime, mtime.tv_sec)) {
+                                                remove(fullPath.c_str());
+                                                continue;
+                                            }
 
                                             const cJSON* priorityObj = cJSON_GetObjectItemCaseSensitive(cr, "priority");
 
