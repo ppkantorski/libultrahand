@@ -8910,6 +8910,10 @@ namespace tsl {
                 return m_isTable;
             }
 
+            // A child of this element was given the focus directly (tsl::shiftItemFocus: a touch on
+            // a track bar, a touch hold, ...), not by this element's own navigation
+            virtual void childFocused(Element* child) { (void)child; }
+
             virtual bool isItem() const {
                 return m_isItem;
             }
@@ -11155,6 +11159,16 @@ namespace tsl {
                 m_clearList = true;
             }
                     
+            // Up / Down then go on from that item, not from the one the list last focused itself
+            virtual void childFocused(Element* child) override {
+                for (size_t i = 0; i < m_items.size(); ++i) {
+                    if (m_items[i] == child) {
+                        m_focusedIndex = static_cast<u16>(i);
+                        return;
+                    }
+                }
+            }
+
             virtual Element* requestFocus(Element* oldFocus, FocusDirection direction) override {
                 if (m_clearList || !m_itemsToAdd.empty()) return nullptr;
                 stopFling();
@@ -20703,6 +20717,9 @@ namespace tsl {
     inline void shiftItemFocus(elm::Element* element) {
         if (auto& currentGui = Overlay::get()->getCurrentGui()) {
             currentGui->requestFocus(element, FocusDirection::None);
+            // Its list moves on from it (Up / Down), not from the item it had focused before
+            if (element && element->getParent())
+                element->getParent()->childFocused(element);
         }
     }
     
