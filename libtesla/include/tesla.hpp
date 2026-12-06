@@ -205,6 +205,7 @@ static inline std::string returnOverlayPath{ult::OVERLAY_PATH + "ovlmenu.ovl"};
 inline bool skipClosingExitFeedback{false};
 inline bool skipInitialShowRumbleClick{false};
 inline std::atomic<bool> silentLaunch{false}; // set by --silentLaunch argv; suppresses entry+exit feedback for one launch cycle
+inline bool launchedByTouch{false};            // --touchLaunch: opened by a swipe, so the show() click follows Touch Haptics
 
 inline std::mutex jumpItemMutex;
 inline std::string jumpItemName;
@@ -17577,9 +17578,11 @@ namespace tsl {
                 //triggerRumbleClick.store(true, std::memory_order_release);
 
                 if (!skipInitialShowRumbleClick) {
+                    if (launchedByTouch) markFeedbackSource(true);   // (a swipe in the process before)
                     triggerRumbleClick.store(true, std::memory_order_release);
                     signalFeedbackAtEnd = true;
                 }
+                launchedByTouch = false;
                     
                 skipInitialShowRumbleClick = false; // consume the flag regardless
             }
@@ -20822,7 +20825,8 @@ namespace tsl {
         {"lastSelectedItem", 16, 6},
         {"comboReturn", 11, 7}, // new option
         {"silentLaunch", 12, 8}, // suppress entry+exit feedback for one launch cycle
-        {"titleTick", 9, 9}      // titleLaunchTick of the previous overlay process
+        {"titleTick", 9, 9},     // titleLaunchTick of the previous overlay process
+        {"touchLaunch", 11, 10}  // opened by a swipe (with --silentLaunch): its click follows Touch Haptics
     };
 
 
@@ -21035,6 +21039,9 @@ namespace tsl {
                         case 9: // titleTick (system ticks are system-wide: valid across processes)
                             if (++arg < argc) titleLaunchTick.store(strtoull(argv[arg], nullptr, 16), std::memory_order_release);
                             break;
+                        case 10: // touchLaunch
+                            launchedByTouch = true;
+                            break;
                     }
                 }
             }
@@ -21210,7 +21217,8 @@ namespace tsl {
             // is about to fire on the first loop iteration — let the double
             // click stand alone rather than stacking a click on top of it.
             #if IS_LAUNCHER_DIRECTIVE
-            skipInitialShowRumbleClick = (shouldFireEvent && !comboReturn && skipCombo) || silentLaunch.load(std::memory_order_acquire);
+            // (--silentLaunch keeps the click: only the sound is left out)
+            skipInitialShowRumbleClick = (shouldFireEvent && !comboReturn && skipCombo);
             #elif IS_STATUS_MONITOR_DIRECTIVE
             skipInitialShowRumbleClick = (lastMode.compare("returning") == 0) || isValidOverlayMode() || silentLaunch.load(std::memory_order_acquire);
             #else
@@ -21292,11 +21300,16 @@ namespace tsl {
                     
                     if (reopenMenu && shData.running.load(std::memory_order_acquire)) {
                         reopenMenu = false;
+                        // Opened by a swipe or the combo (read now: their mark lasts 300 ms, and
+                        // rebuilding the page below can take longer)
+                        const bool fromTouch = feedbackFromTouch();
                     #if IS_LAUNCHER_DIRECTIVE
                         // ovlmenu: its first page, fresh, shown in place (no relaunch, no blink)
                         if (overlay->reopenFresh()) {
+                            // No sound, but show()'s click (Button / Touch Haptics, as the combo or
+                            // swipe that asked for it), as any open
+                            markFeedbackSource(fromTouch);
                             exitWaitingOnNotification.store(false, std::memory_order_release);
-                            skipInitialShowRumbleClick = true;   // silent, as --silentLaunch
                         } else
                     #endif
                         {
@@ -21307,7 +21320,8 @@ namespace tsl {
                             exitLaunching();
                             ult::launchingOverlay.store(true, std::memory_order_release);
                             launchComboHasTriggered.store(true, std::memory_order_release); // for isolating sound effect
-                            tsl::setNextOverlay(returnOverlayPath, "--silentLaunch");   // opens without a sound
+                            // Opens without a sound; its click follows Touch Haptics after a swipe
+                            tsl::setNextOverlay(returnOverlayPath, fromTouch ? "--silentLaunch --touchLaunch" : "--silentLaunch");
                             hlp::requestForeground(false);
                             break;
                         }
