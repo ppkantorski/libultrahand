@@ -318,9 +318,19 @@ Result Vi2Surface::initialize(LogFn log_fn, void* log_user) {
     m_uqs_open = true;
 
     // Framebuffer MUST come from MemType_Heap (aligned_alloc), never static .bss.
-    m_fb_mem = static_cast<u8*>(std::aligned_alloc(0x1000, totalBytes));
+    // The set-aside block when there is one (see setReserve), kept from before if it fits.
+    const uint32_t allocBytes = totalBytes > m_reserve ? totalBytes : m_reserve;
+    if (m_fb_mem && m_fb_cap < allocBytes) {
+        std::free(m_fb_mem);
+        m_fb_mem = nullptr;
+        m_fb_cap = 0;
+    }
     if (!m_fb_mem) {
-        logf(m_log_fn, m_log_user, "[vi2] aligned_alloc(0x%x) failed\n", totalBytes);
+        m_fb_mem = static_cast<u8*>(std::aligned_alloc(0x1000, allocBytes));
+        m_fb_cap = m_fb_mem ? allocBytes : 0;
+    }
+    if (!m_fb_mem) {
+        logf(m_log_fn, m_log_user, "[vi2] aligned_alloc(0x%x) failed\n", allocBytes);
         shutdown();
         return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
     }
@@ -492,11 +502,17 @@ void Vi2Surface::shutdown() {
         tipcClose(&m_vi2v_root);
         m_vi2v_open = false;
     }
+    if (m_fb_mem && !m_reserve)   // (a set-aside block stays for the next initialize)
+        releaseMemory();
+    m_ready = false;
+}
+
+void Vi2Surface::releaseMemory() {
     if (m_fb_mem) {
         std::free(m_fb_mem);
         m_fb_mem = nullptr;
+        m_fb_cap = 0;
     }
-    m_ready = false;
 }
 
 void Vi2Surface::refreshScreen0(bool prefer_home) {

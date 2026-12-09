@@ -28,6 +28,12 @@ public:
 
     // The surface's size (before initialize).
     void setResolution(uint32_t w, uint32_t h) { m_w = w; m_h = h; }
+    // Memory set aside for the buffers whatever the resolution (and kept through shutdown()
+    // for the next initialize()): the same in every mode, so the overlay's own share does not
+    // depend on handheld or docked, and a change between them needs no new allocation.
+    // releaseMemory() gives it back.
+    void setReserve(uint32_t bytes) { m_reserve = bytes; }
+    void releaseMemory();
 
     Result initialize(LogFn log_fn, void* log_user);
     void   shutdown();
@@ -86,6 +92,8 @@ private:
     u32  m_uqs_slot      = 0;
     u32  m_nvmap_handle  = 0;
     u8*  m_fb_mem        = nullptr;
+    uint32_t m_fb_cap    = 0;          // m_fb_mem's size
+    uint32_t m_reserve   = 0;          // see setReserve()
     u64  m_display_name  = 0;
     u64  m_endpoint_name = 0;
     u64  m_layer_token   = 0;

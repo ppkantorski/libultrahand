@@ -1291,15 +1291,14 @@ void hostThreadEntry(void*) {
                 lastMode = mode;
                 rotation = rot;
                 // Docked or undocked while running: the image to match (square handheld,
-                // 1920x1080 docked). Made again in place; at 720p if 1080p no longer fits
-                // (the square one left Ultrahand ~7 MB more, which it may have used).
+                // 1920x1080 docked), made again in the memory set aside for it (setReserve).
                 u32 wantW = 0, wantH = 0;
                 imageSizeFor(rot, &wantW, &wantH);
                 if (g_surface.isReady() &&
                     (wantW != g_surface.frameWidth() || wantH != g_surface.frameHeight())) {
                     g_surface.shutdown();
                     g_surface.setResolution(wantW, wantH);
-                    if (R_FAILED(g_surface.initialize(surfaceLog, nullptr))) {
+                    if (R_FAILED(g_surface.initialize(surfaceLog, nullptr))) {   // (not expected: same memory)
                         g_surface.setResolution(Vi2Surface::kWidth, Vi2Surface::kHeight);
                         (void)g_surface.initialize(surfaceLog, nullptr);
                     }
@@ -1532,7 +1531,13 @@ void hostStart() {
         const bool fits = heap >= hiBytes + kKeepForUltrahand;
         const bool hiRes = (g_resSetting == 1080) || (g_resSetting < 0 && fits);
         g_hiRes = hiRes;
-        if (hiRes) g_surface.setResolution(1920, 1080);
+        if (hiRes) {
+            g_surface.setResolution(1920, 1080);
+            // The docked size set aside in every mode, as on Switch 1 where handheld and
+            // docked leave an overlay the same memory: predictable, and docking or undocking
+            // only makes the image again in place, never falling back to 720p.
+            g_surface.setReserve(hiBytes);
+        }
         logf("[vi2] heap %llu KiB, 1080p buffers %llu KiB: %s (ounce_resolution %d)\n",
              static_cast<unsigned long long>(heap / 1024), static_cast<unsigned long long>(hiBytes / 1024),
              hiRes ? "1080p" : "720p", g_resSetting);
@@ -1540,8 +1545,9 @@ void hostStart() {
         // image goes to its 1080 x 1920, the overlay's height drawn 2.7x over in 1920 columns
         // that the panel then takes 1080 of. A 1080x1080 image gives that axis the panel's
         // own 1080 (1.5 per overlay pixel, as docked) and leaves the other as it is: the
-        // same look (better, tried on the console) for 44% less to draw, and 7 MB of buffers
-        // less. config.ini [ultrahand] ounce_handheld_square = 0 turns it off. Docked (the
+        // same look (better, tried on the console) for 44% less to draw (in the memory set
+        // aside for 1920x1080 all the same). config.ini [ultrahand] ounce_handheld_square = 0
+        // turns it off. Docked (the
         // TV's own landscape 1920x1080, nothing turned) at the start: 1920x1080.
         // (Docking or undocking later makes the image again: the host thread's mode check.)
         if (hiRes && g_squareSetting && g_rotSetting < 0 && detectHandheld() == 1) {
@@ -1568,6 +1574,8 @@ void hostStart() {
     // ahead of the framebuffers. The host thread retries on failure (at 720p).
     if (R_FAILED(g_surface.initialize(surfaceLog, nullptr))) {
         g_surface.setResolution(Vi2Surface::kWidth, Vi2Surface::kHeight);
+        g_surface.setReserve(0);
+        g_hiRes = false;
         logLine("[vi2] falling back to 720p buffers\n");
         (void)g_surface.initialize(surfaceLog, nullptr);
     }
@@ -1606,6 +1614,7 @@ void hostStop() {
         saveFront();   // for the next overlay process (this one ends with the close)
     }
     g_surface.shutdown();
+    g_surface.releaseMemory();
     if (g_homeEventOk) {
         eventClose(&g_homeEvent);
         g_homeEventOk = false;
