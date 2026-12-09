@@ -25,6 +25,12 @@
 #if IS_LAUNCHER_DIRECTIVE
 #include <zlib.h>   // PNG wallpapers (convertPngToRgba)
 #endif
+#ifdef ULTRAHAND_OUNCE_BACKEND
+#include <malloc.h>   // mallinfo (getCurrentHeapSize on Switch 2)
+#include "ounce_backend.h"
+extern "C" char* fake_heap_start;   // libnx: the heap newlib's malloc grows in
+extern "C" char* fake_heap_end;
+#endif
 
 //#include <cstdlib>
 extern "C" { // assertion override
@@ -2243,14 +2249,43 @@ namespace ult {
         return 0;
     }
     
+#ifdef __SWITCH2__
+    // Switch 2 has no TMP451 to read over I2C: ask the ts service (tsInitialize
+    // is done with the other services). The session is closed again, so nothing
+    // stays open in the loader's process.
+    static Result ReadTsTemperature(float *temperature, u32 deviceCode, bool integerOnly) {
+        TsSession session{};
+        Result res = tsOpenSession(&session, deviceCode);
+        if (R_FAILED(res))
+            return res;
+
+        float celsius = 0.0f;
+        res = tsSessionGetTemperature(&session, &celsius);
+        tsSessionClose(&session);
+        if (R_FAILED(res))
+            return res;
+
+        *temperature = integerOnly ? static_cast<float>(static_cast<s32>(celsius)) : celsius;
+        return 0;
+    }
+#endif
+
     // Function to get the SOC temperature
     Result ReadSocTemperature(float *temperature, bool integerOnly) {
+    #ifdef __SWITCH2__
+        return ReadTsTemperature(temperature, TsDeviceCode_LocationExternal, integerOnly);
+    #else
         return ReadTemperature(temperature, TMP451_SOC_TEMP_REG, TMP451_SOC_TMP_DEC_REG, integerOnly);
+    #endif
     }
-    
+
     // Function to get the PCB temperature
     Result ReadPcbTemperature(float *temperature, bool integerOnly) {
+    #ifdef __SWITCH2__
+        return ReadTsTemperature(temperature, TsDeviceCode_LocationInternal, integerOnly);
+    #else
         return ReadTemperature(temperature, TMP451_PCB_TEMP_REG, TMP451_PCB_TMP_DEC_REG, integerOnly);
+    #endif
     }
     
     
@@ -2322,6 +2357,36 @@ namespace ult {
         if (heapSizeCache.initialized) {
             return heapSizeCache.cachedSize;
         }
+
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // Switch 2: heap_size.bin does not size anything (nx-ovlloader's heap is fixed;
+        // the file only makes it reload the menu). The memory Ultrahand really has is
+        // what is free now: the loader's heap less the display buffers, which the
+        // backend took before Ultrahand started. Its features follow that, rounded down
+        // to 2 MB (4 MB at least), as they follow the heap size on Switch 1.
+        {
+            // Free = the heap malloc has not taken yet (its whole size less what it took:
+            // mallinfo().arena) plus what it took and holds free (fordblks).
+            const struct mallinfo mi = mallinfo();
+            const u64 heapBytes = (fake_heap_start && fake_heap_end > fake_heap_start)
+                                  ? static_cast<u64>(fake_heap_end - fake_heap_start) : 0;
+            const u64 taken     = static_cast<u64>(mi.arena);
+            const u64 untouched = heapBytes > taken ? heapBytes - taken : 0;
+            const u64 freeBytes = untouched + static_cast<u64>(mi.fordblks);
+            constexpr u64 twoMB = 0x200000;
+            u64 size = (freeBytes / twoMB) * twoMB;
+            if (size < static_cast<u64>(OverlayHeapSize::Size_4MB))
+                size = static_cast<u64>(OverlayHeapSize::Size_4MB);
+            heapSizeCache.cachedSize  = static_cast<OverlayHeapSize>(size);
+            heapSizeCache.initialized = true;
+            char line[96];
+            std::snprintf(line, sizeof(line), "[ultrahand] memory free %llu KiB: treated as a %llu MB heap\n",
+                          static_cast<unsigned long long>(freeBytes / 1024),
+                          static_cast<unsigned long long>(size / (1024 * 1024)));
+            uhBackendLog(line);
+            return heapSizeCache.cachedSize;
+        }
+    #endif
         
         // Slow path: read from file (only happens once)
         FILE* f = fopen(ult::OVL_HEAP_CONFIG_PATH.c_str(), "rb");
@@ -2419,7 +2484,10 @@ namespace ult {
         return success;
     }
 
-    const std::string loaderInfo = envGetLoaderInfo();
+    const std::string loaderInfo = []() -> std::string {
+        const char* info = envGetLoaderInfo();
+        return (info && info[0]) ? std::string(info) : std::string("nx-ovlloader");
+    }();
     std::string loaderTitle = extractTitle(loaderInfo);
 
     bool expandedMemory = false;

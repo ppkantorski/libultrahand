@@ -32,7 +32,18 @@ extern "C" TimeServiceType __nx_time_service_type;
 
 namespace ult {
 
-
+#ifdef ULTRAHAND_NO_CURL
+size_t DOWNLOAD_READ_BUFFER  = 32 * 1024;
+size_t DOWNLOAD_WRITE_BUFFER = 32 * 1024;
+size_t UNZIP_READ_BUFFER     = 32 * 1024;
+size_t UNZIP_WRITE_BUFFER    = 32 * 1024;
+std::atomic<bool> abortDownload(false);
+std::atomic<bool> abortUnzip(false);
+std::atomic<int>  downloadPercentage(-1);
+std::atomic<int>  unzipPercentage(-1);
+bool syncNtp(const std::string&) { return false; }
+bool downloadFile(const std::string&, const std::string&, bool, bool) { return false; }
+#else
 // Quick connectivity pre-check before spinning up curl
 static bool hasInternetAccess() {
     if (R_FAILED(nifmInitialize(NifmServiceType_User)))
@@ -504,7 +515,7 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
 
     return true;
 }
-
+#endif // ULTRAHAND_NO_CURL
 
 /**
  * @brief Custom I/O function for opening files with larger buffer

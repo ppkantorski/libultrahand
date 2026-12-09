@@ -19,6 +19,10 @@
  ********************************************************************************/
 
 #include "haptics.hpp"
+#ifdef ULTRAHAND_OUNCE_BACKEND
+#include <cstdio>
+#include "ounce_backend.h"
+#endif
 
 namespace ult {
 
@@ -88,18 +92,35 @@ namespace ult {
 
         static HidVibrationDeviceHandle tmp[2];
 
+        Result hhRc = 0, p1Rc = 0;
         if (handheldStyle) {
-            hidInitializeVibrationDevices(tmp, 2, HidNpadIdType_Handheld,
-                                          (HidNpadStyleTag)handheldStyle);
+            hhRc = hidInitializeVibrationDevices(tmp, 2, HidNpadIdType_Handheld,
+                                                 (HidNpadStyleTag)handheldStyle);
             vibHandheldLeft  = tmp[0];
             vibHandheldRight = tmp[1];
         }
         if (player1Style) {
-            hidInitializeVibrationDevices(tmp, 2, HidNpadIdType_No1,
-                                          (HidNpadStyleTag)player1Style);
+            p1Rc = hidInitializeVibrationDevices(tmp, 2, HidNpadIdType_No1,
+                                                 (HidNpadStyleTag)player1Style);
             vibPlayer1Left  = tmp[0];
             vibPlayer1Right = tmp[1];
         }
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        {   // once per controller setup: what rumble has to work with
+            static u32 s_loggedHH = ~0u, s_loggedP1 = ~0u;
+            if (handheldStyle != s_loggedHH || player1Style != s_loggedP1) {
+                s_loggedHH = handheldStyle;
+                s_loggedP1 = player1Style;
+                char line[128];
+                std::snprintf(line, sizeof(line),
+                              "[ultrahand] haptics: handheld style 0x%x rc=0x%08x, player 1 style 0x%x rc=0x%08x\n",
+                              handheldStyle, hhRc, player1Style, p1Rc);
+                uhBackendLog(line);
+            }
+        }
+    #else
+        (void)hhRc; (void)p1Rc;
+    #endif
 
         cachedHandheldStyle = handheldStyle;
         cachedPlayer1Style  = player1Style;

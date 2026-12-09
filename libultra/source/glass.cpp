@@ -7666,6 +7666,9 @@ namespace ult::glass {
     }
 
     void ensureRunning() {
+    #ifdef __SWITCH2__
+        return; // frosted glass reads other processes with syscalls a Switch 2 plugin lacks
+    #endif
         if (s_running.load(std::memory_order_acquire) || s_failed.load(std::memory_order_acquire)) return;
         s_heldKind.store(0, std::memory_order_release);
         s_unavailable.store(false, std::memory_order_release);   // (a stopped worker's reason is stale)
@@ -7908,6 +7911,9 @@ namespace ult::glass {
     // IPC calls, no focus log: HOME known from this showing goes straight to the glass (vi),
     // otherwise the held check's first look hands over to it.
     bool heldNow() {
+    #ifdef __SWITCH2__
+        return false; // frosted glass reads other processes with syscalls a Switch 2 plugin lacks
+    #endif
         if (s_running.load(std::memory_order_acquire)) return false;   // the worker decides
         // HOME / an applet in front as of this showing (no HOME press since): the glass reads vi
         if (live::recentFocus(~0ull) == 0) return false;
@@ -8014,6 +8020,9 @@ namespace ult::glass {
     }
 
     void startHeldCheck() {
+    #ifdef __SWITCH2__
+        return; // frosted glass reads other processes with syscalls a Switch 2 plugin lacks
+    #endif
         if (s_chkStarted) return;
         if (!s_chkWakeInit) {
             ueventCreate(&s_chkWake, true);
@@ -8045,6 +8054,9 @@ namespace ult::glass {
     }
 
     void requestHeldCheck() {
+    #ifdef __SWITCH2__
+        return; // frosted glass reads other processes with syscalls a Switch 2 plugin lacks
+    #endif
         if (!s_chkStarted) startHeldCheck();         // (couldn't be started before: try again)
         if (!s_chkStarted) {
             // Still no thread (no memory for its stack): check here rather than stay on the

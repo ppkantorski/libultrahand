@@ -66,6 +66,24 @@
 #include <image_fx.hpp>   // wallpaper adjustments (composeFullColor live preview)
 #include <switch.h>
 #include <arm_neon.h>
+#ifdef ULTRAHAND_OUNCE_BACKEND
+#include <cstdarg>
+#include <cstdio>
+#include "ounce_backend.h"
+namespace tsl {
+    // Switch 2 text is laid out and sized as on Switch 1. Every Switch 1 shared font is
+    // drawn at font size / units-per-em (its ascent - descent is its em: 901 + 123 = 1024),
+    // and its metrics are the standard font's: ascent 901, descent -123, no line gap, per
+    // 1024. Switch 2's fonts are measured differently, which moved and resized all text.
+    // The standard font also gets its capitals to Switch 1's height (807 / 1024 em):
+    // ounceStdScale, against its own em, set by initFonts for the font data at ounceStdData.
+    inline constexpr float kS1Ascent  = 901.0f / 1024.0f;
+    inline constexpr float kS1Descent = -123.0f / 1024.0f;
+    inline constexpr float kS1CapH    = 807.0f / 1024.0f;
+    inline const unsigned char* ounceStdData = nullptr;
+    inline float ounceStdScale = 1.0f;
+}
+#endif
 
 #include <strings.h>
 #include <math.h>
@@ -1409,9 +1427,13 @@ namespace tsl {
          */
         template<typename F>
         [[gnu::noinline]] static inline void doWithSmSession(F f) {
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            f();
+        #else
             smInitialize();
             f();
             smExit();
+        #endif
         }
         
         /**
@@ -1831,6 +1853,15 @@ namespace tsl {
                 FontMetrics() : ascent(0), descent(0), lineGap(0), lineHeight(0), font(nullptr), fontSize(0.0f) {}
         
                 FontMetrics(stbtt_fontinfo* f, float size) : font(f), fontSize(size) {
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    if (font) {   // Switch 1's metrics (see tsl::kS1Ascent), as Switch 1 rounds them
+                        ascent     = static_cast<int>(901.0f * (fontSize / 1024.0f));
+                        descent    = static_cast<int>(-123.0f * (fontSize / 1024.0f));
+                        lineGap    = 0;
+                        lineHeight = ascent - descent + lineGap;
+                        return;
+                    }
+                #endif
                     if (font) {
                         stbtt_GetFontVMetrics(font, &ascent, &descent, &lineGap);
                         const float scale = stbtt_ScaleForPixelHeight(font, fontSize);
@@ -1988,7 +2019,14 @@ namespace tsl {
                 glyph->currFont = selectFontForCharacterUnsafe(character);
                 if (!glyph->currFont) return nullptr;
         
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // As Switch 1 sizes its fonts (see tsl::kS1Ascent): per em, the standard
+                // font's capitals at Switch 1's height
+                glyph->currFontSize = stbtt_ScaleForMappingEmToPixels(glyph->currFont, fontSize) *
+                                      (glyph->currFont->data == tsl::ounceStdData ? tsl::ounceStdScale : 1.0f);
+            #else
                 glyph->currFontSize = stbtt_ScaleForPixelHeight(glyph->currFont, fontSize);
+            #endif
                 glyph->codepoint = character;
         
                 stbtt_GetCodepointBitmapBoxSubpixel(glyph->currFont, character,
@@ -2261,6 +2299,10 @@ namespace tsl {
                 ult::layerEdge = s_moveEdge;
                 s_moveLayerX = -1;
             }
+
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            static inline s8 s_ounceWallA = -1;   // wallpaper alpha drawn this frame, -1 = none
+        #endif
 
             /**
              * @brief Handles opacity of drawn colors for fadeout. Pass all colors through this function in order to apply opacity properly
@@ -4533,6 +4575,9 @@ namespace tsl {
                 // background alpha; the theme's when it has none (see ult::wallpaperAlpha).
                 const s8 ownA = ult::wallpaperAlpha.load(std::memory_order_relaxed);
                 const u8 wallBgA = ownA < 0 ? tsl::defaultBackgroundColor.a : static_cast<u8>(ownA);
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                s_ounceWallA = static_cast<s8>(wallBgA);   // this frame's background (see queueFrame)
+            #endif
 
                 // Full-colour output with an 8-bit wallpaper (pre-multiplied RGB, 3 B/px):
                 // composeFullColor() draws it under the UI at the end of the frame. Same
@@ -7075,6 +7120,12 @@ namespace tsl {
             }
 
             void updateLayerSize() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                layoutLayer(0, 0);
+                uhBackendSetLayerPos(static_cast<int16_t>(cfg::LayerPosX),
+                                     static_cast<int16_t>(cfg::LayerPosY));
+                return;
+            #endif
                 const auto [horizontalUnderscanPixels, verticalUnderscanPixels] = getUnderscanPixels();
 
                 // ── Z-order adjustment on underscan transitions ──────────────────
@@ -7127,7 +7178,10 @@ namespace tsl {
                 // Simply set the position to what was requested - no automatic right alignment
                 cfg::LayerPosX = x;
                 cfg::LayerPosY = y;
-            #if ULT_GLASS_REGIONS
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                uhBackendSetLayerPos(static_cast<int16_t>(cfg::LayerPosX),
+                                     static_cast<int16_t>(cfg::LayerPosY));
+            #elif ULT_GLASS_REGIONS
                 // Panels (Status Monitor's movable modes, UltraGB's Free 3x): the new place is used at once
                 // (cfg::LayerPosX / Y, so this frame's panel glass is made for it) but given to vi only in
                 // flushThenWaitVSync, before the vsync wait: vi applies a position at the next refresh, the
@@ -7145,7 +7199,12 @@ namespace tsl {
             inline void applyLayerPos() {
                 if (s_layerPosPending) {
                     s_layerPosPending = false;
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    uhBackendSetLayerPos(static_cast<int16_t>(cfg::LayerPosX),
+                                         static_cast<int16_t>(cfg::LayerPosY));
+                #else
                     ASSERT_FATAL(viSetLayerPosition(&this->m_layer, cfg::LayerPosX, cfg::LayerPosY));
+                #endif
                 }
             }
         #endif
@@ -7939,6 +7998,9 @@ namespace tsl {
             NWindow m_window;
             Framebuffer m_framebuffer;
             void *m_currentFramebuffer = nullptr;
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            u16 *m_linearFb = nullptr;
+        #endif
 
             // Full-colour output (see composeFullColor)
             bool   m_fullColor = false;   // layer is RGBA8888, UI draws into m_uiBuf
@@ -8051,7 +8113,16 @@ namespace tsl {
              *
              */
             inline void waitForVSync() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // No vi vsync event on Switch 2: the host thread (vi2_backend.cpp) presents,
+                // so frames are paced by its presents: wait until it has taken the last one.
+                // (A fixed 16 ms sleep drew frames that were never shown and drifted
+                // against the presents.) The timeout keeps the loop going while nothing is
+                // presented (the overlay hidden, an app launching).
+                uhBackendWaitFrameTaken(50'000'000ULL);
+            #else
                 eventWait(&this->m_vsyncEvent, UINT64_MAX);
+            #endif
             }
 
             // framebufferEnd() in two halves: the data-cache flush of the finished frame (645 KB /
@@ -8060,6 +8131,10 @@ namespace tsl {
             // vsync. Same work and order as libnx's framebufferEnd (flush after the last write,
             // then queue). A linear-buffer framebuffer (not used here) still uses framebufferEnd.
             inline void flushThenWaitVSync() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                this->waitForVSync();
+                return;
+            #endif
             #if ULT_GLASS_REGIONS
                 this->applyLayerPos();                   // (see setLayerPosImpl)
             #endif
@@ -8071,6 +8146,24 @@ namespace tsl {
                 this->waitForVSync();
             }
             inline void queueFrame() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                {
+                    // The alpha this frame's background was drawn with (the wallpaper's own, or the
+                    // theme's), before any fade: the backend corrects that one for Switch 2.
+                    u8 bgA = s_ounceWallA >= 0 ? static_cast<u8>(s_ounceWallA)
+                                               : static_cast<u8>(tsl::defaultBackgroundColor.a);
+                    if (ult::disableTransparency)
+                        bgA = ult::useOpaqueScreenshots ? 0xF : (bgA > 0xE ? bgA : 0xE);
+                    uhBackendSetBackgroundAlpha(bgA);
+                    s_ounceWallA = -1;
+                }
+                if (this->m_linearFb) {
+                    uhBackendSubmitFrame(this->m_linearFb,
+                                         cfg::FramebufferWidth,
+                                         cfg::FramebufferHeight);
+                }
+                return;
+            #endif
                 Framebuffer* const fb = &this->m_framebuffer;
                 if (this->m_fbFlushed) {
                     this->m_fbFlushed = false;
@@ -8100,7 +8193,6 @@ namespace tsl {
                         return UINT32_MAX;
                     }
                 }
-                
                 return ((((y & 127) >> 4) + ((x >> 5) << 3) + ((y >> 7) * offsetWidthVar)) << 9) +
                        ((y & 8) << 5) + ((x & 16) << 3) + ((y & 6) << 4) + 
                        ((x & 8) << 1) + ((y & 1) << 3) + (x & 7);
@@ -8112,8 +8204,13 @@ namespace tsl {
              *
              */
             void init() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                const int horizontalUnderscanPixels = 0;
+                const int verticalUnderscanPixels   = 0;
+            #else
                 // Get the underscan pixel values for both horizontal and vertical borders
                 const auto [horizontalUnderscanPixels, verticalUnderscanPixels] = getUnderscanPixels();
+            #endif
                 
                 ult::useRightAlignment = (ult::parseValueFromIniSection(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, "right_alignment") == ult::TRUE_STR);
 
@@ -8133,6 +8230,25 @@ namespace tsl {
                 
                 if (this->m_initialized)
                     return;
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                ult::useFrostedGlass = false;
+                ult::useGlassLayer   = false;
+                this->m_fullColor    = false;
+                const size_t alignedH = (static_cast<size_t>(cfg::FramebufferHeight) + 127u) & ~size_t(127u);
+                const size_t fbBytes  = static_cast<size_t>(cfg::FramebufferWidth) * alignedH * sizeof(u16);
+                this->m_linearFb      = static_cast<u16*>(calloc(1, fbBytes));
+                this->m_framebuffer.fb_size = static_cast<u32>(fbBytes);
+                uhBackendSetLayerPos(static_cast<int16_t>(cfg::LayerPosX),
+                                     static_cast<int16_t>(cfg::LayerPosY));
+                if (R_SUCCEEDED(setInitialize())) {
+                    (void)this->initFonts();
+                    setExit();
+                } else {
+                    (void)this->initFonts();
+                }
+                this->m_initialized = true;
+                return;
+            #endif
                 
                 tsl::hlp::doWithSmSession([this, horizontalUnderscanPixels]{
 
@@ -8243,6 +8359,23 @@ namespace tsl {
             [[gnu::noinline]] void exit() {
                 if (!this->m_initialized)
                     return;
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                uhBackendSetVisible(false);
+                // As the Switch 1 path below: no thread may outlive the overlay. nx-ovlloader
+                // unmaps this program once it returns, so a thread still running (the animated
+                // wallpaper's reader) crashes the process (2168-0008 on exit).
+                ult::glass::shutdown();
+                ult::anim::saveState(); // the next overlay continues the animated wallpaper from here
+                ult::anim::stop();      // stop the reader thread, close the .uaw and free the ring
+                FontManager::cleanup();
+                std::free(s_ounceSdFont);
+                s_ounceSdFont = nullptr;
+                free(this->m_linearFb);
+                this->m_linearFb = nullptr;
+                this->m_currentFramebuffer = nullptr;
+                this->m_initialized = false;
+                return;
+            #endif
                 
             #if USING_LIVE_LOGGING_DIRECTIVE
                 const u64 tExit0 = ult::glassLog ? armGetSystemTick() : 0;
@@ -8286,6 +8419,77 @@ namespace tsl {
             #endif
             }
             
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            static inline u8* s_ounceSdFont = nullptr;   // sdmc font, only when pl:u has no standard face
+
+            [[gnu::format(printf, 1, 2)]] static void ounceFontLog(const char* fmt, ...) {
+                char line[192];
+                va_list ap;
+                va_start(ap, fmt);
+                std::vsnprintf(line, sizeof(line), fmt, ap);
+                va_end(ap);
+                uhBackendLog(line);
+            }
+
+            // Inits a face from font bytes. Also accepts the data with the 8-byte BFTTF header
+            // still in front (Switch 1's pl skips it; Switch 2's record offset may not).
+            static bool ounceInitFontBytes(stbtt_fontinfo* out, const u8* data, u32 size, const char* name) {
+                for (const u32 skip : {0u, 8u}) {
+                    if (size <= skip + 12u) break;
+                    const u8* f = data + skip;
+                    const int off = stbtt_GetFontOffsetForIndex(f, 0);
+                    if (off >= 0 && stbtt_InitFont(out, f, off)) {
+                        // Vertical metrics: notifications centre their text with these (the
+                        // menu uses fixed baselines), so a face shaped unlike Switch 1's moves it.
+                        int asc = 0, desc = 0, gap = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+                        stbtt_GetFontVMetrics(out, &asc, &desc, &gap);
+                        stbtt_GetCodepointBox(out, 'A', &x0, &y0, &x1, &y1);
+                        const float upem = 1.0f / stbtt_ScaleForMappingEmToPixels(out, 1.0f);
+                        ounceFontLog("[ultrahand] font %s: ok (%u bytes%s) units/em %d, ascent %d, descent %d, gap %d, 'A' height %d\n",
+                                     name, size, skip ? ", BFTTF header skipped" : "",
+                                     static_cast<int>(upem + 0.5f), asc, desc, gap, y1);
+                        return true;
+                    }
+                }
+                ounceFontLog("[ultrahand] font %s: not a TrueType/OpenType face (size %u, starts %02x %02x %02x %02x %02x %02x %02x %02x)\n",
+                             name, size, data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]);
+                return false;
+            }
+
+            static bool ounceLoadSharedFont(stbtt_fontinfo* out, PlSharedFontType type, const char* name) {
+                PlFontData d{};
+                const Result rc = plGetSharedFontByType(&d, type);
+                if (R_FAILED(rc) || !d.address || !d.size) {
+                    ounceFontLog("[ultrahand] font %s: pl:u rc=0x%08x size=%u\n", name, rc, d.size);
+                    return false;
+                }
+                return ounceInitFontBytes(out, static_cast<const u8*>(d.address), d.size, name);
+            }
+
+            // Last resort, only if pl:u has no standard face: a TTF/OTF placed on the SD card.
+            static bool ounceLoadSdFont(stbtt_fontinfo* out) {
+                static constexpr const char* kPath = "sdmc:/config/ultrahand/font.ttf";
+                FILE* f = std::fopen(kPath, "rb");
+                if (!f) {
+                    ounceFontLog("[ultrahand] font: no %s to fall back on\n", kPath);
+                    return false;
+                }
+                std::fseek(f, 0, SEEK_END);
+                const long size = std::ftell(f);
+                std::fseek(f, 0, SEEK_SET);
+                u8* buf = (size > 12 && size < 8 * 1024 * 1024) ? static_cast<u8*>(std::malloc(size)) : nullptr;
+                const bool ok = buf && std::fread(buf, 1, size, f) == static_cast<size_t>(size) &&
+                                ounceInitFontBytes(out, buf, static_cast<u32>(size), "sd fallback");
+                std::fclose(f);
+                if (!ok) { std::free(buf); return false; }
+                std::free(s_ounceSdFont);
+                s_ounceSdFont = buf;
+                return true;
+            }
+        #endif
+
+
+
             /**
              * @brief Initializes Nintendo's shared fonts. Default and Extended
              *
@@ -8293,9 +8497,73 @@ namespace tsl {
              */
             Result initFonts() {
                 PlFontData stdFontData, localFontData, extFontData;
-                
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // Switch 2 (libounce pl:u): each face is loaded on its own. The Switch 1 path below
+                // stops at the first face that fails (TSL_R_TRY) before FontManager is given any
+                // font, which left the overlay with no text at all. A face the firmware lacks now
+                // falls back to the standard one instead.
+                (void)stdFontData; (void)localFontData; (void)extFontData;
+                {
+                    if (!ounceLoadSharedFont(&this->m_stdFont, PlSharedFontType_Standard, "standard") &&
+                        !ounceLoadSdFont(&this->m_stdFont)) {
+                        uhBackendLog("[ultrahand] font: no usable font, nothing can be drawn\n");
+                        return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+                    }
+                    {   // the standard font's capitals at Switch 1's height (see tsl::kS1CapH)
+                        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+                        const float upem = 1.0f / stbtt_ScaleForMappingEmToPixels(&this->m_stdFont, 1.0f);
+                        tsl::ounceStdData  = this->m_stdFont.data;
+                        tsl::ounceStdScale = 1.0f;
+                        if (stbtt_GetCodepointBox(&this->m_stdFont, 'H', &x0, &y0, &x1, &y1) && y1 > 0 && upem > 0.0f)
+                            tsl::ounceStdScale = tsl::kS1CapH / (static_cast<float>(y1) / upem);
+                        ounceFontLog("[ultrahand] font standard: H %d of %d units/em, scaled x%.3f to Switch 1's capitals\n",
+                                     y1, static_cast<int>(upem + 0.5f), static_cast<double>(tsl::ounceStdScale));
+                    }
+                    if (!ounceLoadSharedFont(&this->m_extFont, PlSharedFontType_NintendoExt, "nintendo ext"))
+                        this->m_extFont = this->m_stdFont;
+                    const bool haveCN = ounceLoadSharedFont(&this->m_localFontCN, PlSharedFontType_ChineseSimplified, "chinese simplified");
+                    if (!haveCN) this->m_localFontCN = this->m_stdFont;
+                    const bool haveTW = ounceLoadSharedFont(&this->m_localFontTW, PlSharedFontType_ChineseTraditional, "chinese traditional");
+                    if (!haveTW) this->m_localFontTW = this->m_stdFont;
+                    const bool haveKO = ounceLoadSharedFont(&this->m_localFontKO, PlSharedFontType_KO, "korean");
+                    if (!haveKO) this->m_localFontKO = this->m_stdFont;
+
+                    this->m_localFont    = this->m_stdFont;
+                    this->m_hasLocalFont = false;
+                    u64 languageCode = 0;
+                    SetLanguage setLanguage;
+                    if (R_SUCCEEDED(setGetSystemLanguage(&languageCode)) &&
+                        R_SUCCEEDED(setMakeLanguage(languageCode, &setLanguage))) {
+                        switch (setLanguage) {
+                        case SetLanguage_ZHCN:
+                        case SetLanguage_ZHHANS:
+                            if (haveCN) { this->m_localFont = this->m_localFontCN; this->m_hasLocalFont = true; }
+                            break;
+                        case SetLanguage_ZHTW:
+                        case SetLanguage_ZHHANT:
+                            if (haveTW) { this->m_localFont = this->m_localFontTW; this->m_hasLocalFont = true; }
+                            break;
+                        case SetLanguage_KO:
+                            if (haveKO) { this->m_localFont = this->m_localFontKO; this->m_hasLocalFont = true; }
+                            break;
+                        default:
+                            break;
+                        }
+                    }
+
+                    FontManager::initializeFonts(&this->m_stdFont,
+                                                 &this->m_localFont,
+                                                 &this->m_localFontCN,
+                                                 &this->m_localFontTW,
+                                                 &this->m_localFontKO,
+                                                 &this->m_extFont,
+                                                 this->m_hasLocalFont);
+                    return 0;
+                }
+            #else
                 // Nintendo's default font
                 TSL_R_TRY(plGetSharedFontByType(&stdFontData, PlSharedFontType_Standard));
+            #endif
                 
                 u8 *fontBuffer = reinterpret_cast<u8*>(stdFontData.address);
                 stbtt_InitFont(&this->m_stdFont, fontBuffer, stbtt_GetFontOffsetForIndex(fontBuffer, 0));
@@ -8468,7 +8736,11 @@ namespace tsl {
                     this->m_bgWall = false;
                     return;
                 }
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                this->m_currentFramebuffer = this->m_linearFb;
+            #else
                 this->m_currentFramebuffer = framebufferBegin(&this->m_framebuffer, nullptr);
+            #endif
             }
 
             inline void endFrame() {
@@ -17571,6 +17843,9 @@ namespace tsl {
             selectUnfocusSince_ns = 0;
             selectFocusSettled = false;
             ult::isHidden.store(false);
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            uhBackendSetVisible(true);
+        #endif
             
             if (ult::useButtonHaptics || ult::useTouchHaptics) {
                 // Skip the click if exit feedback (double click) is about to fire on the
@@ -17603,6 +17878,9 @@ namespace tsl {
                 // Immediately hide overlay
                 ult::glass::s_wantCapture.store(false, std::memory_order_release);
                 ult::isHidden.store(true);
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                uhBackendSetVisible(false);
+            #endif
                 this->m_shouldHide = true;
                 return;
             }
@@ -18229,6 +18507,12 @@ namespace tsl {
                 }
             }
         
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // Hidden, a notification on screen: on Switch 1 the layer is always up, here the host
+            // thread shows frames only when told (the overlay open, or this).
+            if (promptOnly)
+                uhBackendSetPromptVisible(notification && notification->isActive());
+        #endif
             renderer.endFrame();
         }
         
@@ -19216,6 +19500,86 @@ namespace tsl {
          * @param args Used to pass in a pointer to a \ref SharedThreadData struct
          */
         static void backgroundEventPoller(void *args) {
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            {
+            SharedThreadData *shData = static_cast<SharedThreadData*>(args);
+            ult::launchingOverlay.store(false, std::memory_order_release);
+            if (ult::useSoundEffects) {
+                if (!ult::Audio::initialize())
+                    uhBackendLog("[ultrahand] audio: could not start audout\n");
+                else if (!ult::Audio::allSoundsExist())
+                    uhBackendLog("[ultrahand] audio: files missing in /config/ultrahand/sounds\n");
+                else
+                    uhBackendLog("[ultrahand] audio: ready\n");
+            }
+            u64 prevButtons = 0;
+            while (shData->running.load(std::memory_order_acquire)) {
+                UltrahandBackendInput bi{};
+                uhBackendGetInput(&bi);
+                const u64 held = bi.buttons;
+                const u64 down = held & ~prevButtons;
+                prevButtons = held;
+                {
+                    std::lock_guard<std::mutex> lock(shData->dataMutex);
+                    shData->keysDown = down;
+                    shData->keysHeld = held;
+                    shData->keysDownPending |= down;
+                    shData->joyStickPosLeft  = { bi.lstick_x, bi.lstick_y };
+                    shData->joyStickPosRight = { bi.rstick_x, bi.rstick_y };
+                    shData->touchState       = { 0 };
+                    if (bi.touch_count) {
+                        shData->touchState.count = 1;
+                        shData->touchState.touches[0].x = bi.touch_x;
+                        shData->touchState.touches[0].y = bi.touch_y;
+                    }
+                    touchReadNs.store(ult::nowNs(), std::memory_order_relaxed);
+                }
+                // Swipe-to-open, as the Switch 1 poller: a touch that begins at the screen's
+                // edge (16 px, moved inward by swipe_offset) and is more than 84 px further in
+                // within 150 ms opens the overlay (left edge, or right edge when right-aligned).
+                // The backend recorded where and when the touch began.
+                if (bi.touch_count && ult::useSwipeToOpen &&
+                    armTicksToNs(armGetSystemTick() - bi.touch_start_tick) <= 150'000'000ULL) {
+                    static u64 s_swipedTouch = 0;   // (one open per touch)
+                    constexpr s32 kRightBound = 16, kLeftBound = 1280 - 16;
+                    const s32 off = ult::swipeOffset;
+                    const s32 x0 = bi.touch_start_x, x = bi.touch_x;
+                    const bool fromLeft  = ult::layerEdge == 0 && x0 <= kRightBound + off && x > kRightBound + 84 + off;
+                    const bool fromRight = ult::layerEdge > 0  && x0 >= kLeftBound - off  && x < kLeftBound - 84 - off;
+                    if ((fromLeft || fromRight) && s_swipedTouch != bi.touch_start_tick) {
+                        s_swipedTouch = bi.touch_start_tick;
+                        markFeedbackSource(true);
+                        if (!shData->overlayOpen)
+                            reopenRequested.store(true, std::memory_order_release);
+                        eventFire(&shData->comboEvent);
+                        mainComboHasTriggered.store(true, std::memory_order_release);
+                    }
+                }
+                // As the Switch 1 poller: a touch that began while the overlay was closed
+                // is not taken as input until it is lifted.
+                if (bi.touch_count) {
+                    if (!shData->overlayOpen)
+                        ult::internalTouchReleased.store(false, std::memory_order_release);
+                } else {
+                    ult::internalTouchReleased.store(true, std::memory_order_release);
+                }
+                // HOME or power hides the overlay, as the Switch 1 poller does on their events
+                if (bi.hide_pressed && shData->overlayOpen && !disableHiding) {
+                    tsl::Overlay::get()->hide();
+                    shData->overlayOpen = false;
+                }
+                if (bi.toggle_requested) {
+                    if (!shData->overlayOpen)
+                        reopenRequested.store(true, std::memory_order_release);
+                    eventFire(&shData->comboEvent);
+                    mainComboHasTriggered.store(true, std::memory_order_release);
+                }
+                // As the Switch 1 poller (20 ms): the stop event ends the wait at once on exit.
+                waitSingle(waiterForUEvent(&eventPollerStopEvent), 16'000'000ULL);
+            }
+            return;
+            }
+        #endif
             requiresLNY2 = amsVersionAtLeast(1,10,0);     // Detect if using HOS 21+
 
             // Initialize the audio service
@@ -20409,6 +20773,9 @@ namespace tsl {
         // Best-effort: if PSC init fails, just exits — the sleep gate becomes a
         // no-op and the overlay behaves as it did before this mechanism existed.
         static void backgroundSleepPoller(void* /*args*/) {
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            return;
+        #endif
             constexpr PscPmModuleId kModuleId = (PscPmModuleId)0x5453;
 
             if (R_FAILED(pscmInitialize()))
@@ -20504,6 +20871,15 @@ namespace tsl {
         // Dedicated thread for haptic feedback. Calls the blocking standalone
         // rumble functions directly — no timer state machine needed.
         static void backgroundHapticsPoller(void* /*args*/) {
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // HID belongs to the backend's host thread (vi2_backend.cpp), opened before
+            // Ultrahand starts but retried if that failed: rumble only once it is open.
+            while (!uhBackendHidReady()) {
+                if (feedbackPollerStop.load(std::memory_order_acquire))
+                    return;
+                svcSleepThread(50'000'000ULL);
+            }
+        #endif
             // Initialize haptics once on thread start — equivalent to the call that
             // lived in backgroundEventPoller before haptics moved to their own thread.
             // Ensures cachedHandheldStyle/cachedPlayer1Style are valid before the
@@ -20805,7 +21181,11 @@ namespace tsl {
         if (p >= bufferEnd) p = bufferEnd;
         *p = '\0';
     
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        uhBackendSetNextOverlay(ovlPath.c_str(), buffer);
+    #else
         envSetNextLoad(ovlPath.c_str(), buffer);
+    #endif
     }
     
     
@@ -20848,7 +21228,6 @@ namespace tsl {
         leventClear(&renderingStopEvent);
         // Status monitor will load heap settings directly in main, so bypass here in loop
     #else
-
         ult::currentHeapSize = ult::getCurrentHeapSize();
         ult::expandedMemory = ult::currentHeapSize >= ult::OverlayHeapSize::Size_8MB;
         ult::limitedMemory = ult::currentHeapSize == ult::OverlayHeapSize::Size_4MB;
@@ -21087,7 +21466,12 @@ namespace tsl {
         ueventCreate(&eventPollerStopEvent, false); // before the input thread starts; stays set once signalled (exit only)
 
         Thread backgroundHapticsThread;
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // (more stack: on Switch 2 the haptics setup also formats a log line)
+        threadCreate(&backgroundHapticsThread, impl::backgroundHapticsPoller, nullptr, nullptr, 0x2000, 0x2c, -2);
+    #else
         threadCreate(&backgroundHapticsThread, impl::backgroundHapticsPoller, nullptr, nullptr, 0x1000, 0x2c, -2);
+    #endif
         threadStart(&backgroundHapticsThread);
 
         Thread backgroundSoundThread;
@@ -21595,7 +21979,48 @@ namespace tsl::cfg {
 extern "C" void __libnx_init_time(void);
 
 extern "C" {
-    
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    void uhOunceInitServices(void) {
+        {
+            const Result plRc = plInitialize(PlServiceType_User);   // font data
+            if (R_FAILED(plRc)) {
+                char line[64];
+                std::snprintf(line, sizeof(line), "[ultrahand] plInitialize failed rc=0x%08x\n", plRc);
+                uhBackendLog(line);
+            }
+        }
+        (void)setsysInitialize();
+        (void)spsmInitialize();
+        if (R_SUCCEEDED(timeInitialize())) {
+            ult::readTimeZone();
+            timeExit();
+        }
+        #if USING_WIDGET_DIRECTIVE
+        ult::powerInit();
+        const Result tsRc = tsInitialize();   // the widget's temperatures
+        if (R_FAILED(tsRc))
+            uhBackendLog("[ultrahand] tsInitialize failed\n");
+        #endif
+        (void)fsdevMountSdmc();
+        eventCreate(&tsl::notificationEvent, false);
+        tsl::notification = new tsl::NotificationPrompt();
+    }
+
+    void uhOunceExitServices(void) {
+        delete tsl::notification;
+        tsl::notification = nullptr;
+        eventClose(&tsl::notificationEvent);
+        ult::Audio::exit();
+        #if USING_WIDGET_DIRECTIVE
+        tsExit();
+        ult::powerExit();
+        #endif
+        spsmExit();
+        setsysExit();
+        plExit();
+        tsl::gfx::FontManager::cleanup();
+    }
+#else
     u32 __nx_applet_type = AppletType_None;
     u32 __nx_fs_num_sessions = 1;
     u32  __nx_nv_transfermem_size = 0x15000;
@@ -21676,7 +22101,7 @@ extern "C" {
         // Final cleanup
         tsl::gfx::FontManager::cleanup();
     }
-
+#endif
 }
 
 //#pragma GCC diagnostic pop
