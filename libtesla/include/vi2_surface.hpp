@@ -40,6 +40,7 @@ public:
     void setRouteEnabled(bool enable, bool prefer_home = false);
     void refreshScreen0(bool prefer_home = false);
     bool hasActiveApp() const   { return m_last_app_pid != 0; }
+    u64  screen0Pid() const     { return m_last_s0_id; }   // what screen0 was last routed to (0: nothing yet)
     u64  activeAppPid() const   { return m_last_app_pid; }
     bool isRouteEnabled() const { return m_vi2m2_enabled; }
 

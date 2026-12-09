@@ -21,7 +21,8 @@
 //   ounce_rotation    = auto | 0 | 90 | 270   (the angle the panel turns the plane)
 //   ounce_resolution  = auto | 720 | 1080
 //   ounce_touch_space = auto | 720 | 1080     (the space HID reports touches in)
-//   ounce_alpha_gamma = 2.2 (1 = off)         (the frame background's alpha, see g_alphaGamma)
+//   ounce_handheld_square = 1 (0 = off)      (handheld: a 1080x1080 image, see hostStart)
+//   ounce_alpha_gamma = 2.1 (1 = off)         (the frame background's alpha, see g_alphaGamma)
 // Log: sdmc:/kaihen/vi2.log, rewritten at each start.
 #ifdef ULTRAHAND_OUNCE_BACKEND
 
@@ -172,6 +173,7 @@ bool  g_touch1080    = false;        // a position past 1280x720 was seen: 1920x
 bool  g_touchWasDown = false;
 int   g_touchSetting = -1;           // config.ini ounce_touch_space: -1 auto, 720, 1080 (Vi2Surface::setScreen0Mode)
 u32   g_frameSeq = 0;                // bumped for each new frame or layer move
+u32   g_submitCount = 0;             // frames Tesla handed over (the 10 s statistics)
 UEvent g_frameTaken;                 // signalled once the host thread has copied a frame out
 
 // Two buffers. A buffer is drawn into again only once VI2 has reclaimed its slot (the
@@ -280,20 +282,22 @@ void makeTaps(Taps& t, float p, float r, s32 len) {
 // RGBA4444 (straight) -> RGBA8888 premultiplied, and 255/a for undoing it.
 u32 s_premul[65536];
 u32 s_unpremul[256];
+u8  s_unpremulLut[256][256];   // [alpha][premultiplied channel] -> straight channel (64 KB)
+float s_unpremulF[256];        // 255 / alpha (0 for 0): the two-pixel path's factor
 bool s_lutReady = false;
 
 // The frame background's transparency (theme bg_alpha) as on Switch 1. The Switch 2 overlay
 // plane lets more of what is behind through at the same alpha. The theme's 4-bit steps are
 // too coarse to correct that where Tesla draws (13 -> 14 halves what shows through), so it is
 // done here at 8 bits, for the background alone:
-//   - the background's alpha A becomes T = 1 - (1 - A)^g (13 = 221 -> 252 at g = 2.2: the
-//     linear-light match, and what looked right on the console);
+//   - the background's alpha A becomes T = 1 - (1 - A)^g (13 = 221 -> 251 at g = 2.1, what
+//     looked right on the console; 2.2 is the linear-light match);
 //   - anything drawn over the background (alpha above A: cursor, widget backdrop, text) keeps
 //     its own coverage over the new background: a' = T + (a - A) (255 - T) / (255 - A);
 //   - below A (the background fading in or out, its edges) scales with it: a' = a T / A.
 // So the background is the only thing that changes, and nothing else jumps or inverts.
-// config.ini [ultrahand] ounce_alpha_gamma = 2.2 (default); 1 = off.
-float g_alphaGamma = 2.2f;
+// config.ini [ultrahand] ounce_alpha_gamma = 2.1 (default); 1 = off.
+float g_alphaGamma = 2.1f;
 u8    s_alphaOut[256];     // a -> a' (identity unless a background alpha is set)
 std::atomic<u32> s_bgAlpha4{0};
 
@@ -325,14 +329,9 @@ void buildAlphaLut(u32 a4) {
 inline uint32_t outPixel(u32 pr, u32 pg, u32 pb, u32 a) {
     if (a == 255u)   // opaque (a player's picture, text): already straight
         return pr | (pg << 8) | (pb << 16) | 0xFF000000u;
-    const u32 inv = s_unpremul[a];
-    u32 rr = (pr * inv + 0x8000u) >> 16;
-    u32 gg = (pg * inv + 0x8000u) >> 16;
-    u32 bb = (pb * inv + 0x8000u) >> 16;
-    if (rr > 255u) rr = 255u;
-    if (gg > 255u) gg = 255u;
-    if (bb > 255u) bb = 255u;
-    return rr | (gg << 8) | (bb << 16) | (static_cast<u32>(s_alphaOut[a]) << 24);
+    const u8* row = s_unpremulLut[a];
+    return row[pr] | (static_cast<u32>(row[pg]) << 8) | (static_cast<u32>(row[pb]) << 16) |
+           (static_cast<u32>(s_alphaOut[a]) << 24);
 }
 
 void buildLuts() {
@@ -346,6 +345,15 @@ void buildLuts() {
     s_unpremul[0] = 0;
     for (u32 a = 1; a < 256; ++a)
         s_unpremul[a] = (255u << 16) / a;
+    s_unpremulF[0] = 0.0f;
+    for (u32 a = 1; a < 256; ++a)
+        s_unpremulF[a] = 255.0f / static_cast<float>(a);
+    std::memset(s_unpremulLut[0], 0, 256);
+    for (u32 a = 1; a < 256; ++a)
+        for (u32 c = 0; c < 256; ++c) {
+            const u32 v = (c * s_unpremul[a] + 0x8000u) >> 16;
+            s_unpremulLut[a][c] = static_cast<u8>(v > 255u ? 255u : v);
+        }
     buildAlphaLut(s_bgAlpha4.load(std::memory_order_relaxed));
     s_lutReady = true;
 }
@@ -368,6 +376,10 @@ struct BlitRect {
 // (255 x 256 in u16, then x 256 in u32).
 Taps     s_colTaps[2048], s_rowTaps[2048];   // colTaps: axis A, rowTaps: axis B
 BlitRect s_rect{};
+// The columns' taps as two (the second may repeat the first): every layout but a frame
+// drawn smaller than it is, which keeps the general path.
+bool     s_twoTap = false;
+u16      s_ci0[2048], s_ci1[2048], s_cw0[2048];
 u32      s_lenA = 0, s_lenB = 0;             // frame length along A / B
 u32      s_aMin = 0, s_aEnd = 0;             // A positions the rectangle reads
 u16      s_lines[2][kFbMaxW * 4 + 32];   // one per drawing thread (see drawBlit)
@@ -408,11 +420,19 @@ BlitRect prepareBlit(u32 surfW, u32 surfH, int rot) {
             const u32 n = fw * fh;
             for (u32 i = 0; i < n; ++i)
                 g_pm[i] = s_premul[g_pixels[i]];
-        } else {         // lines = frame columns
-            for (u32 y = 0; y < fh; ++y) {
-                const u16* src = g_pixels + static_cast<size_t>(y) * fw;
-                for (u32 x = 0; x < fw; ++x)
-                    g_pm[static_cast<size_t>(x) * fh + y] = s_premul[src[x]];
+        } else {         // lines = frame columns, in 32x32 tiles (column-wise writes one
+                         // pixel per cache line apart cost more than the scaling itself)
+            constexpr u32 kT = 32;
+            for (u32 y0 = 0; y0 < fh; y0 += kT) {
+                const u32 y1 = y0 + kT < fh ? y0 + kT : fh;
+                for (u32 x0 = 0; x0 < fw; x0 += kT) {
+                    const u32 x1 = x0 + kT < fw ? x0 + kT : fw;
+                    for (u32 x = x0; x < x1; ++x) {
+                        u32* dst = g_pm + static_cast<size_t>(x) * fh;
+                        for (u32 y = y0; y < y1; ++y)
+                            dst[y] = s_premul[g_pixels[static_cast<size_t>(y) * fw + x]];
+                    }
+                }
             }
         }
     }
@@ -478,6 +498,15 @@ BlitRect prepareBlit(u32 surfW, u32 surfH, int rot) {
     s_aMin = aMin;
     s_aEnd = (aMin <= aMax) ? aMax + 1u : aMin;
     s_rect = BlitRect{ cxFirst, cxEnd, cyFirst, cyEnd };
+    s_twoTap = true;
+    for (u32 cx = cxFirst; cx < cxEnd && s_twoTap; ++cx) {
+        const Taps& t = s_colTaps[cx];
+        if (t.n == 0) { s_ci0[cx] = s_ci1[cx] = static_cast<u16>(aMin); s_cw0[cx] = 0; continue; }   // (none: transparent)
+        if (t.n > 2) { s_twoTap = false; break; }
+        s_ci0[cx] = static_cast<u16>(t.idx[0]);
+        s_ci1[cx] = static_cast<u16>(t.n == 2 ? t.idx[1] : t.idx[0]);
+        s_cw0[cx] = t.n == 2 ? t.w[0] : 256;
+    }
     return s_rect;
 }
 
@@ -531,6 +560,42 @@ void drawRows(uint32_t* dst, uint32_t strideP, u32 y0, u32 y1, u16* s_line) {
             continue;
         }
         blendLines(rt, s_line);
+        if (s_twoTap) {
+            // Two pixels at a time; opaque and transparent pairs stored straight from NEON.
+            u32 cx = r.x0;
+            for (; cx + 2u <= r.x1; cx += 2u) {
+                const u16 w0a = s_cw0[cx], w0b = s_cw0[cx + 1];
+                uint32x4_t pa = vmull_n_u16(vld1_u16(s_line + s_ci0[cx] * 4u), w0a);
+                pa = vmlal_n_u16(pa, vld1_u16(s_line + s_ci1[cx] * 4u), static_cast<u16>(256u - w0a));
+                uint32x4_t pb = vmull_n_u16(vld1_u16(s_line + s_ci0[cx + 1] * 4u), w0b);
+                pb = vmlal_n_u16(pb, vld1_u16(s_line + s_ci1[cx + 1] * 4u), static_cast<u16>(256u - w0b));
+                const uint16x8_t px = vcombine_u16(vrshrn_n_u32(pa, 16), vrshrn_n_u32(pb, 16));
+                const u32 aa = vgetq_lane_u16(px, 3), ab = vgetq_lane_u16(px, 7);
+                if ((aa & ab) == 255u) {
+                    vst1_u8(reinterpret_cast<u8*>(drow + cx), vmovn_u16(px));
+                } else {
+                    // Straight colour: x 255 / alpha (rounded, at most 255), alpha through
+                    // s_alphaOut; a transparent pixel comes out 0 (its factor is 0).
+                    const float32x4_t fa = vsetq_lane_f32(0.0f, vdupq_n_f32(s_unpremulF[aa]), 3);
+                    const float32x4_t fb = vsetq_lane_f32(0.0f, vdupq_n_f32(s_unpremulF[ab]), 3);
+                    const uint32x4_t ua = vcvtnq_u32_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(px))), fa));
+                    const uint32x4_t ub = vcvtnq_u32_f32(vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(px))), fb));
+                    uint16x8_t o = vcombine_u16(vqmovn_u32(ua), vqmovn_u32(ub));
+                    o = vsetq_lane_u16(s_alphaOut[aa], o, 3);
+                    o = vsetq_lane_u16(s_alphaOut[ab], o, 7);
+                    vst1_u8(reinterpret_cast<u8*>(drow + cx), vqmovn_u16(o));
+                }
+            }
+            for (; cx < r.x1; ++cx) {
+                const u16 w0 = s_cw0[cx];
+                uint32x4_t p = vmull_n_u16(vld1_u16(s_line + s_ci0[cx] * 4u), w0);
+                p = vmlal_n_u16(p, vld1_u16(s_line + s_ci1[cx] * 4u), static_cast<u16>(256u - w0));
+                const uint16x4_t px = vrshrn_n_u32(p, 16);
+                const u32 a = vget_lane_u16(px, 3);
+                drow[cx] = a ? outPixel(vget_lane_u16(px, 0), vget_lane_u16(px, 1), vget_lane_u16(px, 2), a) : 0u;
+            }
+            continue;
+        }
         for (u32 cx = r.x0; cx < r.x1; ++cx) {
             const Taps& ct = s_colTaps[cx];
             uint32x4_t acc = vdupq_n_u32(0);
@@ -597,6 +662,8 @@ void blitThreadStart(s32 hostCore) {
             threadClose(&g_blitThread);
         }
     }
+    if (!g_blitRunning)
+        logf("[vi2] no second drawing thread (no other core): one thread draws\n");
 }
 
 void blitThreadStop() {
@@ -632,6 +699,16 @@ void drawBlit(uint32_t* dst, uint32_t strideP) {
 
 int  g_rotSetting = -1;          // config.ini ounce_rotation: -1 auto, else 0 / 90 / 270
 int  g_resSetting = -1;          // config.ini ounce_resolution: -1 auto, 720, 1080
+bool g_squareSetting = true;     // config.ini ounce_handheld_square (default 1; 0 = off, see hostStart)
+bool g_hiRes = false;            // 1080p chosen at start (else 720p, for good)
+
+// The image for a rotation: 1080x1080 handheld (the panel's own 1080 across the overlay's
+// height), 1920x1080 docked; 1280x720 when 1080p does not fit.
+void imageSizeFor(int rot, u32* w, u32* h) {
+    if (!g_hiRes)                                   { *w = Vi2Surface::kWidth; *h = Vi2Surface::kHeight; }
+    else if (g_squareSetting && g_rotSetting < 0 && rot != 0) { *w = 1080; *h = 1080; }
+    else                                            { *w = 1920; *h = 1080; }
+}
 
 // 1 handheld, 0 docked, -1 unknown. apm's performance mode, as consoleIsDocked().
 int detectHandheld() {
@@ -676,6 +753,10 @@ int readRotationSetting() {
                         if (gm < 1.0f) gm = 1.0f;
                         if (gm > 3.0f) gm = 3.0f;
                         g_alphaGamma = gm;
+                    } else if (inSection && std::strncmp(line, "ounce_handheld_square", 21) == 0) {
+                        const char* v = line + 21;
+                        while (*v == ' ' || *v == '\t' || *v == '=') ++v;
+                        g_squareSetting = !(*v == '0' || std::strncmp(v, "false", 5) == 0);
                     } else if (inSection && std::strncmp(line, "ounce_touch_space", 17) == 0) {
                         const char* v = line + 17;
                         while (*v == ' ' || *v == '\t' || *v == '=') ++v;
@@ -917,13 +998,15 @@ std::atomic<bool> g_hostStop{false};
 int appInFocus(u64 pid, s64* outEventSec) {
     *outEventSec = 0;
     u64 tid = 0;
-    const Result irc = pminfoInitialize();
+    // The game's program id from pm:dmnt (which this process has; pm:info is refused on
+    // Switch 2 with 0x615, and the play-event log was never reached through it).
+    const Result irc = pmdmntInitialize();
     if (R_FAILED(irc)) {
-        logf("[vi2] focus: pm:info rc=0x%08x\n", irc);
+        logf("[vi2] focus: pm:dmnt rc=0x%08x\n", irc);
         return -1;
     }
-    const Result prc = pminfoGetProgramId(&tid, pid);
-    pminfoExit();
+    const Result prc = pmdmntGetProgramId(&tid, pid);
+    pmdmntExit();
     if (prc == 0x20f) return 0;
     if (R_FAILED(prc)) {
         logf("[vi2] focus: program id of pid %llu rc=0x%08x\n", static_cast<unsigned long long>(pid), prc);
@@ -1080,6 +1163,9 @@ void hostThreadEntry(void*) {
     u32  statFrames          = 0;      // (the 10 s frame statistics)
     u64  statDrawNs          = 0;
     u64  statSinceMs         = 0;
+    u32  statSubmitBase      = 0;
+    u64  statScaleNs         = 0;
+    u64  statPresentNs       = 0;
     int  presentedRot        = -1;
 
     while (!g_hostStop.load(std::memory_order_acquire)) {
@@ -1204,6 +1290,25 @@ void hostThreadEntry(void*) {
                      fromApm ? "apm" : "hid", rot, g_rotSetting >= 0 ? " (config)" : "");
                 lastMode = mode;
                 rotation = rot;
+                // Docked or undocked while running: the image to match (square handheld,
+                // 1920x1080 docked). Made again in place; at 720p if 1080p no longer fits
+                // (the square one left Ultrahand ~7 MB more, which it may have used).
+                u32 wantW = 0, wantH = 0;
+                imageSizeFor(rot, &wantW, &wantH);
+                if (g_surface.isReady() &&
+                    (wantW != g_surface.frameWidth() || wantH != g_surface.frameHeight())) {
+                    g_surface.shutdown();
+                    g_surface.setResolution(wantW, wantH);
+                    if (R_FAILED(g_surface.initialize(surfaceLog, nullptr))) {
+                        g_surface.setResolution(Vi2Surface::kWidth, Vi2Surface::kHeight);
+                        (void)g_surface.initialize(surfaceLog, nullptr);
+                    }
+                    logf("[vi2] image now %ux%u (%s)\n", g_surface.frameWidth(), g_surface.frameHeight(),
+                         g_surface.isReady() ? "ready" : "failed: retried every 500 ms");
+                    bufClean[0] = bufClean[1] = false;
+                    wasDisplaying = false;     // drawn whole again, and the route enabled after it
+                    s_layoutValid = false;
+                }
             }
         }
         if (g_surface.isReady()) {
@@ -1259,6 +1364,17 @@ void hostThreadEntry(void*) {
             g_surface.refreshScreen0(preferHome);
             nextScreen0Ms = tMs + 250;
         }
+        if (ovlVisible && !prevOvlVisible) {
+            const u64 s0 = g_surface.screen0Pid(), app = g_surface.activeAppPid();
+            logf("[vi2] shown over %s (screen0 -> pid %llu, application pid %llu)\n",
+                 s0 == 0 ? "nothing yet" : (s0 == app ? "the application" : "the Home Menu"),
+                 static_cast<unsigned long long>(s0), static_cast<unsigned long long>(app));
+            mutexLock(&g_stateLock);
+            statSubmitBase = g_submitCount;   // (the statistics count from the showing)
+            mutexUnlock(&g_stateLock);
+        }
+        if (!ovlVisible && prevOvlVisible)
+            logf("[vi2] hidden\n");
         prevOvlVisible = ovlVisible;
 
         // Input stays away from the game and the system after the overlay closes until
@@ -1320,6 +1436,7 @@ void hostThreadEntry(void*) {
                     if (fullClear)
                         std::memset(fb, 0, g_surface.bufferBytes());
                     drawBlit(fb, stridePx);
+                    const u64 drawEndNs = armTicksToNs(armGetSystemTick());
                     bufRect[bi]  = r;
                     bufClean[bi] = true;
                     bufRot[bi]   = rotation;
@@ -1330,17 +1447,29 @@ void hostThreadEntry(void*) {
                     if (!loggedPresent)
                         logf("[vi2] presenting first frame (surface %ux%u)\n",
                              g_surface.frameWidth(), g_surface.frameHeight());
+                    const u64 presentStartNs = armTicksToNs(armGetSystemTick());
                     const Result rc = g_surface.presentFrame(fullClear);
                     // Frames shown and the time each took here, every 10 s while shown
-                    statDrawNs += armTicksToNs(armGetSystemTick()) - drawStartNs;
+                    const u64 doneNs = armTicksToNs(armGetSystemTick());
+                    statDrawNs    += doneNs - drawStartNs;
+                    statScaleNs   += drawEndNs - drawStartNs;
+                    statPresentNs += doneNs - presentStartNs;
                     ++statFrames;
                     if (!statSinceMs) statSinceMs = tMs;
                     if (tMs - statSinceMs >= 10000) {
-                        logf("[vi2] %u frames in %llu ms (%.1f/s), %.1f ms each here, frame %ux%u -> %ux%u\n",
+                        mutexLock(&g_stateLock);
+                        const u32 submits = g_submitCount - statSubmitBase;
+                        statSubmitBase = g_submitCount;
+                        mutexUnlock(&g_stateLock);
+                        // presented: what reached the screen; drawn by the overlay: its own frame
+                        // rate (lower than presented: the overlay is the slow part; higher: frames
+                        // were dropped here)
+                        logf("[vi2] %u frames presented in %llu ms (%.1f/s), %.1f ms each here (scaling %.1f, present %.1f); %u drawn by the overlay; frame %ux%u -> %ux%u\n",
                              statFrames, static_cast<unsigned long long>(tMs - statSinceMs),
                              statFrames * 1000.0 / static_cast<double>(tMs - statSinceMs),
-                             statDrawNs / 1e6 / statFrames, g_frameW, g_frameH, r.x1 - r.x0, r.y1 - r.y0);
-                        statFrames = 0; statDrawNs = 0; statSinceMs = tMs;
+                             statDrawNs / 1e6 / statFrames, statScaleNs / 1e6 / statFrames,
+                             statPresentNs / 1e6 / statFrames, submits, g_frameW, g_frameH, r.x1 - r.x0, r.y1 - r.y0);
+                        statFrames = 0; statDrawNs = 0; statScaleNs = 0; statPresentNs = 0; statSinceMs = tMs;
                     }
                     if (!loggedPresent) {
                         loggedPresent = true;
@@ -1365,7 +1494,7 @@ void hostThreadEntry(void*) {
                     (void)g_surface.presentFrame();
                 }
                 bufClean[0] = bufClean[1] = false;   // (the next showing clears both again)
-                statFrames = 0; statDrawNs = 0; statSinceMs = 0;
+                statFrames = 0; statDrawNs = 0; statScaleNs = 0; statPresentNs = 0; statSinceMs = 0;
                 g_surface.setRouteEnabled(false);
                 wasDisplaying = false;
             }
@@ -1402,10 +1531,25 @@ void hostStart() {
         const u64 hiBytes = Vi2Surface::bufferBytesFor(1920, 1080);
         const bool fits = heap >= hiBytes + kKeepForUltrahand;
         const bool hiRes = (g_resSetting == 1080) || (g_resSetting < 0 && fits);
+        g_hiRes = hiRes;
         if (hiRes) g_surface.setResolution(1920, 1080);
         logf("[vi2] heap %llu KiB, 1080p buffers %llu KiB: %s (ounce_resolution %d)\n",
              static_cast<unsigned long long>(heap / 1024), static_cast<unsigned long long>(hiBytes / 1024),
              hiRes ? "1080p" : "720p", g_resSetting);
+        // Handheld, the plane is scanned out on the portrait panel's own axes: a 1920x1080
+        // image goes to its 1080 x 1920, the overlay's height drawn 2.7x over in 1920 columns
+        // that the panel then takes 1080 of. A 1080x1080 image gives that axis the panel's
+        // own 1080 (1.5 per overlay pixel, as docked) and leaves the other as it is: the
+        // same look (better, tried on the console) for 44% less to draw, and 7 MB of buffers
+        // less. config.ini [ultrahand] ounce_handheld_square = 0 turns it off. Docked (the
+        // TV's own landscape 1920x1080, nothing turned) at the start: 1920x1080.
+        // (Docking or undocking later makes the image again: the host thread's mode check.)
+        if (hiRes && g_squareSetting && g_rotSetting < 0 && detectHandheld() == 1) {
+            u32 w = 0, h = 0;
+            imageSizeFor(90, &w, &h);
+            g_surface.setResolution(w, h);
+            logf("[vi2] handheld: %ux%u image (ounce_handheld_square)\n", w, h);
+        }
     }
     ueventCreate(&g_frameTaken, true);
     g_hidOk = initOverlayHid();
@@ -1531,6 +1675,7 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
     if (g_layerPending)
         applyLayerPlace();   // the position this frame was drawn for
     ++g_frameSeq;
+    ++g_submitCount;
     mutexUnlock(&g_stateLock);
 }
 
@@ -1559,6 +1704,8 @@ void uhBackendSetVisible(bool visible) {
 void uhBackendSetLayerPos(int16_t x, int16_t y) {
     // Tesla positions layers in vi's 1920x1080 space; the surface is 1280x720.
     mutexLock(&g_stateLock);
+    if (tsl::cfg::LayerWidth != g_nextLayer.w || tsl::cfg::LayerHeight != g_nextLayer.h)
+        logf("[vi2] layer %ux%u at %d,%d (vi 1920x1080)\n", tsl::cfg::LayerWidth, tsl::cfg::LayerHeight, x, y);
     g_nextLayer = LayerPlace{ static_cast<s32>(x), static_cast<s32>(y),
                               tsl::cfg::LayerWidth, tsl::cfg::LayerHeight };
     if (!g_frameW) {   // nothing shown yet: at once
