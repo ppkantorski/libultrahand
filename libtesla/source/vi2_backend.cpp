@@ -261,18 +261,20 @@ void makeTaps(Taps& t, float p, float r, s32 len) {
         sum += w;
         ++k;
     }
-    bool inside = false;
+    // Drawn where its centre is on the frame (the layer's own bounds, as vi shows a layer),
+    // edge pixels repeated past it: a surface pixel at the frame's edge had part of its
+    // filter outside, taken as transparent, and the edge showed as a faint see-through line.
+    const bool inside = p >= -0.5f && p < static_cast<float>(len) - 0.5f;
     u32 total = 0, big = 0;
     for (u32 j = 0; j < k; ++j) {
         const u16 w = static_cast<u16>(wf[j] * 256.0f / sum + 0.5f);
         t.w[j]   = w;
-        t.idx[j] = (ix[j] >= 0 && ix[j] < len) ? static_cast<s16>(ix[j]) : static_cast<s16>(-1);
-        inside  |= t.idx[j] >= 0;
+        t.idx[j] = static_cast<s16>(ix[j] < 0 ? 0 : (ix[j] >= len ? len - 1 : ix[j]));
         total   += w;
         if (w > t.w[big]) big = j;
     }
     if (k) t.w[big] = static_cast<u16>(t.w[big] + 256u - total);   // exactly 256
-    t.n = inside ? static_cast<u8>(k) : 0;
+    t.n = (inside && k) ? static_cast<u8>(k) : 0;
 }
 
 // RGBA4444 (straight) -> RGBA8888 premultiplied, and 255/a for undoing it.
