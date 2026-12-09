@@ -44,13 +44,17 @@ extern "C" void __libnx_init_time(void);
 // The configured open combo (tesla.hpp; ZL+ZR+D-Down by default).
 namespace tsl::cfg {
 extern u64 launchCombo;
+extern u16 LayerWidth, LayerHeight;   // the layer's size in vi's 1920x1080 space
 }
 
 namespace {
 
 using ult::Vi2Surface;
 
-constexpr u32 kFbMaxW = 448;
+// Tesla's framebuffer: 448x720 for menus, larger for overlays that draw their own window
+// (UltraGB's players: 608x640, windows up to 800x720). The copies below are sized to the
+// frame in use.
+constexpr u32 kFbMaxW = 1280;
 constexpr u32 kFbMaxH = 720;
 
 //-----------------------------------------------------------------------------
@@ -139,11 +143,27 @@ void surfaceLog(void*, const char* line) {
 //-----------------------------------------------------------------------------
 
 Mutex g_stateLock{};
-u16   g_pixels[kFbMaxW * kFbMaxH];   // linear RGBA4444 copy of the last frame
-u32   g_pm[kFbMaxW * kFbMaxH];       // the host thread's copy, RGBA8888 premultiplied, laid
-                                     // out with the lines its first pass reads contiguous
+u16*   g_pixels    = nullptr;       // linear RGBA4444 copy of the last frame (under g_stateLock)
+size_t g_pixelsCap = 0;             // its size in pixels
+u32*   g_pm        = nullptr;       // the host thread's copy, RGBA8888 premultiplied, laid
+size_t g_pmCap     = 0;             // out with the lines its first pass reads contiguous
 u32   g_frameW = 0, g_frameH = 0;
-s32   g_layerX = 0, g_layerY = 0;    // 1280x720 coordinates
+s32   g_layerX = 0, g_layerY = 0;    // the layer's position, vi's 1920x1080 space (as Tesla sets it)
+u32   g_layerW = 0, g_layerH = 0;    // its size there (0: the frame's size x 1.5, Tesla's usual scale)
+// A move waits for the next frame, so the frame and its position change together (as vi
+// does with a layer moved before the frame's present): UltraGB's 3x player moves the layer
+// between the screen's top and bottom halves and its window inside the frame at once. Taken
+// on its own if no frame follows within kLayerMoveWaitMs.
+struct LayerPlace { s32 x, y; u32 w, h; };
+LayerPlace g_nextLayer{};
+bool  g_layerPending = false;
+u64   g_layerPendingMs = 0;
+constexpr u64 kLayerMoveWaitMs = 100;
+void applyLayerPlace() {   // (g_stateLock held)
+    g_layerX = g_nextLayer.x; g_layerY = g_nextLayer.y;
+    g_layerW = g_nextLayer.w; g_layerH = g_nextLayer.h;
+    g_layerPending = false;
+}
 bool  g_visible = false;
 u64   g_promptUntilMs = 0;           // a notification is shown (hidden overlay) until then
 bool  g_handheldNpad = false;        // Joy-Con attached to the console (handheld fallback)
@@ -188,10 +208,14 @@ void publishInput(u64 buttons, s32 lx, s32 ly, s32 rx, s32 ry, bool togglePresse
     g_input.lstick_y    = ly;
     g_input.rstick_x    = rx;
     g_input.rstick_y    = ry;
+    // The combo is Tesla's to act on (open, hide, or an overlay's own use of it, as UltraGB's
+    // players close with it): shown or hidden follows Tesla (uhBackendSetVisible). Opening,
+    // its buttons are held back until released, so they don't act in the overlay; pressed
+    // while it is shown, they go through, as on Switch 1.
     if (togglePressed) {
-        g_visible       = !g_visible;
         g_togglePending = true;
-        g_waitRelease   = true;
+        if (!g_visible)
+            g_waitRelease = true;
     } else if (buttons == 0 && !touching) {
         g_waitRelease = false;
     }
@@ -297,6 +321,8 @@ void buildAlphaLut(u32 a4) {
 
 // One output pixel from premultiplied channels and alpha (0..255), straight.
 inline uint32_t outPixel(u32 pr, u32 pg, u32 pb, u32 a) {
+    if (a == 255u)   // opaque (a player's picture, text): already straight
+        return pr | (pg << 8) | (pb << 16) | 0xFF000000u;
     const u32 inv = s_unpremul[a];
     u32 rr = (pr * inv + 0x8000u) >> 16;
     u32 gg = (pg * inv + 0x8000u) >> 16;
@@ -342,13 +368,14 @@ Taps     s_colTaps[2048], s_rowTaps[2048];   // colTaps: axis A, rowTaps: axis B
 BlitRect s_rect{};
 u32      s_lenA = 0, s_lenB = 0;             // frame length along A / B
 u32      s_aMin = 0, s_aEnd = 0;             // A positions the rectangle reads
-u16      s_line[kFbMaxH * 4 + 32];
+u16      s_lines[2][kFbMaxW * 4 + 32];   // one per drawing thread (see drawBlit)
 struct LayoutKey {
     u32 surfW, surfH, fw, fh;
     s32 lx, ly, rot;
+    u32 lw, lh;
     bool operator==(const LayoutKey& o) const {
         return surfW == o.surfW && surfH == o.surfH && fw == o.fw && fh == o.fh &&
-               lx == o.lx && ly == o.ly && rot == o.rot;
+               lx == o.lx && ly == o.ly && rot == o.rot && lw == o.lw && lh == o.lh;
     }
 };
 LayoutKey s_layout{};
@@ -365,8 +392,15 @@ BlitRect prepareBlit(u32 surfW, u32 surfH, int rot) {
     const bool turned = (rot != 0);
 
     mutexLock(&g_stateLock);
-    const LayoutKey key{ surfW, surfH, g_frameW, g_frameH, g_layerX, g_layerY, rot };
-    const u32 fw = g_frameW, fh = g_frameH;
+    const LayoutKey key{ surfW, surfH, g_frameW, g_frameH, g_layerX, g_layerY, rot, g_layerW, g_layerH };
+    u32 fw = g_frameW, fh = g_frameH;
+    if (fw && fh && static_cast<size_t>(fw) * fh > g_pmCap) {   // (host thread only: no one else reads it)
+        std::free(g_pm);
+        g_pmCap = 0;
+        g_pm = static_cast<u32*>(std::malloc(static_cast<size_t>(fw) * fh * sizeof(u32)));
+        if (g_pm) g_pmCap = static_cast<size_t>(fw) * fh;
+        else      fw = fh = 0;   // no memory for it: nothing drawn (logged by the caller's empty rect)
+    }
     if (fw && fh) {
         if (!turned) {   // lines = frame rows
             const u32 n = fw * fh;
@@ -394,24 +428,35 @@ BlitRect prepareBlit(u32 surfW, u32 surfH, int rot) {
         return s_rect;
 
     const s32 ifw = static_cast<s32>(fw), ifh = static_cast<s32>(fh);
-    const float lx = static_cast<float>(key.lx), ly = static_cast<float>(key.ly);
+    // The layer on the 1280x720 screen: Tesla places and sizes it in vi's 1920x1080 space
+    // (2/3 of that here), as on Switch 1; its frame fills it. Usually 1.5 vi pixels per
+    // frame pixel (one here); 1 in UltraGB's pixel-perfect windows (2/3 here).
+    const float lx = static_cast<float>(key.lx) * (2.0f / 3.0f);
+    const float ly = static_cast<float>(key.ly) * (2.0f / 3.0f);
+    const float kx = key.lw ? static_cast<float>(key.lw) * (2.0f / 3.0f) / static_cast<float>(fw) : 1.0f;
+    const float ky = key.lh ? static_cast<float>(key.lh) * (2.0f / 3.0f) / static_cast<float>(fh) : 1.0f;
     // Screen pixels per surface pixel along the screen's x and y.
     const float sx = kScreenW / static_cast<float>(turned ? surfH : surfW);
     const float sy = kScreenH / static_cast<float>(turned ? surfW : surfH);
+    // Frame position (pixel centres at whole numbers) of screen position s on each axis,
+    // and frame pixels per surface pixel (the filter's radius).
+    const auto fx = [&](float s) { return (s - lx) / kx - 0.5f; };
+    const auto fy = [&](float s) { return (s - ly) / ky - 0.5f; };
+    const float rx = sx / kx, ry = sy / ky;
 
     u32 cxFirst = surfW, cxEnd = 0, cyFirst = surfH, cyEnd = 0;
     for (u32 cx = 0; cx < surfW; ++cx) {
         const float c = static_cast<float>(cx) + 0.5f;
-        if (!turned)        makeTaps(s_colTaps[cx], c * sx - lx - 0.5f, sx, ifw);              // frame x
-        else if (rot == 90) makeTaps(s_colTaps[cx], c * sy - ly - 0.5f, sy, ifh);              // frame y
-        else                makeTaps(s_colTaps[cx], kScreenH - c * sy - ly - 0.5f, sy, ifh);   // frame y
+        if (!turned)        makeTaps(s_colTaps[cx], fx(c * sx), rx, ifw);              // frame x
+        else if (rot == 90) makeTaps(s_colTaps[cx], fy(c * sy), ry, ifh);              // frame y
+        else                makeTaps(s_colTaps[cx], fy(kScreenH - c * sy), ry, ifh);   // frame y
         if (s_colTaps[cx].n) { if (cx < cxFirst) cxFirst = cx; cxEnd = cx + 1u; }
     }
     for (u32 cy = 0; cy < surfH; ++cy) {
         const float c = static_cast<float>(cy) + 0.5f;
-        if (!turned)        makeTaps(s_rowTaps[cy], c * sy - ly - 0.5f, sy, ifh);              // frame y
-        else if (rot == 90) makeTaps(s_rowTaps[cy], kScreenW - c * sx - lx - 0.5f, sx, ifw);   // frame x
-        else                makeTaps(s_rowTaps[cy], c * sx - lx - 0.5f, sx, ifw);              // frame x
+        if (!turned)        makeTaps(s_rowTaps[cy], fy(c * sy), ry, ifh);              // frame y
+        else if (rot == 90) makeTaps(s_rowTaps[cy], fx(kScreenW - c * sx), rx, ifw);   // frame x
+        else                makeTaps(s_rowTaps[cy], fx(c * sx), rx, ifw);              // frame x
         if (s_rowTaps[cy].n) { if (cy < cyFirst) cyFirst = cy; cyEnd = cy + 1u; }
     }
     if (cxFirst >= cxEnd || cyFirst >= cyEnd)
@@ -436,7 +481,7 @@ BlitRect prepareBlit(u32 surfW, u32 surfH, int rot) {
 
 // First pass: s_line[a] = sum over the row's B taps of weight x line(b)[a], for a in
 // [s_aMin, s_aEnd), premultiplied channels x 256.
-void blendLines(const Taps& rt) {
+void blendLines(const Taps& rt, u16* s_line) {
     const u32 a0 = s_aMin, a1 = s_aEnd;
     bool first = true;
     for (u32 j = 0; j < rt.n; ++j) {
@@ -470,20 +515,20 @@ void blendLines(const Taps& rt) {
         std::memset(s_line + a0 * 4u, 0, (a1 - a0) * 4u * sizeof(u16));
 }
 
-// Draws the copied frame into dst over s_rect, every pixel of it (transparent ones as
-// 0), so nothing needs clearing there first.
-void drawBlit(uint32_t* dst, uint32_t strideP) {
+// Draws surface rows [y0, y1) of s_rect into dst, every pixel of them (transparent ones
+// as 0), so nothing needs clearing there first. line: this thread's s_lines entry.
+void drawRows(uint32_t* dst, uint32_t strideP, u32 y0, u32 y1, u16* s_line) {
     const BlitRect r = s_rect;
     if (r.x0 >= r.x1 || s_aMin >= s_aEnd)
         return;
-    for (u32 cy = r.y0; cy < r.y1; ++cy) {
+    for (u32 cy = y0; cy < y1; ++cy) {
         uint32_t* drow = dst + static_cast<size_t>(cy) * strideP;
         const Taps& rt = s_rowTaps[cy];
         if (!rt.n) {
             std::memset(drow + r.x0, 0, (r.x1 - r.x0) * sizeof(uint32_t));
             continue;
         }
-        blendLines(rt);
+        blendLines(rt, s_line);
         for (u32 cx = r.x0; cx < r.x1; ++cx) {
             const Taps& ct = s_colTaps[cx];
             uint32x4_t acc = vdupq_n_u32(0);
@@ -500,6 +545,83 @@ void drawBlit(uint32_t* dst, uint32_t strideP) {
             drow[cx] = outPixel(vget_lane_u16(px, 0), vget_lane_u16(px, 1), vget_lane_u16(px, 2), a);
         }
     }
+}
+
+// A second drawing thread, on another core than the host thread (and than Tesla's, which
+// draws the next frame meanwhile): a large frame (UltraGB's 3x player, its big windows)
+// is drawn half by each. Without one (no core for it), the host thread draws it all.
+Thread       g_blitThread{};
+bool         g_blitRunning = false;
+UEvent       g_blitGo, g_blitDone;
+std::atomic<bool> g_blitQuit{false};
+uint32_t*    g_blitDst = nullptr;
+uint32_t     g_blitStride = 0;
+u32          g_blitY0 = 0, g_blitY1 = 0;
+
+void blitThreadEntry(void*) {
+    while (true) {
+        (void)waitSingle(waiterForUEvent(&g_blitGo), UINT64_MAX);
+        if (g_blitQuit.load(std::memory_order_acquire))
+            break;
+        drawRows(g_blitDst, g_blitStride, g_blitY0, g_blitY1, s_lines[1]);
+        ueventSignal(&g_blitDone);
+    }
+}
+
+// A core other than the caller's and than avoid (0-3, as the process allows), else the
+// caller's.
+Result createOnOtherCore(Thread* t, ThreadFunc fn, size_t stack, int prio, s32* outCore, s32 avoid = -1) {
+    const s32 cur = static_cast<s32>(svcGetCurrentProcessorNumber());
+    const s32 candidates[4] = { (cur + 1) & 3, (cur + 2) & 3, (cur + 3) & 3, -2 };
+    Result rc = 1;
+    for (const s32 core : candidates) {
+        if (core == avoid) continue;
+        rc = threadCreate(t, fn, nullptr, nullptr, stack, prio, core);
+        if (R_SUCCEEDED(rc)) { if (outCore) *outCore = core; break; }
+    }
+    return rc;
+}
+
+void blitThreadStart(s32 hostCore) {
+    ueventCreate(&g_blitGo, true);
+    ueventCreate(&g_blitDone, true);
+    g_blitQuit.store(false, std::memory_order_release);
+    s32 core = -2;
+    if (R_SUCCEEDED(createOnOtherCore(&g_blitThread, blitThreadEntry, 0x2000, 0x2C, &core, hostCore))) {
+        if (R_SUCCEEDED(threadStart(&g_blitThread))) {
+            g_blitRunning = true;
+            logf("[vi2] drawing thread on core %d\n", core);
+        } else {
+            threadClose(&g_blitThread);
+        }
+    }
+}
+
+void blitThreadStop() {
+    if (!g_blitRunning)
+        return;
+    g_blitQuit.store(true, std::memory_order_release);
+    ueventSignal(&g_blitGo);
+    threadWaitForExit(&g_blitThread);
+    threadClose(&g_blitThread);
+    g_blitRunning = false;
+}
+
+// The whole of s_rect: split between the two drawing threads when it is large.
+void drawBlit(uint32_t* dst, uint32_t strideP) {
+    const BlitRect r = s_rect;
+    if (r.x0 >= r.x1 || r.y0 >= r.y1 || s_aMin >= s_aEnd)
+        return;
+    const u32 area = (r.x1 - r.x0) * (r.y1 - r.y0);
+    if (!g_blitRunning || area < 200000u) {
+        drawRows(dst, strideP, r.y0, r.y1, s_lines[0]);
+        return;
+    }
+    const u32 mid = r.y0 + (r.y1 - r.y0) / 2u;
+    g_blitDst = dst; g_blitStride = strideP; g_blitY0 = mid; g_blitY1 = r.y1;
+    ueventSignal(&g_blitGo);
+    drawRows(dst, strideP, r.y0, mid, s_lines[0]);
+    (void)waitSingle(waiterForUEvent(&g_blitDone), UINT64_MAX);
 }
 
 //-----------------------------------------------------------------------------
@@ -953,6 +1075,9 @@ void hostThreadEntry(void*) {
     u32  slotTimeouts        = 0;
     bool prevOvlVisible      = false;
     u32  presentedSeq        = 0;
+    u32  statFrames          = 0;      // (the 10 s frame statistics)
+    u64  statDrawNs          = 0;
+    u64  statSinceMs         = 0;
     int  presentedRot        = -1;
 
     while (!g_hostStop.load(std::memory_order_acquire)) {
@@ -1151,6 +1276,10 @@ void hostThreadEntry(void*) {
         if (g_surface.isReady()) {
             if (needDisplay) {
                 mutexLock(&g_stateLock);
+                if (g_layerPending && tMs - g_layerPendingMs >= kLayerMoveWaitMs) {
+                    applyLayerPlace();   // moved with no new frame
+                    ++g_frameSeq;
+                }
                 const u32 seq = g_frameSeq;
                 mutexUnlock(&g_stateLock);
                 // Only a changed frame is presented, and never sooner than kMinPresentGapMs
@@ -1183,6 +1312,7 @@ void hostThreadEntry(void*) {
                     // whole only when the frame moved (or the size or rotation changed) since
                     // this buffer was last drawn.
                     const u32 bi = g_surface.nextBufferIndex() & 1u;
+                    const u64 drawStartNs = armTicksToNs(armGetSystemTick());
                     const BlitRect r = prepareBlit(g_surface.frameWidth(), g_surface.frameHeight(), rotation);
                     const bool fullClear = !bufClean[bi] || !(bufRect[bi] == r) || bufRot[bi] != rotation;
                     if (fullClear)
@@ -1199,6 +1329,17 @@ void hostThreadEntry(void*) {
                         logf("[vi2] presenting first frame (surface %ux%u)\n",
                              g_surface.frameWidth(), g_surface.frameHeight());
                     const Result rc = g_surface.presentFrame(fullClear);
+                    // Frames shown and the time each took here, every 10 s while shown
+                    statDrawNs += armTicksToNs(armGetSystemTick()) - drawStartNs;
+                    ++statFrames;
+                    if (!statSinceMs) statSinceMs = tMs;
+                    if (tMs - statSinceMs >= 10000) {
+                        logf("[vi2] %u frames in %llu ms (%.1f/s), %.1f ms each here, frame %ux%u -> %ux%u\n",
+                             statFrames, static_cast<unsigned long long>(tMs - statSinceMs),
+                             statFrames * 1000.0 / static_cast<double>(tMs - statSinceMs),
+                             statDrawNs / 1e6 / statFrames, g_frameW, g_frameH, r.x1 - r.x0, r.y1 - r.y0);
+                        statFrames = 0; statDrawNs = 0; statSinceMs = tMs;
+                    }
                     if (!loggedPresent) {
                         loggedPresent = true;
                         logf("[vi2] first present rc=0x%08x frame=%ux%u at %d,%d, surface %ux%u rot %d\n", rc,
@@ -1222,6 +1363,7 @@ void hostThreadEntry(void*) {
                     (void)g_surface.presentFrame();
                 }
                 bufClean[0] = bufClean[1] = false;   // (the next showing clears both again)
+                statFrames = 0; statDrawNs = 0; statSinceMs = 0;
                 g_surface.setRouteEnabled(false);
                 wasDisplaying = false;
             }
@@ -1285,7 +1427,13 @@ void hostStart() {
     }
 
     g_hostStop.store(false, std::memory_order_release);
-    Result rc = threadCreate(&g_hostThread, hostThreadEntry, nullptr, nullptr, 0x4000, 0x2C, -2);
+    // Off the core Tesla (the overlay) draws on: the two took turns on one core before,
+    // and a large frame (UltraGB's 3x player) then slowed the overlay itself down.
+    s32 hostCore = -2;
+    Result rc = createOnOtherCore(&g_hostThread, hostThreadEntry, 0x4000, 0x2C, &hostCore);
+    if (R_SUCCEEDED(rc))
+        logf("[vi2] host thread on core %d\n", hostCore);
+    blitThreadStart(hostCore);
     if (R_SUCCEEDED(rc)) {
         rc = threadStart(&g_hostThread);
         if (R_SUCCEEDED(rc))
@@ -1308,6 +1456,7 @@ void hostStop() {
         threadWaitForExit(&g_hostThread);
         threadClose(&g_hostThread);
         g_hostRunning = false;
+        blitThreadStop();
         saveFront();   // for the next overlay process (this one ends with the close)
     }
     g_surface.shutdown();
@@ -1347,6 +1496,18 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
     const u32 owv = ((static_cast<u32>(width) / 2u) >> 4u) << 3u;
 
     mutexLock(&g_stateLock);
+    if (static_cast<size_t>(w) * h > g_pixelsCap) {   // a larger frame than before
+        std::free(g_pixels);
+        g_pixelsCap = 0;
+        g_pixels = static_cast<u16*>(std::malloc(static_cast<size_t>(w) * h * sizeof(u16)));
+        if (!g_pixels) {
+            g_frameW = g_frameH = 0;
+            mutexUnlock(&g_stateLock);
+            logf("[vi2] no memory for a %ux%u frame\n", w, h);
+            return;
+        }
+        g_pixelsCap = static_cast<size_t>(w) * h;
+    }
     for (u32 y = 0; y < h; ++y) {
         u16* dst = &g_pixels[y * w];
         const u32 yHi = ((((y & 127u) >> 4u) + ((y >> 7u) * owv)) << 9u) +
@@ -1365,6 +1526,8 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
     }
     g_frameW = w;
     g_frameH = h;
+    if (g_layerPending)
+        applyLayerPlace();   // the position this frame was drawn for
     ++g_frameSeq;
     mutexUnlock(&g_stateLock);
 }
@@ -1394,9 +1557,14 @@ void uhBackendSetVisible(bool visible) {
 void uhBackendSetLayerPos(int16_t x, int16_t y) {
     // Tesla positions layers in vi's 1920x1080 space; the surface is 1280x720.
     mutexLock(&g_stateLock);
-    g_layerX = static_cast<s32>(x) * 2 / 3;
-    g_layerY = static_cast<s32>(y) * 2 / 3;
-    ++g_frameSeq;
+    g_nextLayer = LayerPlace{ static_cast<s32>(x), static_cast<s32>(y),
+                              tsl::cfg::LayerWidth, tsl::cfg::LayerHeight };
+    if (!g_frameW) {   // nothing shown yet: at once
+        applyLayerPlace();
+    } else {
+        g_layerPending   = true;
+        g_layerPendingMs = armTicksToNs(armGetSystemTick()) / 1000000ULL;
+    }
     mutexUnlock(&g_stateLock);
 }
 
@@ -1405,7 +1573,10 @@ void uhBackendGetInput(UltrahandBackendInput* out) {
         return;
     mutexLock(&g_stateLock);
     *out = g_input;
-    if (!g_visible || g_waitRelease) {
+    // Buttons go to Tesla shown or hidden (an overlay's launch combo is checked while hidden,
+    // as on Switch 1; nothing acts on them in a hidden overlay), not while the open combo
+    // that showed it is still held.
+    if (g_waitRelease) {
         out->buttons  = 0;
         out->lstick_x = out->lstick_y = 0;
         out->rstick_x = out->rstick_y = 0;
@@ -1431,6 +1602,7 @@ void uhBackendLog(const char* msg) {
 
 void uhBackendSetNextOverlay(const char* path, const char* args) {
     // nx-ovlloader supports chainloading natively.
+    logf("[vi2] next: %s (%s)\n", path ? path : "?", args ? args : "");
     envSetNextLoad(path, args);
 }
 
@@ -1481,7 +1653,7 @@ int main(int argc, char* argv[]) {
         char when[32] = "?";
         if (t != static_cast<time_t>(-1) && localtime_r(&t, &tmv))
             std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &tmv);
-        logf("\n========== [vi2] ovlmenu start %s ==========\n", when);
+        logf("\n========== [vi2] overlay start %s ==========\n", when);
     }
     hostStart();
 

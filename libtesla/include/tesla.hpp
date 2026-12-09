@@ -19494,6 +19494,318 @@ namespace tsl {
                    static_cast<u64>(watchTime - mtimeSec) * 1000ULL > graceMs + 999;   // seconds: 1 s slack
         }
 
+        // Fires a launch: the overlay closes and the next one (set just before) loads.
+        [[gnu::noinline]] static void fireLaunchFrom(SharedThreadData* shData) {
+            pendingExitPackage.store(true, std::memory_order_release);
+            ult::launchingOverlay.store(true, std::memory_order_release);
+            tsl::Overlay::get()->close();
+            eventFire(&shData->comboEvent);
+            launchComboHasTriggered.store(true, std::memory_order_release);
+        }
+
+        // An overlay to launch: Ultrahand's "open" request (a package's command) or an overlay's
+        // own launch combo held now. Shared by both pollers (Switch 1's and the VI2 backend's).
+        // 1: launching (the poller returns); 2: skipped (the poller starts its next pass at
+        // once); 0: nothing.
+        [[gnu::noinline]] static int pollLaunchRequests(SharedThreadData* shData, u64 nowNs, u64 startNs) {
+            constexpr u64 FAST_SWAP_THRESHOLD_NS = 150'000'000ULL;
+        #if IS_LAUNCHER_DIRECTIVE
+                    if (ult::overlayLaunchRequested.load(std::memory_order_acquire) && !ult::runningInterpreter.load(std::memory_order_acquire) && ult::settingsInitialized.load(std::memory_order_acquire) && (nowNs - startNs) >= FAST_SWAP_THRESHOLD_NS) {
+                        std::string requestedPath, requestedArgs;
+                        
+                        // Get the request data safely
+                        {
+                            std::lock_guard<std::mutex> lock(ult::overlayLaunchMutex);
+                            requestedPath = ult::requestedOverlayPath;
+                            requestedArgs = ult::requestedOverlayArgs;
+                            ult::overlayLaunchRequested.store(false, std::memory_order_release);
+                        }
+                        
+                        if (!requestedPath.empty()) {
+
+                            const std::string overlayFileName = ult::getNameFromPath(requestedPath);
+                            
+                            // Set overlay state for ovlmenu.ovl
+        
+                            // OPTIMIZED: Batch INI file writes
+                            {
+                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, ult::IN_OVERLAY_STR, ult::TRUE_STR);
+                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, "to_packages", ult::TRUE_STR);
+                            }
+        
+                            // Reset navigation state variables (these control slide navigation)
+                            ult::allowSlide.store(false, std::memory_order_release);
+                            ult::unlockedSlide.store(false, std::memory_order_release);
+
+                            // Launch the overlay using the same mechanism as key combos
+                            tsl::setNextOverlay(requestedPath, requestedArgs+" --direct");
+                            fireLaunchFrom(shData);
+                            return 1;
+                        }
+                    }
+                    else
+        #endif
+                    if (shData->keysDown != 0 && ult::useLaunchCombos) {
+                        if (shData->keysHeld != tsl::cfg::launchCombo) {
+                            // Lookup both path and optional mode launch args
+                            const auto comboInfo = tsl::hlp::getEntryForKeyCombo(shData->keysHeld);
+                            const std::string& overlayPath = comboInfo.path;
+                            
+                    
+                    #if IS_LAUNCHER_DIRECTIVE
+                            if (!overlayPath.empty() && (shData->keysHeld) && !ult::runningInterpreter.load(std::memory_order_acquire) && ult::settingsInitialized.load(std::memory_order_acquire) && (nowNs - startNs) >= FAST_SWAP_THRESHOLD_NS) {
+                    #else
+                            if (!overlayPath.empty() && (shData->keysHeld) && (nowNs - startNs) >= FAST_SWAP_THRESHOLD_NS) {
+                    #endif
+
+                                const std::string& modeArg = comboInfo.launchArg;
+                                const std::string overlayFileName = ult::getNameFromPath(overlayPath);
+                    
+                                // Overlay file must actually exist before any support checks,
+                                // otherwise usingLNY2() (which returns false when fopen fails)
+                                // would misreport a missing overlay as AMS-incompatible.
+                                if (!ult::isFile(overlayPath)) {
+                                    if (tsl::notification) {
+                                        tsl::notification->showNow(ult::NOTIFY_HEADER+ult::OVERLAY_DOES_NOT_EXIST, 22);
+                                    }
+                                    return 2;
+                                }
+                    
+                                // Check HOS21 support before doing anything
+                                if (requiresLNY2 && !usingLNY2(overlayPath)) {
+                                    // Skip launch if not supported
+                                    const auto forceSupportStatus = ult::parseValueFromIniSection(
+                                        ult::OVERLAYS_INI_FILEPATH, overlayFileName, "force_support");
+                                    if (forceSupportStatus != ult::TRUE_STR) {
+                                        if (tsl::notification) {
+                                            tsl::notification->showNow(ult::NOTIFY_HEADER+ult::INCOMPATIBLE_WARNING, 22);
+                                        }
+                                        return 2;
+                                    }
+                                }
+
+                                // hideHidden check
+                                if (hideHidden) {
+                                    const auto hideStatus = ult::parseValueFromIniSection(
+                                        ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::HIDE_STR);
+                                    if (hideStatus == ult::TRUE_STR) {
+                                        shData->keysDownPending |= shData->keysDown;
+                                        return 2;
+                                    }
+                                }
+        
+                                #if IS_STATUS_MONITOR_DIRECTIVE
+                                isRendering = false;
+                                leventSignal(&renderingStopEvent);
+                                #endif
+
+                                // A launch-combo-driven overlay switch is about to happen (every
+                                // branch below ends in fireLaunch()). This always abandons any
+                                // pending Ultrahand "open" return context — only a plain back-out
+                                // (B) from a directly-opened overlay restores it; a combo switch
+                                // is treated like a normal, unrelated overlay launch.
+                                //
+                                // The original "open" launch (see the overlayLaunchRequested
+                                // consumption block above) also wrote IN_OVERLAY_STR/to_packages
+                                // into the config INI so a *plain* return would land on the
+                                // Packages tab as a fallback. Those two are a separate, older
+                                // mechanism from our own flag file, but they represent the same
+                                // "still expecting to come back to something" state, so they must
+                                // be disarmed together — otherwise a combo diversion to an
+                                // unrelated overlay leaves them stale, and whenever ovlmenu.ovl
+                                // next boots for any reason at all it force-lands on the Packages
+                                // tab. Any of case 1 / case 2 / the self-return branch below that
+                                // legitimately wants ovlmenu.ovl as its target re-sets these to
+                                // TRUE itself, later in this same block, so clearing here first is
+                                // safe and doesn't fight a genuine combo-return-to-ovlmenu.
+                                if (ult::isFile(ult::OPEN_RETURN_CONTEXT_FILEPATH))
+                                    ult::deleteFileOrDirectory(ult::OPEN_RETURN_CONTEXT_FILEPATH);
+                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
+                                    ult::ULTRAHAND_PROJECT_NAME, ult::IN_OVERLAY_STR, ult::FALSE_STR);
+                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
+                                    ult::ULTRAHAND_PROJECT_NAME, "to_packages", ult::FALSE_STR);
+                    
+                                // Exited (waiting on a notification): the same combo launches it again
+                                const bool comboReturns = !exitWaitingOnNotification.load(std::memory_order_acquire);
+                    #if !IS_LAUNCHER_DIRECTIVE
+                                if (comboReturns && lastOverlayFilename == overlayFileName && lastOverlayMode == modeArg) {
+                                    // Opt-in: return to the overlay's OWN main menu instead of
+                                    // ovlmenu. Relaunch this same overlay with no mode arg (so it
+                                    // boots its default/menu Gui) and --lastSelectedItem <label>
+                                    // so the cursor lands on the row for the mode we were just in.
+                                    // The label is mapped from modeArg via this overlay's
+                                    // mode_args/mode_labels lists in overlays.ini.
+                                    if (comboReturnToSelfMenu.load(std::memory_order_acquire)) {
+                                        std::string selfLabel;
+                                        {
+                                            const std::string argsList = ult::parseValueFromIniSection(
+                                                ult::OVERLAYS_INI_FILEPATH, overlayFileName, "mode_args");
+                                            const std::string labelsList = ult::parseValueFromIniSection(
+                                                ult::OVERLAYS_INI_FILEPATH, overlayFileName, "mode_labels");
+                                            const auto args   = ult::splitIniList(argsList);
+                                            const auto labels = ult::splitIniList(labelsList);
+                                            for (size_t i = 0; i < args.size() && i < labels.size(); ++i) {
+                                                if (args[i] == modeArg) { selfLabel = labels[i]; break; }
+                                            }
+                                        }
+                                        // Relaunch ourselves exactly like a fresh (non-ovlmenu) combo
+                                        // launch: no IN_OVERLAY write here (the normal launch path only
+                                        // sets that for ovlmenu.ovl), so no stale flag is left behind.
+                                        std::string selfArgs = "--direct";
+                                        if (!selfLabel.empty()) {
+                                            // Quote multi-word labels (e.g. "FPS Counter") so the arg
+                                            // parser treats them as one token, matching how the in-mode
+                                            // handleInput exits emit --lastSelectedItem.
+                                            if (selfLabel.find(' ') != std::string::npos)
+                                                selfArgs += " --lastSelectedItem '" + selfLabel + "'";
+                                            else
+                                                selfArgs += " --lastSelectedItem " + selfLabel;
+                                        }
+                                        tsl::setNextOverlay(overlayPath, selfArgs);
+                                        fireLaunchFrom(shData);
+                                        return 1;
+                                    }
+                                    ult::setIniFileValue(
+                                        ult::ULTRAHAND_CONFIG_INI_PATH,
+                                        ult::ULTRAHAND_PROJECT_NAME,
+                                        ult::IN_OVERLAY_STR,
+                                        ult::TRUE_STR
+                                    );
+                                    // If this overlay is hidden, always route the returning
+                                    // ovlmenu to the hidden page — hidden overlays are never
+                                    // visible on the normal page so the hidden page is always
+                                    // the correct destination regardless of launch origin.
+                                    {
+                                        const auto hideStatus = ult::parseValueFromIniSection(
+                                            ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::HIDE_STR);
+                                        if (hideStatus == ult::TRUE_STR) {
+                                            ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
+                                                ult::ULTRAHAND_PROJECT_NAME,
+                                                ult::IN_HIDDEN_OVERLAY_STR, ult::TRUE_STR);
+                                        }
+                                    }
+                                    tsl::setNextOverlay(returnOverlayPath,
+                                        "--direct --comboReturn --comboReturnFrom " + overlayFileName);
+                                    fireLaunchFrom(shData);
+                                    return 1;
+                                }
+                    #else
+                                // Case 1 — overlay/mode match (quick-launch, status-monitor, etc.)
+                                if (comboReturns && lastOverlayFilename == overlayFileName && lastOverlayMode == modeArg) {
+                                    ult::setIniFileValue(
+                                        ult::ULTRAHAND_CONFIG_INI_PATH,
+                                        ult::ULTRAHAND_PROJECT_NAME,
+                                        ult::IN_OVERLAY_STR,
+                                        ult::TRUE_STR
+                                    );
+                                    // If this overlay is hidden, route the returning ovlmenu to
+                                    // the hidden page — set only here (combo-return path), never
+                                    // on fresh launch, so a plain exit never leaves the flag dirty.
+                                    {
+                                        const auto hideStatus = ult::parseValueFromIniSection(
+                                            ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::HIDE_STR);
+                                        if (hideStatus == ult::TRUE_STR) {
+                                            ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
+                                                ult::ULTRAHAND_PROJECT_NAME,
+                                                ult::IN_HIDDEN_OVERLAY_STR, ult::TRUE_STR);
+                                        }
+                                    }
+                                    // Build return args. When this overlay was launched in
+                                    // --package mode (e.g. "ovlmenu.ovl --package My Pkg"),
+                                    // the new ovlmenu process must also know which package to
+                                    // return to — append --comboReturnPackage so main() sets
+                                    // to_packages=true and comboReturnPackageName correctly.
+                                    std::string case1Args = "--direct --comboReturn --comboReturnFrom " + overlayFileName;
+                                    {
+                                        static const std::string pkgPfx1 = "--package ";
+                                        if (modeArg.rfind(pkgPfx1, 0) == 0) {
+                                            case1Args += " --comboReturnPackage " + modeArg.substr(pkgPfx1.size());
+                                        }
+                                    }
+                                    tsl::setNextOverlay(returnOverlayPath, case1Args);
+                                    fireLaunchFrom(shData);
+                                    return 1;
+                                }
+                                // Case 2 — UI-navigated package match.
+                                // Do NOT guard on lastOverlayFilename == overlayFileName: it is
+                                // cleared to "" during the overlays-page build so that check
+                                // always fails inside IS_LAUNCHER.
+                                {
+                                    static const std::string pkgPrefix = "--package ";
+                                    if (comboReturns && !modeArg.empty() && modeArg.rfind(pkgPrefix, 0) == 0) {
+                                        const std::string comboPackagePath = modeArg.substr(pkgPrefix.size());
+                                        // lastOpenPackagePath always ends with '/' (e.g. "sdmc:/…/FolderName/").
+                                        // getNameFromPath returns "" for trailing-slash paths, so strip it first.
+                                        const std::string strippedPkg = (!lastOpenPackagePath.empty() && lastOpenPackagePath.back() == '/')
+                                            ? lastOpenPackagePath.substr(0, lastOpenPackagePath.size() - 1)
+                                            : lastOpenPackagePath;
+                                        if (!strippedPkg.empty() &&
+                                            ult::getNameFromPath(strippedPkg) == comboPackagePath) {
+
+                                            ult::setIniFileValue(
+                                                ult::ULTRAHAND_CONFIG_INI_PATH,
+                                                ult::ULTRAHAND_PROJECT_NAME,
+                                                ult::IN_OVERLAY_STR,
+                                                ult::TRUE_STR
+                                            );
+                                            // If the package was on the hidden page, preserve that
+                                            // so the new ovlmenu boots into hidden-packages mode.
+                                            if (ult::inHiddenMode.load(std::memory_order_acquire)) {
+                                                ult::setIniFileValue(
+                                                    ult::ULTRAHAND_CONFIG_INI_PATH,
+                                                    ult::ULTRAHAND_PROJECT_NAME,
+                                                    ult::IN_HIDDEN_PACKAGE_STR,
+                                                    ult::TRUE_STR
+                                                );
+                                            }
+                                            // Pass the folder name via argv; main() writes
+                                            // to_packages=true and sets comboReturnPackageName.
+                                            tsl::setNextOverlay(returnOverlayPath,
+                                                "--direct --comboReturn --comboReturnPackage " + comboPackagePath);
+                                            fireLaunchFrom(shData);
+                                            return 1;
+                                        }
+                                    }
+                                }
+                    #endif
+                                
+                                // Compose launch args
+                                std::string finalArgs;
+                                if (!modeArg.empty()) {
+                                    finalArgs = modeArg;
+                                } else {
+                                    // Only check overlay-specific launch args for non-ovlmenu entries
+                                    if (overlayFileName.compare("ovlmenu.ovl") != 0) {
+                                        // OPTIMIZED: Single INI read for both values
+                                        const std::string useArgs = ult::parseValueFromIniSection(ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::USE_LAUNCH_ARGS_STR);
+                                        const std::string launchArgs = ult::parseValueFromIniSection(ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::LAUNCH_ARGS_STR);
+                                        
+                                        if (useArgs == ult::TRUE_STR) {
+                                            finalArgs = launchArgs;
+                                            ult::removeQuotes(finalArgs);
+                                        }
+                                    }
+                                }
+                                if (finalArgs.empty()) {
+                                    finalArgs = "--direct";
+                                } else {
+                                    finalArgs += " --direct";
+                                }
+        
+                                if (overlayFileName.compare("ovlmenu.ovl") == 0) {
+                                    finalArgs += " --comboReturn";
+                                    ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, ult::IN_OVERLAY_STR, ult::TRUE_STR);
+                                }
+
+                                tsl::setNextOverlay(overlayPath, finalArgs);
+                                fireLaunchFrom(shData);
+                                return 1;
+                            }
+                        }
+                    }
+            return 0;
+        }
+
         /**
          * @brief Background event polling loop thread
          *
@@ -19512,7 +19824,9 @@ namespace tsl {
                 else
                     uhBackendLog("[ultrahand] audio: ready\n");
             }
+            tsl::hlp::loadEntryKeyCombos();   // the overlays' and packages' launch combos (overlays.ini, packages.ini)
             u64 prevButtons = 0;
+            const u64 startNs = ult::nowNs();   // (launch combos wait 150 ms after the start, as on Switch 1)
             while (shData->running.load(std::memory_order_acquire)) {
                 UltrahandBackendInput bi{};
                 uhBackendGetInput(&bi);
@@ -19568,11 +19882,22 @@ namespace tsl {
                     tsl::Overlay::get()->hide();
                     shData->overlayOpen = false;
                 }
+                // The open combo, as the Switch 1 poller: shown, it hides (unless the overlay
+                // keeps it for itself: disableHiding, its handleInput gets the combo); hidden, it opens.
                 if (bi.toggle_requested) {
-                    if (!shData->overlayOpen)
+                    markFeedbackSource(false);
+                    if (shData->overlayOpen) {
+                        if (!disableHiding) {
+                            tsl::Overlay::get()->hide();
+                            shData->overlayOpen = false;
+                        }
+                    } else {
                         reopenRequested.store(true, std::memory_order_release);
-                    eventFire(&shData->comboEvent);
-                    mainComboHasTriggered.store(true, std::memory_order_release);
+                        eventFire(&shData->comboEvent);
+                        mainComboHasTriggered.store(true, std::memory_order_release);
+                    }
+                } else if (pollLaunchRequests(shData, ult::nowNs(), startNs) == 1) {
+                    return;   // an overlay's launch combo, or a package's "open": launching it
                 }
                 // As the Switch 1 poller (20 ms): the stop event ends the wait at once on exit.
                 waitSingle(waiterForUEvent(&eventPollerStopEvent), 16'000'000ULL);
@@ -19596,13 +19921,6 @@ namespace tsl {
             const u64 notifWatchTick = armGetSystemTick();
             const time_t notifWatchTime = time(nullptr);
 
-            const auto fireLaunch = [&]() __attribute__((noinline)) {
-                pendingExitPackage.store(true, std::memory_order_release);
-                ult::launchingOverlay.store(true, std::memory_order_release);
-                tsl::Overlay::get()->close();
-                eventFire(&shData->comboEvent);
-                launchComboHasTriggered.store(true, std::memory_order_release);
-            };
             
             // To prevent focus glitchout, close the overlay immediately when the home button gets pressed
             Event homeButtonPressEvent = {};
@@ -19682,7 +20000,6 @@ namespace tsl {
             constexpr int SWIPE_RIGHT_BOUND = 16;  // 16 + 80
             constexpr int SWIPE_LEFT_BOUND = (1280 - 16);
             constexpr u64 TOUCH_THRESHOLD_NS = 150'000'000ULL; // 150ms in nanoseconds
-            constexpr u64 FAST_SWAP_THRESHOLD_NS = 150'000'000ULL;
         
             // Global underscan monitoring - run at most once every 300ms
             auto lastUnderscanPixels = std::make_pair(0, 0);
@@ -20311,298 +20628,11 @@ namespace tsl {
                         mainComboHasTriggered.store(true, std::memory_order_release);
                         ult::updateMenuCombos = false;
                     }
-                    else if (ult::overlayLaunchRequested.load(std::memory_order_acquire) && !ult::runningInterpreter.load(std::memory_order_acquire) && ult::settingsInitialized.load(std::memory_order_acquire) && (nowNs - startNs) >= FAST_SWAP_THRESHOLD_NS) {
-                        std::string requestedPath, requestedArgs;
-                        
-                        // Get the request data safely
-                        {
-                            std::lock_guard<std::mutex> lock(ult::overlayLaunchMutex);
-                            requestedPath = ult::requestedOverlayPath;
-                            requestedArgs = ult::requestedOverlayArgs;
-                            ult::overlayLaunchRequested.store(false, std::memory_order_release);
-                        }
-                        
-                        if (!requestedPath.empty()) {
-
-                            const std::string overlayFileName = ult::getNameFromPath(requestedPath);
-                            
-                            // Set overlay state for ovlmenu.ovl
-        
-                            // OPTIMIZED: Batch INI file writes
-                            {
-                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, ult::IN_OVERLAY_STR, ult::TRUE_STR);
-                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, "to_packages", ult::TRUE_STR);
-                            }
-        
-                            // Reset navigation state variables (these control slide navigation)
-                            ult::allowSlide.store(false, std::memory_order_release);
-                            ult::unlockedSlide.store(false, std::memory_order_release);
-
-                            // Launch the overlay using the same mechanism as key combos
-                            tsl::setNextOverlay(requestedPath, requestedArgs+" --direct");
-                            fireLaunch();
-                            return;
-                        }
-                    }
                 #endif
-                    // Check overlay key combos (only when overlay is not open, keys are pressed, and not conflicting with main combos)
-                    else if (shData->keysDown != 0 && ult::useLaunchCombos) {
-                        if (shData->keysHeld != tsl::cfg::launchCombo) {
-                            // Lookup both path and optional mode launch args
-                            const auto comboInfo = tsl::hlp::getEntryForKeyCombo(shData->keysHeld);
-                            const std::string& overlayPath = comboInfo.path;
-                            
-                    
-                    #if IS_LAUNCHER_DIRECTIVE
-                            if (!overlayPath.empty() && (shData->keysHeld) && !ult::runningInterpreter.load(std::memory_order_acquire) && ult::settingsInitialized.load(std::memory_order_acquire) && (armTicksToNs(nowTick) - startNs) >= FAST_SWAP_THRESHOLD_NS) {
-                    #else
-                            if (!overlayPath.empty() && (shData->keysHeld) && (nowNs - startNs) >= FAST_SWAP_THRESHOLD_NS) {
-                    #endif
-
-                                const std::string& modeArg = comboInfo.launchArg;
-                                const std::string overlayFileName = ult::getNameFromPath(overlayPath);
-                    
-                                // Overlay file must actually exist before any support checks,
-                                // otherwise usingLNY2() (which returns false when fopen fails)
-                                // would misreport a missing overlay as AMS-incompatible.
-                                if (!ult::isFile(overlayPath)) {
-                                    if (tsl::notification) {
-                                        tsl::notification->showNow(ult::NOTIFY_HEADER+ult::OVERLAY_DOES_NOT_EXIST, 22);
-                                    }
-                                    continue;
-                                }
-                    
-                                // Check HOS21 support before doing anything
-                                if (requiresLNY2 && !usingLNY2(overlayPath)) {
-                                    // Skip launch if not supported
-                                    const auto forceSupportStatus = ult::parseValueFromIniSection(
-                                        ult::OVERLAYS_INI_FILEPATH, overlayFileName, "force_support");
-                                    if (forceSupportStatus != ult::TRUE_STR) {
-                                        if (tsl::notification) {
-                                            tsl::notification->showNow(ult::NOTIFY_HEADER+ult::INCOMPATIBLE_WARNING, 22);
-                                        }
-                                        continue;
-                                    }
-                                }
-
-                                // hideHidden check
-                                if (hideHidden) {
-                                    const auto hideStatus = ult::parseValueFromIniSection(
-                                        ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::HIDE_STR);
-                                    if (hideStatus == ult::TRUE_STR) {
-                                        shData->keysDownPending |= shData->keysDown;
-                                        continue;
-                                    }
-                                }
-        
-                                #if IS_STATUS_MONITOR_DIRECTIVE
-                                isRendering = false;
-                                leventSignal(&renderingStopEvent);
-                                #endif
-
-                                // A launch-combo-driven overlay switch is about to happen (every
-                                // branch below ends in fireLaunch()). This always abandons any
-                                // pending Ultrahand "open" return context — only a plain back-out
-                                // (B) from a directly-opened overlay restores it; a combo switch
-                                // is treated like a normal, unrelated overlay launch.
-                                //
-                                // The original "open" launch (see the overlayLaunchRequested
-                                // consumption block above) also wrote IN_OVERLAY_STR/to_packages
-                                // into the config INI so a *plain* return would land on the
-                                // Packages tab as a fallback. Those two are a separate, older
-                                // mechanism from our own flag file, but they represent the same
-                                // "still expecting to come back to something" state, so they must
-                                // be disarmed together — otherwise a combo diversion to an
-                                // unrelated overlay leaves them stale, and whenever ovlmenu.ovl
-                                // next boots for any reason at all it force-lands on the Packages
-                                // tab. Any of case 1 / case 2 / the self-return branch below that
-                                // legitimately wants ovlmenu.ovl as its target re-sets these to
-                                // TRUE itself, later in this same block, so clearing here first is
-                                // safe and doesn't fight a genuine combo-return-to-ovlmenu.
-                                if (ult::isFile(ult::OPEN_RETURN_CONTEXT_FILEPATH))
-                                    ult::deleteFileOrDirectory(ult::OPEN_RETURN_CONTEXT_FILEPATH);
-                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
-                                    ult::ULTRAHAND_PROJECT_NAME, ult::IN_OVERLAY_STR, ult::FALSE_STR);
-                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
-                                    ult::ULTRAHAND_PROJECT_NAME, "to_packages", ult::FALSE_STR);
-                    
-                                // Exited (waiting on a notification): the same combo launches it again
-                                const bool comboReturns = !exitWaitingOnNotification.load(std::memory_order_acquire);
-                    #if !IS_LAUNCHER_DIRECTIVE
-                                if (comboReturns && lastOverlayFilename == overlayFileName && lastOverlayMode == modeArg) {
-                                    // Opt-in: return to the overlay's OWN main menu instead of
-                                    // ovlmenu. Relaunch this same overlay with no mode arg (so it
-                                    // boots its default/menu Gui) and --lastSelectedItem <label>
-                                    // so the cursor lands on the row for the mode we were just in.
-                                    // The label is mapped from modeArg via this overlay's
-                                    // mode_args/mode_labels lists in overlays.ini.
-                                    if (comboReturnToSelfMenu.load(std::memory_order_acquire)) {
-                                        std::string selfLabel;
-                                        {
-                                            const std::string argsList = ult::parseValueFromIniSection(
-                                                ult::OVERLAYS_INI_FILEPATH, overlayFileName, "mode_args");
-                                            const std::string labelsList = ult::parseValueFromIniSection(
-                                                ult::OVERLAYS_INI_FILEPATH, overlayFileName, "mode_labels");
-                                            const auto args   = ult::splitIniList(argsList);
-                                            const auto labels = ult::splitIniList(labelsList);
-                                            for (size_t i = 0; i < args.size() && i < labels.size(); ++i) {
-                                                if (args[i] == modeArg) { selfLabel = labels[i]; break; }
-                                            }
-                                        }
-                                        // Relaunch ourselves exactly like a fresh (non-ovlmenu) combo
-                                        // launch: no IN_OVERLAY write here (the normal launch path only
-                                        // sets that for ovlmenu.ovl), so no stale flag is left behind.
-                                        std::string selfArgs = "--direct";
-                                        if (!selfLabel.empty()) {
-                                            // Quote multi-word labels (e.g. "FPS Counter") so the arg
-                                            // parser treats them as one token, matching how the in-mode
-                                            // handleInput exits emit --lastSelectedItem.
-                                            if (selfLabel.find(' ') != std::string::npos)
-                                                selfArgs += " --lastSelectedItem '" + selfLabel + "'";
-                                            else
-                                                selfArgs += " --lastSelectedItem " + selfLabel;
-                                        }
-                                        tsl::setNextOverlay(overlayPath, selfArgs);
-                                        fireLaunch();
-                                        return;
-                                    }
-                                    ult::setIniFileValue(
-                                        ult::ULTRAHAND_CONFIG_INI_PATH,
-                                        ult::ULTRAHAND_PROJECT_NAME,
-                                        ult::IN_OVERLAY_STR,
-                                        ult::TRUE_STR
-                                    );
-                                    // If this overlay is hidden, always route the returning
-                                    // ovlmenu to the hidden page — hidden overlays are never
-                                    // visible on the normal page so the hidden page is always
-                                    // the correct destination regardless of launch origin.
-                                    {
-                                        const auto hideStatus = ult::parseValueFromIniSection(
-                                            ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::HIDE_STR);
-                                        if (hideStatus == ult::TRUE_STR) {
-                                            ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
-                                                ult::ULTRAHAND_PROJECT_NAME,
-                                                ult::IN_HIDDEN_OVERLAY_STR, ult::TRUE_STR);
-                                        }
-                                    }
-                                    tsl::setNextOverlay(returnOverlayPath,
-                                        "--direct --comboReturn --comboReturnFrom " + overlayFileName);
-                                    fireLaunch();
-                                    return;
-                                }
-                    #else
-                                // Case 1 — overlay/mode match (quick-launch, status-monitor, etc.)
-                                if (comboReturns && lastOverlayFilename == overlayFileName && lastOverlayMode == modeArg) {
-                                    ult::setIniFileValue(
-                                        ult::ULTRAHAND_CONFIG_INI_PATH,
-                                        ult::ULTRAHAND_PROJECT_NAME,
-                                        ult::IN_OVERLAY_STR,
-                                        ult::TRUE_STR
-                                    );
-                                    // If this overlay is hidden, route the returning ovlmenu to
-                                    // the hidden page — set only here (combo-return path), never
-                                    // on fresh launch, so a plain exit never leaves the flag dirty.
-                                    {
-                                        const auto hideStatus = ult::parseValueFromIniSection(
-                                            ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::HIDE_STR);
-                                        if (hideStatus == ult::TRUE_STR) {
-                                            ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
-                                                ult::ULTRAHAND_PROJECT_NAME,
-                                                ult::IN_HIDDEN_OVERLAY_STR, ult::TRUE_STR);
-                                        }
-                                    }
-                                    // Build return args. When this overlay was launched in
-                                    // --package mode (e.g. "ovlmenu.ovl --package My Pkg"),
-                                    // the new ovlmenu process must also know which package to
-                                    // return to — append --comboReturnPackage so main() sets
-                                    // to_packages=true and comboReturnPackageName correctly.
-                                    std::string case1Args = "--direct --comboReturn --comboReturnFrom " + overlayFileName;
-                                    {
-                                        static const std::string pkgPfx1 = "--package ";
-                                        if (modeArg.rfind(pkgPfx1, 0) == 0) {
-                                            case1Args += " --comboReturnPackage " + modeArg.substr(pkgPfx1.size());
-                                        }
-                                    }
-                                    tsl::setNextOverlay(returnOverlayPath, case1Args);
-                                    fireLaunch();
-                                    return;
-                                }
-                                // Case 2 — UI-navigated package match.
-                                // Do NOT guard on lastOverlayFilename == overlayFileName: it is
-                                // cleared to "" during the overlays-page build so that check
-                                // always fails inside IS_LAUNCHER.
-                                {
-                                    static const std::string pkgPrefix = "--package ";
-                                    if (comboReturns && !modeArg.empty() && modeArg.rfind(pkgPrefix, 0) == 0) {
-                                        const std::string comboPackagePath = modeArg.substr(pkgPrefix.size());
-                                        // lastOpenPackagePath always ends with '/' (e.g. "sdmc:/…/FolderName/").
-                                        // getNameFromPath returns "" for trailing-slash paths, so strip it first.
-                                        const std::string strippedPkg = (!lastOpenPackagePath.empty() && lastOpenPackagePath.back() == '/')
-                                            ? lastOpenPackagePath.substr(0, lastOpenPackagePath.size() - 1)
-                                            : lastOpenPackagePath;
-                                        if (!strippedPkg.empty() &&
-                                            ult::getNameFromPath(strippedPkg) == comboPackagePath) {
-
-                                            ult::setIniFileValue(
-                                                ult::ULTRAHAND_CONFIG_INI_PATH,
-                                                ult::ULTRAHAND_PROJECT_NAME,
-                                                ult::IN_OVERLAY_STR,
-                                                ult::TRUE_STR
-                                            );
-                                            // If the package was on the hidden page, preserve that
-                                            // so the new ovlmenu boots into hidden-packages mode.
-                                            if (ult::inHiddenMode.load(std::memory_order_acquire)) {
-                                                ult::setIniFileValue(
-                                                    ult::ULTRAHAND_CONFIG_INI_PATH,
-                                                    ult::ULTRAHAND_PROJECT_NAME,
-                                                    ult::IN_HIDDEN_PACKAGE_STR,
-                                                    ult::TRUE_STR
-                                                );
-                                            }
-                                            // Pass the folder name via argv; main() writes
-                                            // to_packages=true and sets comboReturnPackageName.
-                                            tsl::setNextOverlay(returnOverlayPath,
-                                                "--direct --comboReturn --comboReturnPackage " + comboPackagePath);
-                                            fireLaunch();
-                                            return;
-                                        }
-                                    }
-                                }
-                    #endif
-                                
-                                // Compose launch args
-                                std::string finalArgs;
-                                if (!modeArg.empty()) {
-                                    finalArgs = modeArg;
-                                } else {
-                                    // Only check overlay-specific launch args for non-ovlmenu entries
-                                    if (overlayFileName.compare("ovlmenu.ovl") != 0) {
-                                        // OPTIMIZED: Single INI read for both values
-                                        const std::string useArgs = ult::parseValueFromIniSection(ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::USE_LAUNCH_ARGS_STR);
-                                        const std::string launchArgs = ult::parseValueFromIniSection(ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::LAUNCH_ARGS_STR);
-                                        
-                                        if (useArgs == ult::TRUE_STR) {
-                                            finalArgs = launchArgs;
-                                            ult::removeQuotes(finalArgs);
-                                        }
-                                    }
-                                }
-                                if (finalArgs.empty()) {
-                                    finalArgs = "--direct";
-                                } else {
-                                    finalArgs += " --direct";
-                                }
-        
-                                if (overlayFileName.compare("ovlmenu.ovl") == 0) {
-                                    finalArgs += " --comboReturn";
-                                    ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, ult::IN_OVERLAY_STR, ult::TRUE_STR);
-                                }
-
-                                tsl::setNextOverlay(overlayPath, finalArgs);
-                                fireLaunch();
-                                return;
-                            }
-                        }
+                    else {
+                        const int launch = pollLaunchRequests(shData, nowNs, startNs);
+                        if (launch == 1) return;
+                        if (launch == 2) continue;
                     }
                 //#endif
                     
@@ -22020,6 +22050,17 @@ extern "C" {
         plExit();
         tsl::gfx::FontManager::cleanup();
     }
+
+    // The overlay's main(), renamed below: the VI2 backend owns the process's main()
+    // (vi2_backend.cpp) and calls this one between its own start and stop.
+    int uhOunceOverlayMain(int argc, char* argv[]);
+
+    int ultrahandOunceMain(int argc, char* argv[]) {
+        uhOunceInitServices();
+        const int rc = uhOunceOverlayMain(argc, argv);
+        uhOunceExitServices();
+        return rc;
+    }
 #else
     u32 __nx_applet_type = AppletType_None;
     u32 __nx_fs_num_sessions = 1;
@@ -22103,6 +22144,12 @@ extern "C" {
     }
 #endif
 }
+
+#ifdef ULTRAHAND_OUNCE_BACKEND
+// An overlay's main() as on Switch 1, unchanged: it becomes uhOunceOverlayMain (declared
+// extern "C" above, which its definition keeps), run by ultrahandOunceMain.
+#define main uhOunceOverlayMain
+#endif
 
 //#pragma GCC diagnostic pop
 #endif

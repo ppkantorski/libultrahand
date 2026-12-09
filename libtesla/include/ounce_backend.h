@@ -46,7 +46,7 @@ bool uhBackendHidReady(void);
 void uhBackendLog(const char* msg);
 void uhBackendSetNextOverlay(const char* path, const char* args);
 
-/// Entry point exported by libultrahand_ounce.a.
+/// The overlay's entry (tesla.hpp, TESLA_INIT_IMPL): its services, its main(), their exit.
 int  ultrahandOunceMain(int argc, char* argv[]);
 
 #ifdef __cplusplus

@@ -2377,6 +2377,12 @@ namespace ult {
             u64 size = (freeBytes / twoMB) * twoMB;
             if (size < static_cast<u64>(OverlayHeapSize::Size_4MB))
                 size = static_cast<u64>(OverlayHeapSize::Size_4MB);
+        #ifdef ULTRAHAND_OUNCE_MIN_HEAP_MB
+            // The overlay asks for at least this (its Makefile): its features as with that
+            // heap, whatever is measured free.
+            if (size < static_cast<u64>(ULTRAHAND_OUNCE_MIN_HEAP_MB) * 0x100000)
+                size = static_cast<u64>(ULTRAHAND_OUNCE_MIN_HEAP_MB) * 0x100000;
+        #endif
             heapSizeCache.cachedSize  = static_cast<OverlayHeapSize>(size);
             heapSizeCache.initialized = true;
             char line[96];
