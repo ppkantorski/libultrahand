@@ -32,6 +32,7 @@ extern "C" TimeServiceType __nx_time_service_type;
 
 namespace ult {
 
+
 #ifdef ULTRAHAND_NO_CURL
 size_t DOWNLOAD_READ_BUFFER  = 32 * 1024;
 size_t DOWNLOAD_WRITE_BUFFER = 32 * 1024;
@@ -515,6 +516,7 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
 
     return true;
 }
+
 #endif // ULTRAHAND_NO_CURL
 
 /**

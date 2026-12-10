@@ -641,11 +641,31 @@ namespace hlp {
     void requestForeground(bool enabled, bool updateGlobalFlag) {
         if (updateGlobalFlag) {
             ult::currentForeground.store(enabled, std::memory_order_release);
+
+            /* Intentional foreground transitions arm/cancel the re-assert
+             * burst consumed by the background poller.
+             *
+             * Acquire (enabled): if the overlay is shown while a suspended
+             * title is being resumed from HOME (HOME pressed again, or the
+             * game re-selected), am re-arms the game's input focus AFTER
+             * this call, clobbering the hidsysEnableAppletToGetInput(false)
+             * claim below — input then reaches both the game and the
+             * overlay. The burst re-asserts the claim for a short window so
+             * the overlay always ends up with exclusive input.
+             *
+             * Release (!enabled): cancel any active burst immediately so a
+             * queued re-assert can never re-steal input after the overlay
+             * hides/closes.
+             *
+             * Internal re-asserts pass updateGlobalFlag=false and therefore
+             * never re-arm the window (no self-perpetuation). */
             ult::foregroundReassertStartTick.store(
                 enabled ? armGetSystemTick() : 0, std::memory_order_release);
         }
     #ifdef ULTRAHAND_OUNCE_BACKEND
-        uhBackendSetVisible(enabled);
+        // Input only, as on Switch 1: the overlay stays as shown or hidden as it is
+        // (uhBackendSetVisible, from show / hide).
+        uhBackendSetInputClaimed(enabled);
         return;
     #endif
 
@@ -970,6 +990,9 @@ namespace impl {
         ult::useUniformLogo         = getBool("uniform_logo",            false);
         ult::useSwitch2Style        = getBool("switch_2_style",          false);
         ult::useFrostedGlass        = getBool("frosted_glass",           false);
+    #ifdef __SWITCH2__
+        ult::useFrostedGlass        = false;   // not on Switch 2 yet (glass.cpp: no capture there)
+    #endif
         ult::useGlassLayer          = getBool("full_color_glass",        true);
         ult::glassDarkness          = static_cast<u8>(std::max(0, std::min(ult::stoi(getStr("glass_darkness", "5")), 12)));
         ult::glassBlurRadius        = static_cast<u8>(std::max(1, std::min(ult::stoi(getStr("glass_blur_radius", "1")), 7)));

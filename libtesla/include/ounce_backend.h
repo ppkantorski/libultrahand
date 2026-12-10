@@ -30,6 +30,9 @@ typedef struct UltrahandBackendInput {
 /// Implemented by vi2_backend.cpp.
 void uhBackendSubmitFrame(const uint16_t* rgba4444, uint16_t width, uint16_t height);
 void uhBackendSetVisible(bool visible);
+// Whether the overlay holds input while shown (tsl::hlp::requestForeground): false gives it
+// to the game and the system, the overlay still shown and still reading it.
+void uhBackendSetInputClaimed(bool claimed);
 /// The theme's background alpha (0-15): the backend corrects that alpha alone, at 8 bits,
 /// for the Switch 2 overlay plane (vi2_backend.cpp, g_alphaGamma).
 void uhBackendSetBackgroundAlpha(uint8_t alpha4);

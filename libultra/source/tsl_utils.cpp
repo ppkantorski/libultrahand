@@ -2248,8 +2248,8 @@ namespace ult {
         
         return 0;
     }
-    
 #ifdef __SWITCH2__
+    
     // Switch 2 has no TMP451 to read over I2C: ask the ts service (tsInitialize
     // is done with the other services). The session is closed again, so nothing
     // stays open in the loader's process.
@@ -2269,7 +2269,7 @@ namespace ult {
         return 0;
     }
 #endif
-
+    
     // Function to get the SOC temperature
     Result ReadSocTemperature(float *temperature, bool integerOnly) {
     #ifdef __SWITCH2__
@@ -2278,7 +2278,7 @@ namespace ult {
         return ReadTemperature(temperature, TMP451_SOC_TEMP_REG, TMP451_SOC_TMP_DEC_REG, integerOnly);
     #endif
     }
-
+    
     // Function to get the PCB temperature
     Result ReadPcbTemperature(float *temperature, bool integerOnly) {
     #ifdef __SWITCH2__
@@ -2357,8 +2357,8 @@ namespace ult {
         if (heapSizeCache.initialized) {
             return heapSizeCache.cachedSize;
         }
-
     #ifdef ULTRAHAND_OUNCE_BACKEND
+
         // Switch 2: heap_size.bin does not size anything (nx-ovlloader's heap is fixed;
         // the file only makes it reload the menu). The memory Ultrahand really has is
         // what is free now: the loader's heap less the display buffers, which the
@@ -2490,10 +2490,15 @@ namespace ult {
         return success;
     }
 
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    // (kaiHEN's loader may give no loader info)
     const std::string loaderInfo = []() -> std::string {
         const char* info = envGetLoaderInfo();
         return (info && info[0]) ? std::string(info) : std::string("nx-ovlloader");
     }();
+#else
+    const std::string loaderInfo = envGetLoaderInfo();
+#endif
     std::string loaderTitle = extractTitle(loaderInfo);
 
     bool expandedMemory = false;

@@ -70,6 +70,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include "ounce_backend.h"
+#include "s1_ext_boxes.hpp"
 namespace tsl {
     // Switch 2 text is laid out and sized as on Switch 1. Every Switch 1 shared font is
     // drawn at font size / units-per-em (its ascent - descent is its em: 901 + 123 = 1024),
@@ -82,6 +83,9 @@ namespace tsl {
     inline constexpr float kS1CapH    = 807.0f / 1024.0f;
     inline const unsigned char* ounceStdData = nullptr;
     inline float ounceStdScale = 1.0f;
+    // The extended font's (buttons, icons) data: its glyphs are placed and sized to Switch 1's
+    // (s1_ext_boxes.hpp), whose shapes overlays lay out around (UltraGB's on-screen buttons).
+    inline const unsigned char* ounceExtData = nullptr;
 }
 #endif
 
@@ -1787,6 +1791,7 @@ namespace tsl {
                 u8 *glyphBmp;
                 int width, height;
                 u32 codepoint = 0;
+                float shiftX = 0.0f, shiftY = 0.0f;   // its outline's offset in pixels (stbtt's shift)
                 // Outline coverage for the banner logo, built on first use (glyphOutline); its box
                 // (outlineX/Y) is relative to the pen, like bounds.
                 mutable u8 *outlineBmp = nullptr;
@@ -1811,6 +1816,7 @@ namespace tsl {
                     , width(other.width), height(other.height), codepoint(other.codepoint), outlineBmp(other.outlineBmp)
                     , outlineX(other.outlineX), outlineY(other.outlineY), outlineW(other.outlineW), outlineH(other.outlineH)
                     , border(std::move(other.border)) {
+                    shiftX = other.shiftX; shiftY = other.shiftY;
                     memcpy(bounds, other.bounds, sizeof(bounds));
                     other.glyphBmp = nullptr;
                     other.outlineBmp = nullptr;
@@ -1832,6 +1838,8 @@ namespace tsl {
                         glyphBmp     = other.glyphBmp;
                         width        = other.width;
                         height       = other.height;
+                        shiftX       = other.shiftX;
+                        shiftY       = other.shiftY;
                         memcpy(bounds, other.bounds, sizeof(bounds));
                         other.glyphBmp = nullptr;
                     }
@@ -2029,16 +2037,40 @@ namespace tsl {
             #endif
                 glyph->codepoint = character;
         
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // An extended-font glyph (a button, an icon) where Switch 1 has it: the height of
+                // Switch 1's (s1_ext_boxes.hpp) and centred on its box, with its advance.
+                // Overlays lay out around those boxes; Switch 2's own differ in size and place.
+                const s1ext::Box* s1 = (glyph->currFont->data == tsl::ounceExtData && !monospace)
+                                       ? s1ext::find(character) : nullptr;
+                if (s1) {
+                    int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+                    if (stbtt_GetCodepointBox(glyph->currFont, static_cast<int>(character), &bx0, &by0, &bx1, &by1) &&
+                        by1 > by0 && bx1 > bx0) {
+                        const float px1 = fontSize / s1ext::kUpem;   // Switch 1: pixels per its font unit
+                        const float s   = static_cast<float>(s1->y1 - s1->y0) * px1 / static_cast<float>(by1 - by0);
+                        glyph->currFontSize = s;
+                        glyph->shiftX = (s1->x0 + s1->x1) * 0.5f * px1 - (bx0 + bx1) * 0.5f * s;
+                        glyph->shiftY = (by0 + by1) * 0.5f * s - (s1->y0 + s1->y1) * 0.5f * px1;
+                    } else {
+                        s1 = nullptr;
+                    }
+                }
+            #endif
                 stbtt_GetCodepointBitmapBoxSubpixel(glyph->currFont, character,
-                    glyph->currFontSize, glyph->currFontSize, 0, 0,
+                    glyph->currFontSize, glyph->currFontSize, glyph->shiftX, glyph->shiftY,
                     &glyph->bounds[0], &glyph->bounds[1], &glyph->bounds[2], &glyph->bounds[3]);
         
                 s32 yAdvance = 0;
                 stbtt_GetCodepointHMetrics(glyph->currFont, monospace ? 'W' : character,
                                            &glyph->xAdvance, &yAdvance);
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                if (s1)   // Switch 1's advance, in this glyph's units (advance x currFontSize)
+                    glyph->xAdvance = static_cast<int>(s1->adv * (fontSize / s1ext::kUpem) / glyph->currFontSize + 0.5f);
+            #endif
         
-                glyph->glyphBmp = stbtt_GetCodepointBitmap(glyph->currFont,
-                    glyph->currFontSize, glyph->currFontSize, character,
+                glyph->glyphBmp = stbtt_GetCodepointBitmapSubpixel(glyph->currFont,
+                    glyph->currFontSize, glyph->currFontSize, glyph->shiftX, glyph->shiftY, character,
                     &glyph->width, &glyph->height, nullptr, nullptr);
         
                 targetCache[key] = glyph;
@@ -2302,8 +2334,8 @@ namespace tsl {
 
         #ifdef ULTRAHAND_OUNCE_BACKEND
             static inline s8 s_ounceWallA = -1;   // wallpaper alpha drawn this frame, -1 = none
-        #endif
 
+        #endif
             /**
              * @brief Handles opacity of drawn colors for fadeout. Pass all colors through this function in order to apply opacity properly
              *
@@ -7472,8 +7504,8 @@ namespace tsl {
                 if (nv <= 0 || !d2) { free(d2); if (v) stbtt_FreeShape(g->currFont, v); return nullptr; }
                 std::fill(d2, d2 + W * H, 1e9f);
                 const float sc = g->currFontSize;
-                const float ox = static_cast<float>(kPad - g->bounds[0]);   // font units -> this box
-                const float oy = static_cast<float>(kPad - g->bounds[1]);
+                const float ox = static_cast<float>(kPad - g->bounds[0]) + g->shiftX;   // font units -> this box
+                const float oy = static_cast<float>(kPad - g->bounds[1]) + g->shiftY;
                 auto seg = [&](float x0, float y0, float x1, float y1) {
                     const s32 xa = std::max<s32>(0, static_cast<s32>(std::floor(std::min(x0, x1) - kReach)));
                     const s32 xb = std::min<s32>(W - 1, static_cast<s32>(std::ceil(std::max(x0, x1) + kReach)));
@@ -8193,6 +8225,7 @@ namespace tsl {
                         return UINT32_MAX;
                     }
                 }
+                
                 return ((((y & 127) >> 4) + ((x >> 5) << 3) + ((y >> 7) * offsetWidthVar)) << 9) +
                        ((y & 8) << 5) + ((x & 16) << 3) + ((y & 6) << 4) + 
                        ((x & 8) << 1) + ((y & 1) << 3) + (x & 7);
@@ -8486,10 +8519,8 @@ namespace tsl {
                 s_ounceSdFont = buf;
                 return true;
             }
+            
         #endif
-
-
-
             /**
              * @brief Initializes Nintendo's shared fonts. Default and Extended
              *
@@ -8497,6 +8528,7 @@ namespace tsl {
              */
             Result initFonts() {
                 PlFontData stdFontData, localFontData, extFontData;
+                
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 // Switch 2 (libounce pl:u): each face is loaded on its own. The Switch 1 path below
                 // stops at the first face that fails (TSL_R_TRY) before FontManager is given any
@@ -8521,6 +8553,17 @@ namespace tsl {
                     }
                     if (!ounceLoadSharedFont(&this->m_extFont, PlSharedFontType_NintendoExt, "nintendo ext"))
                         this->m_extFont = this->m_stdFont;
+                    else {
+                        tsl::ounceExtData = this->m_extFont.data;
+                        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;   // (the A button, against Switch 1's)
+                        const float upem = 1.0f / stbtt_ScaleForMappingEmToPixels(&this->m_extFont, 1.0f);
+                        if (stbtt_GetCodepointBox(&this->m_extFont, 0xE0E0, &x0, &y0, &x1, &y1)) {
+                            const s1ext::Box* a = s1ext::find(0xE0E0);
+                            ounceFontLog("[ultrahand] font nintendo ext: A button %d,%d-%d,%d of %d units/em (Switch 1: %d,%d-%d,%d of 1024): drawn as Switch 1's\n",
+                                         x0, y0, x1, y1, static_cast<int>(upem + 0.5f),
+                                         a ? a->x0 : 0, a ? a->y0 : 0, a ? a->x1 : 0, a ? a->y1 : 0);
+                        }
+                    }
                     const bool haveCN = ounceLoadSharedFont(&this->m_localFontCN, PlSharedFontType_ChineseSimplified, "chinese simplified");
                     if (!haveCN) this->m_localFontCN = this->m_stdFont;
                     const bool haveTW = ounceLoadSharedFont(&this->m_localFontTW, PlSharedFontType_ChineseTraditional, "chinese traditional");
@@ -21258,6 +21301,7 @@ namespace tsl {
         leventClear(&renderingStopEvent);
         // Status monitor will load heap settings directly in main, so bypass here in loop
     #else
+
         ult::currentHeapSize = ult::getCurrentHeapSize();
         ult::expandedMemory = ult::currentHeapSize >= ult::OverlayHeapSize::Size_8MB;
         ult::limitedMemory = ult::currentHeapSize == ult::OverlayHeapSize::Size_4MB;
@@ -21736,6 +21780,9 @@ namespace tsl {
                             launchComboHasTriggered.store(true, std::memory_order_release); // for isolating sound effect
                             // Opens without a sound; its click follows Touch Haptics after a swipe
                             tsl::setNextOverlay(returnOverlayPath, fromTouch ? "--silentLaunch --touchLaunch" : "--silentLaunch");
+                        #ifdef ULTRAHAND_OUNCE_BACKEND
+                            uhBackendSetVisible(false);
+                        #endif
                             hlp::requestForeground(false);
                             break;
                         }
@@ -21758,6 +21805,9 @@ namespace tsl {
                                 tsl::setNextOverlay(returnOverlayPath);
                             }
                             
+                        #ifdef ULTRAHAND_OUNCE_BACKEND
+                            uhBackendSetVisible(false);
+                        #endif
                             hlp::requestForeground(false);
                             break;
                         }
@@ -21915,6 +21965,9 @@ namespace tsl {
                     if (!(notification && notification->isActive()))
                         overlay->clearScreen();
                     overlay->resetFlags();
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    uhBackendSetVisible(false);   // (the fade-out is over)
+                #endif
                     hlp::requestForeground(false);
                     shData.overlayOpen.store(false, std::memory_order_release);
                     // Events from while it was open (a swipe on the screen) are dropped; an open
@@ -21955,6 +22008,9 @@ namespace tsl {
             threadClose(&backgroundSleepThread);
             
             // Cleanup overlay resources
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            uhBackendSetVisible(false);
+        #endif
             hlp::requestForeground(false);
             overlay->exitScreen();
             overlay->exitServices();
@@ -22062,6 +22118,7 @@ extern "C" {
         return rc;
     }
 #else
+    
     u32 __nx_applet_type = AppletType_None;
     u32 __nx_fs_num_sessions = 1;
     u32  __nx_nv_transfermem_size = 0x15000;
@@ -22142,10 +22199,11 @@ extern "C" {
         // Final cleanup
         tsl::gfx::FontManager::cleanup();
     }
+
 #endif
 }
-
 #ifdef ULTRAHAND_OUNCE_BACKEND
+
 // An overlay's main() as on Switch 1, unchanged: it becomes uhOunceOverlayMain (declared
 // extern "C" above, which its definition keeps), run by ultrahandOunceMain.
 #define main uhOunceOverlayMain

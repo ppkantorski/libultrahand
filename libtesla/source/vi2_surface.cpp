@@ -271,6 +271,7 @@ Result uqsPresentLayer(TipcService* uqs, u64 layer_token, u8 slot, u32 image_id,
     return rc;
 }
 
+
 } // namespace
 
 Result Vi2Surface::initialize(LogFn log_fn, void* log_user) {

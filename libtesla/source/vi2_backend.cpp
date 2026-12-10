@@ -166,6 +166,7 @@ void applyLayerPlace() {   // (g_stateLock held)
     g_layerPending = false;
 }
 bool  g_visible = false;
+bool  g_inputClaimed = false;        // the overlay holds input (hlp::requestForeground), see the host loop
 u64   g_promptUntilMs = 0;           // a notification is shown (hidden overlay) until then
 bool  g_handheldNpad = false;        // Joy-Con attached to the console (handheld fallback)
 u32   g_loggedTouches = 0;           // touch-downs logged (raw position), the first few
@@ -382,7 +383,7 @@ bool     s_twoTap = false;
 u16      s_ci0[2048], s_ci1[2048], s_cw0[2048];
 u32      s_lenA = 0, s_lenB = 0;             // frame length along A / B
 u32      s_aMin = 0, s_aEnd = 0;             // A positions the rectangle reads
-u16      s_lines[2][kFbMaxW * 4 + 32];   // one per drawing thread (see drawBlit)
+u16      s_lines[1][kFbMaxW * 4 + 32];   // the first pass's line (see drawRows)
 struct LayoutKey {
     u32 surfW, surfH, fw, fh;
     s32 lx, ly, rot;
@@ -614,27 +615,6 @@ void drawRows(uint32_t* dst, uint32_t strideP, u32 y0, u32 y1, u16* s_line) {
     }
 }
 
-// A second drawing thread, on another core than the host thread (and than Tesla's, which
-// draws the next frame meanwhile): a large frame (UltraGB's 3x player, its big windows)
-// is drawn half by each. Without one (no core for it), the host thread draws it all.
-Thread       g_blitThread{};
-bool         g_blitRunning = false;
-UEvent       g_blitGo, g_blitDone;
-std::atomic<bool> g_blitQuit{false};
-uint32_t*    g_blitDst = nullptr;
-uint32_t     g_blitStride = 0;
-u32          g_blitY0 = 0, g_blitY1 = 0;
-
-void blitThreadEntry(void*) {
-    while (true) {
-        (void)waitSingle(waiterForUEvent(&g_blitGo), UINT64_MAX);
-        if (g_blitQuit.load(std::memory_order_acquire))
-            break;
-        drawRows(g_blitDst, g_blitStride, g_blitY0, g_blitY1, s_lines[1]);
-        ueventSignal(&g_blitDone);
-    }
-}
-
 // A core other than the caller's and than avoid (0-3, as the process allows), else the
 // caller's.
 Result createOnOtherCore(Thread* t, ThreadFunc fn, size_t stack, int prio, s32* outCore, s32 avoid = -1) {
@@ -649,48 +629,12 @@ Result createOnOtherCore(Thread* t, ThreadFunc fn, size_t stack, int prio, s32* 
     return rc;
 }
 
-void blitThreadStart(s32 hostCore) {
-    ueventCreate(&g_blitGo, true);
-    ueventCreate(&g_blitDone, true);
-    g_blitQuit.store(false, std::memory_order_release);
-    s32 core = -2;
-    if (R_SUCCEEDED(createOnOtherCore(&g_blitThread, blitThreadEntry, 0x2000, 0x2C, &core, hostCore))) {
-        if (R_SUCCEEDED(threadStart(&g_blitThread))) {
-            g_blitRunning = true;
-            logf("[vi2] drawing thread on core %d\n", core);
-        } else {
-            threadClose(&g_blitThread);
-        }
-    }
-    if (!g_blitRunning)
-        logf("[vi2] no second drawing thread (no other core): one thread draws\n");
-}
-
-void blitThreadStop() {
-    if (!g_blitRunning)
-        return;
-    g_blitQuit.store(true, std::memory_order_release);
-    ueventSignal(&g_blitGo);
-    threadWaitForExit(&g_blitThread);
-    threadClose(&g_blitThread);
-    g_blitRunning = false;
-}
-
-// The whole of s_rect: split between the two drawing threads when it is large.
+// The whole of s_rect. (One thread: a kaiHEN plugin gets no other core to share it with.)
 void drawBlit(uint32_t* dst, uint32_t strideP) {
     const BlitRect r = s_rect;
     if (r.x0 >= r.x1 || r.y0 >= r.y1 || s_aMin >= s_aEnd)
         return;
-    const u32 area = (r.x1 - r.x0) * (r.y1 - r.y0);
-    if (!g_blitRunning || area < 200000u) {
-        drawRows(dst, strideP, r.y0, r.y1, s_lines[0]);
-        return;
-    }
-    const u32 mid = r.y0 + (r.y1 - r.y0) / 2u;
-    g_blitDst = dst; g_blitStride = strideP; g_blitY0 = mid; g_blitY1 = r.y1;
-    ueventSignal(&g_blitGo);
-    drawRows(dst, strideP, r.y0, mid, s_lines[0]);
-    (void)waitSingle(waiterForUEvent(&g_blitDone), UINT64_MAX);
+    drawRows(dst, strideP, r.y0, r.y1, s_lines[0]);
 }
 
 //-----------------------------------------------------------------------------
@@ -1353,7 +1297,16 @@ void hostThreadEntry(void*) {
             // return to the game from the Home Menu, which is no HOME press).
             s64 evSec = 0;
             const int f = appInFocus(g_surface.activeAppPid(), &evSec);
-            const bool useLog = f >= 0 && (g_front < 0 || evSec > g_frontSec);
+            // The log has every change of focus within a second or two of it (seen in the
+            // logs), so it is the truth once that long has passed since the state was last set:
+            // a HOME press counted that changed nothing (on the lock screen after sleep, in
+            // quick settings) left the state wrong until the next change of focus, and a
+            // frozen game frame behind the overlay with it. Within those seconds a HOME press
+            // just made stands (the log may not have it yet).
+            constexpr s64 kLogSettleSec = 3;
+            const bool stateSettled = wallSec() - g_frontSec >= kLogSettleSec;
+            const bool useLog = f >= 0 && f != g_front &&
+                                (g_front < 0 || evSec > g_frontSec || stateSettled);
             logf("[vi2] shown: log says game in focus = %d (event %lld s, state %d from %lld s)%s\n",
                  f, static_cast<long long>(evSec), g_front, static_cast<long long>(g_frontSec),
                  useLog ? ": taken" : "");
@@ -1376,14 +1329,17 @@ void hostThreadEntry(void*) {
             logf("[vi2] hidden\n");
         prevOvlVisible = ovlVisible;
 
-        // Input stays away from the game and the system after the overlay closes until
-        // every button and touch is released: the B that closed it reached whatever came to
-        // the front (it closed the power menu at once).
+        // The game and the system get no input while the overlay is shown and holds it
+        // (hlp::requestForeground: an overlay can give it back while it stays on screen, as
+        // UltraGB's ZL pass-through does). It stays away after that until every button and
+        // touch is released: the B that closed it reached whatever came to the front (it
+        // closed the power menu at once).
         {
             mutexLock(&g_stateLock);
             const bool anyHeld = g_input.buttons != 0 || g_input.touch_count != 0;
+            const bool claimed = g_inputClaimed;
             mutexUnlock(&g_stateLock);
-            const bool block = ovlVisible || (inputBlocked && anyHeld);
+            const bool block = (ovlVisible && claimed) || (inputBlocked && anyHeld);
             if (block != inputBlocked) {
                 setBackgroundInputBlocked(block);
                 inputBlocked = block;
@@ -1581,13 +1537,12 @@ void hostStart() {
     }
 
     g_hostStop.store(false, std::memory_order_release);
-    // Off the core Tesla (the overlay) draws on: the two took turns on one core before,
-    // and a large frame (UltraGB's 3x player) then slowed the overlay itself down.
+    // Off the core Tesla (the overlay) draws on when the process has another, so the two
+    // need not take turns (kaiHEN has given plugins none so far: core -2, the same one).
     s32 hostCore = -2;
     Result rc = createOnOtherCore(&g_hostThread, hostThreadEntry, 0x4000, 0x2C, &hostCore);
     if (R_SUCCEEDED(rc))
         logf("[vi2] host thread on core %d\n", hostCore);
-    blitThreadStart(hostCore);
     if (R_SUCCEEDED(rc)) {
         rc = threadStart(&g_hostThread);
         if (R_SUCCEEDED(rc))
@@ -1610,7 +1565,6 @@ void hostStop() {
         threadWaitForExit(&g_hostThread);
         threadClose(&g_hostThread);
         g_hostRunning = false;
-        blitThreadStop();
         saveFront();   // for the next overlay process (this one ends with the close)
     }
     g_surface.shutdown();
@@ -1707,6 +1661,12 @@ void uhBackendSetPromptVisible(bool visible) {
 void uhBackendSetVisible(bool visible) {
     mutexLock(&g_stateLock);
     g_visible = visible;
+    mutexUnlock(&g_stateLock);
+}
+
+void uhBackendSetInputClaimed(bool claimed) {
+    mutexLock(&g_stateLock);
+    g_inputClaimed = claimed;
     mutexUnlock(&g_stateLock);
 }
 
