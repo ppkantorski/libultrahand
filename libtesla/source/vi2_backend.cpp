@@ -17,7 +17,12 @@
  *     - Buffers are drawn only once VI2 has reclaimed them, and Tesla is paced by
  *       the presents (its vsync wait).
  *     - What is behind the overlay (the game or the Home Menu) is tracked from HOME
- *       presses, launches and the play-event log, and kept across overlay restarts.
+ *       presses, launches and the play-event log (read while shown, and as HOME is
+ *       pressed), and kept across overlay restarts.
+ *     - While the overlay holds input, the game's is taken again every 250 ms (a game
+ *       launched or resumed meanwhile got it back), as Switch 1's re-asserts.
+ *     - Handheld or docked is read from apm only while something is drawn (opened and
+ *       closed per read, as Switch 1's consoleIsDocked).
  *     - Everything is torn down before the NRO returns: nx-ovlloader reuses the heap.
  *
  *   config.ini [ultrahand], all optional:
@@ -1381,6 +1386,7 @@ namespace {
         int  rotation            = 0;
         int  lastMode            = -2;
         u64  nextModeMs          = 0;
+        bool modeStale           = false;   // not checked while nothing was drawn
         // One-time diagnostics
         bool loggedInput         = false;
         bool loggedPresent       = false;
@@ -1585,8 +1591,22 @@ namespace {
                 }
             }
 
-            // Handheld or docked, checked once a second (docking changes it).
-            if (tMs >= nextModeMs) {
+            // Handheld or docked, checked once a second (docking changes it) while something is
+            // drawn, as Switch 1 checks its underscan: each check opens and closes apm, which is
+            // served by AM, the applet manager (a session held on Switch 1 coincided with games
+            // failing to launch, issue #350). Hidden, nothing is checked (touch does not depend
+            // on it); the first pass that draws again checks at once. Also once at start, so the
+            // image is made the right size before the first showing.
+            bool modeWanted = (lastMode == -2) || isVisible();
+            if (!modeWanted) {
+                mutexLock(&g_stateLock);
+                modeWanted = tMs < g_promptUntilMs;
+                mutexUnlock(&g_stateLock);
+            }
+            if (!modeWanted)
+                modeStale = true;
+            else if (modeStale || tMs >= nextModeMs) {
+                modeStale  = false;
                 nextModeMs = tMs + 1000;
                 int mode = detectHandheld();
                 const bool fromApm = mode >= 0;
