@@ -1084,6 +1084,7 @@ void hostThreadEntry(void*) {
     bool prevPowerDown       = false;
     u64  homeDownMs          = 0;
     bool homeHoldUndone      = false;
+    bool holdRoute           = false;   // HOME while shown: screen0 kept until the route is off
     bool preferHome          = false;
     bool firstAppCheck       = true;
     bool wasDisplaying       = false;
@@ -1178,11 +1179,19 @@ void hostThreadEntry(void*) {
             // HOME from the game goes to the Home Menu, and back again from there
             setFront(g_front == 0 ? 1 : 0, wallSec());
             preferHome = (g_front == 0);
-            g_surface.refreshScreen0(preferHome);
+            // Shown: HOME hides the overlay, and screen0 stays as it is until the route is
+            // off (routing it now showed the other layer through the overlay as it closed:
+            // the game flashed before quick settings). Showing again routes it.
+            if (g_surface.isRouteEnabled())
+                holdRoute = true;
+            else
+                g_surface.refreshScreen0(preferHome);
             nextScreen0Ms = tMs + 250;
         }
+        if (holdRoute && !g_surface.isRouteEnabled())
+            holdRoute = false;
 
-        if (g_surface.isReady() && tMs >= nextScreen0Ms) {
+        if (g_surface.isReady() && tMs >= nextScreen0Ms && !holdRoute) {
             g_surface.refreshScreen0(preferHome || (tMs < appLaunchGraceUntil));
             nextScreen0Ms = tMs + 250;
             const u64 curApp = g_surface.activeAppPid();
@@ -1317,6 +1326,7 @@ void hostThreadEntry(void*) {
             nextScreen0Ms = tMs + 250;
         }
         if (ovlVisible && !prevOvlVisible) {
+            holdRoute = false;   // (shown again before the route went off: routed above)
             const u64 s0 = g_surface.screen0Pid(), app = g_surface.activeAppPid();
             logf("[vi2] shown over %s (screen0 -> pid %llu, application pid %llu)\n",
                  s0 == 0 ? "nothing yet" : (s0 == app ? "the application" : "the Home Menu"),
