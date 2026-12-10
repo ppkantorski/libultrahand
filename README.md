@@ -243,6 +243,37 @@ $(OUTPUT).ovl: $(OUTPUT).elf $(OUTPUT).nacp
 	@printf 'ULTR' >> $@
 ```
 
+### Switch 2 (kaiHEN)
+
+The same overlay source builds for Switch 2, where kaiHEN's nx-ovlloader loads it; Switch 1 builds are unaffected. Your `main()`, GUIs and `tsl::loop` stay as they are: on Switch 2 libtesla draws through its VI2 backend (`libtesla/source/vi2_*.cpp`) instead of vi. It needs [ounce-devkit](https://github.com/ouncebrew/ounce-devkit)'s libounce installed in devkitPro.
+
+Two lines in a standard overlay Makefile (as in `example/Makefile`):
+
+```makefile
+# At the top, in place of: include $(DEVKITPRO)/libnx/switch_rules
+include ${TOPDIR}/lib/libultrahand/ultrahand_rules.mk
+
+# After ARCH, CFLAGS, CXXFLAGS, LDFLAGS and LIBS are set (just before LIBDIRS)
+include ${TOPDIR}/lib/libultrahand/ultrahand_switch2.mk
+```
+
+Then `make` builds for Switch 1, exactly as before, and `make SWITCH2=1` for Switch 2. With `SWITCH2=1`, `ultrahand_switch2.mk` swaps `ARCH` for the Switch 2's CPU flags, links libounce's specs, replaces `-lnx` with `-lounce_core -lm` (libounce without mimalloc, whose fixed costs do not fit an overlay's heap) and turns on the VI2 backend. A two-line `Makefile.switch2` (`SWITCH2 := 1`, `export SWITCH2`, `include Makefile`) lets `make -f Makefile.switch2` do the same.
+
+Optional Switch 2 flags:
+
+```makefile
+ifeq ($(SWITCH2),1)
+CFLAGS += -DULTRAHAND_NO_CURL=1             # downloads nothing: build without curl/mbedtls
+CFLAGS += -DULTRAHAND_OUNCE_MIN_HEAP_MB=10  # features as with at least this heap (see below)
+endif
+```
+
+Differences on Switch 2:
+- **Memory.** `heap_size.bin` there is nx-ovlloader's whole heap (26-44 MB, 32 MB by default; Ultrahand's Overlay Memory slider sets it), which the loader, the overlay file and the display buffers share. `ult::getCurrentHeapSize()` reports what is free once the display buffers are taken (about 12 MB at 32 MB), rounded down to 2 MB; `ULTRAHAND_OUNCE_MIN_HEAP_MB` raises that floor for an overlay that knows it fits.
+- **Frosted glass** is off (`frosted_glass` is ignored); there is no screen capture yet.
+- **The lock screen** shows black behind the overlay: the system layer it is drawn on cannot be shown alongside the overlay's.
+- **Display settings** (`[ultrahand]` in `config.ini`, all optional): `ounce_handheld_square` (default `1`), `ounce_alpha_gamma` (default `2.1`; `1` = off), `ounce_resolution`, `ounce_rotation` and `ounce_touch_space` (default `auto`). The backend logs to `/kaihen/vi2.log`.
+
 ---
 
 ## Makefile Directives

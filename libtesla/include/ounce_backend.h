@@ -12,7 +12,7 @@
  *   Note: Please be aware that this notice cannot be altered or removed. It is a part
  *   of the project's documentation and must remain intact.
  *
- *  Licensed under the MIT License
+ *  Licensed under GPLv2
  *  Copyright (c) 2026 ppkantorski
  ********************************************************************************/
 
