@@ -33,6 +33,8 @@ typedef struct UltrahandBackendInput {
     int32_t  rstick_y;
     uint8_t  toggle_requested;
     uint8_t  hide_pressed;  // HOME or power went down since the last read (Tesla hides, as on Switch 1)
+    uint8_t  home_pressed;  // of those, HOME (a game session that keeps the overlay shown gives input back)
+    uint8_t  power_pressed; // of those, power (a game session may pause before sleep)
     uint8_t  touch_count;   // 0 or 1 (the first touch only)
     uint16_t touch_x;       // 1280x720 screen space, as Tesla expects
     uint16_t touch_y;
@@ -55,6 +57,9 @@ void uhBackendSetBackgroundAlpha(uint8_t alpha4);
 void uhBackendSetPromptVisible(bool visible);
 void uhBackendSetLayerPos(int16_t x, int16_t y);
 void uhBackendGetInput(UltrahandBackendInput* out);
+/// HOME (hide_pressed) left the overlay shown (a game session that keeps it): what is behind
+/// the overlay follows the switch between game and Home Menu at once.
+void uhBackendOverlayStays(void);
 /// Tesla's vsync wait: returns when the host thread has put the last submitted frame
 /// on screen (it takes a new one), or after timeout_ns.
 void uhBackendWaitFrameTaken(uint64_t timeout_ns);

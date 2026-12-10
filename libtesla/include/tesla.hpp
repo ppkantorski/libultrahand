@@ -1186,6 +1186,7 @@ namespace tsl {
     inline bool overrideBackButton = false; // for properly overriding the automatic "go back" functionality of KEY_B button presses
     inline bool disableHiding = false; // for manually disabling the hide overlay functionality
     inline std::atomic<bool> homeButtonPressedInGame{false}; ///< Set by the background poller when home fires during a game session (disableHiding=true); consumed each frame by the player GUI to release foreground.
+    inline std::atomic<bool> powerButtonPressedInGame{false}; ///< Set by the background poller when power fires during a game session (disableHiding=true); consumed by the player GUI (UltraGB pauses the game).
 
     // Theme color variable definitions — defined once in tesla.cpp
     extern Color logoColor1;
@@ -20208,10 +20209,22 @@ namespace tsl {
                     handleMinusKey(shData, nowTick, minusHoldArmed, minusHoldStartTick);
                     shData->keysDownPending |= shData->keysDown;
                 }
-                // HOME or power hides the overlay, as the Switch 1 poller does on their events
-                if (bi.hide_pressed && shData->overlayOpen && !disableHiding) {
-                    tsl::Overlay::get()->hide();
-                    shData->overlayOpen = false;
+                // HOME or power hides the overlay, as the Switch 1 poller does on their events.
+                // In a game session that keeps the overlay shown (disableHiding: UltraGB's player),
+                // HOME instead asks the player to give its input back (homeButtonPressedInGame),
+                // and power tells it the console is going to sleep (powerButtonPressedInGame),
+                // as on Switch 1.
+                if (bi.hide_pressed) {
+                    if (shData->overlayOpen && !disableHiding) {
+                        tsl::Overlay::get()->hide();
+                        shData->overlayOpen = false;
+                    } else if (bi.home_pressed && disableHiding) {
+                        homeButtonPressedInGame.store(true, std::memory_order_release);
+                        if (shData->overlayOpen)
+                            uhBackendOverlayStays();   // (it stays shown: the backend reroutes behind it at once)
+                    } else if (bi.power_pressed && disableHiding) {
+                        powerButtonPressedInGame.store(true, std::memory_order_release);   // (as on Switch 1)
+                    }
                 }
                 // The open combo, as the Switch 1 poller: shown, it hides (unless the overlay
                 // keeps it for itself: disableHiding, its handleInput gets the combo); hidden, it opens.
@@ -20732,6 +20745,10 @@ namespace tsl {
                             // GUI to release foreground (if held) so HID returns to the
                             // background title.  Consumed by process_home_foreground_release().
                             homeButtonPressedInGame.store(true, std::memory_order_release);
+                        } else if (idx == WaiterObject_PowerButton && disableHiding) {
+                            // Game session: the player GUI may pause the game before sleep
+                            // (UltraGB: process_power_pause()).
+                            powerButtonPressedInGame.store(true, std::memory_order_release);
                         }
                     }
         #endif

@@ -261,8 +261,17 @@ namespace {
     // come back in kSlotWaitMs (or availability can't be read) the frame goes anyway.
     constexpr u64 kMinPresentGapMs = 15;   // (up to one present per 60 Hz refresh)
     constexpr u64 kSlotWaitMs      = 100;
+    constexpr u64 kCaptureOffMs    = 600;   // the overlay off the screen for a screenshot (see the host loop)
+    constexpr u64 kFocusPollHomeMs = 250;   // the play-event log read while shown over the Home Menu,
+    constexpr u64 kFocusPollMs     = 1000;  // and over the game (see the host loop)
+    constexpr s64 kLogSettleSec    = 3;     // the log is the truth once the state is this old
+    constexpr u64 kHoldRouteMaxMs  = 1000;
+    constexpr u64 kInputClaimMs    = 250;   // the game's input taken again while the overlay holds it  // screen0 kept after HOME while shown, at most (see the host loop)
     bool  g_togglePending = false;
     bool  g_hidePending = false;         // HOME or power pressed, for Tesla (uhBackendGetInput)
+    bool  g_homePending = false;         // of those, HOME
+    bool  g_powerPending = false;        // of those, power
+    bool  g_overlayStays = false;        // HOME left the overlay shown (uhBackendOverlayStays)
     bool  g_waitRelease = false;         // set on a combo press, until all buttons are up
     UltrahandBackendInput g_input{};
 
@@ -1189,27 +1198,35 @@ namespace {
     // it exists, HOME suspends it but it stays the application, so the play-event log
     // (pdm:qry) is read for the title's latest InFocus / OutOfFocus. 1 in front, 0 not
     // (HOME or an applet), -1 unknown.
-    int appInFocus(u64 pid, s64* outEventSec) {
+    // quiet: asked again and again while shown (the host loop), so nothing is logged.
+    int appInFocus(u64 pid, s64* outEventSec, bool quiet = false) {
         *outEventSec = 0;
-        u64 tid = 0;
         // The game's program id from pm:dmnt (which this process has; pm:info is refused on
-        // Switch 2 with 0x615, and the play-event log was never reached through it).
-        const Result irc = pmdmntInitialize();
-        if (R_FAILED(irc)) {
-            logf("[vi2] focus: pm:dmnt rc=0x%08x\n", irc);
-            return -1;
-        }
-        const Result prc = pmdmntGetProgramId(&tid, pid);
-        pmdmntExit();
-        if (prc == 0x20f) return 0;
-        if (R_FAILED(prc)) {
-            logf("[vi2] focus: program id of pid %llu rc=0x%08x\n", static_cast<unsigned long long>(pid), prc);
-            return -1;
+        // Switch 2 with 0x615, and the play-event log was never reached through it). Kept for
+        // the process it was asked for.
+        static u64 s_tidPid = 0, s_tid = 0;
+        u64 tid = (pid == s_tidPid) ? s_tid : 0;
+        if (!tid) {
+            const Result irc = pmdmntInitialize();
+            if (R_FAILED(irc)) {
+                if (!quiet) logf("[vi2] focus: pm:dmnt rc=0x%08x\n", irc);
+                return -1;
+            }
+            const Result prc = pmdmntGetProgramId(&tid, pid);
+            pmdmntExit();
+            if (prc == 0x20f) return 0;
+            if (R_FAILED(prc)) {
+                if (!quiet)
+                    logf("[vi2] focus: program id of pid %llu rc=0x%08x\n", static_cast<unsigned long long>(pid), prc);
+                return -1;
+            }
+            s_tidPid = pid;
+            s_tid    = tid;
         }
 
         const Result qrc = pdmqryInitialize();
         if (R_FAILED(qrc)) {
-            logf("[vi2] focus: pdm:qry rc=0x%08x\n", qrc);
+            if (!quiet) logf("[vi2] focus: pdm:qry rc=0x%08x\n", qrc);
             return -1;
         }
         static PdmPlayEvent ev[16];
@@ -1246,7 +1263,7 @@ namespace {
             }
         }
         pdmqryExit();
-        if (result < 0)
+        if (result < 0 && !quiet)
             logf("[vi2] focus: no event for %016llx (range rc=0x%08x, %d events, %u applet events; newest %016llx/%04x %016llx/%04x %016llx/%04x)\n",
                  static_cast<unsigned long long>(tid), rrc, total, appletEvents,
                  static_cast<unsigned long long>(seenTid[0]), seenType[0],
@@ -1323,6 +1340,21 @@ namespace {
             saveFront();   // at once: this process can end any moment (HOME and B close it)
     }
 
+    // The play-event log's word on what is in front, taken when its event is from the state's
+    // second or newer (the change just made) or the state has settled. True if it changed.
+    bool frontFromLog() {
+        if (!g_surface.hasActiveApp())
+            return false;
+        s64 evSec = 0;
+        const int f = appInFocus(g_surface.activeAppPid(), &evSec, true);
+        const bool stateSettled = wallSec() - g_frontSec >= kLogSettleSec;
+        if (f < 0 || f == g_front || !(g_front < 0 || evSec >= g_frontSec || stateSettled))
+            return false;
+        logf("[vi2] play-event log: %s in front\n", f == 1 ? "game" : "Home Menu");
+        setFront(f, evSec > 0 ? evSec : wallSec());
+        return true;
+    }
+
     void hostThreadEntry(void*) {
         u64  nextViRetryMs       = 0;
         u64  nextScreen0Ms       = 0;
@@ -1332,13 +1364,20 @@ namespace {
         bool prevCombo           = false;
         bool prevHomeDown        = false;
         bool prevPowerDown       = false;
+        bool prevCaptureDown     = false;
+        u64  captureUntilMs      = 0;      // the overlay is taken off the screen until then (capture)
+        bool loggedCapture       = false;
         u64  homeDownMs          = 0;
+        u64  nextFocusPollMs     = 0;
         bool homeHoldUndone      = false;
-        bool holdRoute           = false;   // HOME while shown: screen0 kept until the route is off
+        bool holdRoute           = false;   // HOME while shown: screen0 kept until the route is off,
+        u64  holdRouteUntilMs    = 0;       // or the overlay stays shown (uhBackendOverlayStays), or then
         bool preferHome          = false;
         bool firstAppCheck       = true;
         bool wasDisplaying       = false;
         bool inputBlocked        = false;
+        u64  blockedAppPid       = 0;       // the application when input was last taken from it
+        u64  nextInputClaimMs    = 0;
         int  rotation            = 0;
         int  lastMode            = -2;
         u64  nextModeMs          = 0;
@@ -1392,6 +1431,7 @@ namespace {
             // released, and only if short: a long press opens quick settings, which changes
             // neither (counting it left the wrong layer behind the overlay until the game closed).
             bool homeEdge = false;
+            bool homePress = false;
             if (g_hidsysOk) {
                 if (g_homeEventOk)
                     (void)eventWait(&g_homeEvent, 0);
@@ -1405,10 +1445,29 @@ namespace {
                     const bool down = (sb.buttons != 0);
                     if (down && !prevPowerDown) {
                         mutexLock(&g_stateLock);
-                        g_hidePending = true;
+                        g_hidePending  = true;
+                        g_powerPending = true;
                         mutexUnlock(&g_stateLock);
                     }
                     prevPowerDown = down;
+                }
+                // Capture: the system's screenshot fails ("Couldn't capture screen") while the
+                // overlay is on screen (its route to screen0 in place; hidden, it works). So the
+                // overlay is taken off the screen for kCaptureOffMs as the button goes down, as
+                // when it is hidden, and put back after: the screenshot is of what is behind it.
+                // The overlay stays open (and keeps the input) meanwhile.
+                HidCaptureButtonState cb{};
+                if (hidGetCaptureButtonStates(&cb, 1) == 1) {
+                    const bool down = (cb.buttons != 0);
+                    if (down && !prevCaptureDown && g_surface.isRouteEnabled()) {
+                        captureUntilMs = tMs + kCaptureOffMs;
+                        if (!loggedCapture) {
+                            loggedCapture = true;
+                            logf("[vi2] capture: overlay off the screen for %llu ms\n",
+                                 static_cast<unsigned long long>(kCaptureOffMs));
+                        }
+                    }
+                    prevCaptureDown = down;
                 }
                 HidHomeButtonState hb{};
                 if (hidGetHomeButtonStates(&hb, 1) == 1) {
@@ -1421,8 +1480,10 @@ namespace {
                         homeDownMs = tMs;
                         homeHoldUndone = false;
                         homeEdge = true;
+                        homePress = true;
                         mutexLock(&g_stateLock);
                         g_hidePending = true;   // Tesla hides the overlay at once, as on Switch 1
+                        g_homePending = true;
                         mutexUnlock(&g_stateLock);
                     }
                     if (down && prevHomeDown && !homeHoldUndone && tMs - homeDownMs >= 500) {
@@ -1434,20 +1495,56 @@ namespace {
                 }
             }
             if (homeEdge && g_surface.hasActiveApp()) {
-                // HOME from the game goes to the Home Menu, and back again from there
+                // HOME from the game goes to the Home Menu, and back again from there. Counted
+                // from what the log says is in front as it is pressed: a state gone wrong (a
+                // return to the game with A or touch, a press that changed nothing) turned
+                // every press after it the wrong way.
+                if (homePress)
+                    (void)frontFromLog();
                 setFront(g_front == 0 ? 1 : 0, wallSec());
                 preferHome = (g_front == 0);
                 // Shown: HOME hides the overlay, and screen0 stays as it is until the route is
                 // off (routing it now showed the other layer through the overlay as it closed:
                 // the game flashed before quick settings). Showing again routes it.
-                if (g_surface.isRouteEnabled())
+                // An overlay that stays shown (a game session: UltraGB's player) says so
+                // (uhBackendOverlayStays), and screen0 follows at once; kHoldRouteMaxMs is the
+                // most it is kept either way.
+                if (g_surface.isRouteEnabled()) {
                     holdRoute = true;
-                else
+                    holdRouteUntilMs = tMs + kHoldRouteMaxMs;
+                } else {
                     g_surface.refreshScreen0(preferHome);
+                }
                 nextScreen0Ms = tMs + 250;
             }
-            if (holdRoute && !g_surface.isRouteEnabled())
-                holdRoute = false;
+            if (holdRoute) {
+                mutexLock(&g_stateLock);
+                const bool stays = g_overlayStays;
+                g_overlayStays = false;
+                mutexUnlock(&g_stateLock);
+                if (!g_surface.isRouteEnabled()) {
+                    holdRoute = false;           // hidden: routed when shown again
+                } else if (stays || tMs >= holdRouteUntilMs) {
+                    holdRoute = false;           // still shown: what is behind it follows now
+                    g_surface.refreshScreen0(preferHome);
+                    nextScreen0Ms = tMs + 250;
+                }
+            }
+
+            // Shown, the play-event log is read as well: a return to the game from the Home Menu
+            // with A or touch is no HOME press, and an overlay that stays shown through it
+            // (UltraGB's player) kept the Home Menu behind it, which no longer draws (a black
+            // frame until the next HOME). More often over the Home Menu, where that return is
+            // made.
+            if (g_surface.isRouteEnabled() && !holdRoute && g_surface.hasActiveApp() &&
+                tMs >= appLaunchGraceUntil && tMs >= nextFocusPollMs) {
+                nextFocusPollMs = tMs + (g_front == 0 ? kFocusPollHomeMs : kFocusPollMs);
+                if (frontFromLog()) {
+                    preferHome = (g_front == 0);
+                    g_surface.refreshScreen0(preferHome);
+                    nextScreen0Ms = tMs + 250;
+                }
+            }
 
             if (g_surface.isReady() && tMs >= nextScreen0Ms && !holdRoute) {
                 g_surface.refreshScreen0(preferHome || (tMs < appLaunchGraceUntil));
@@ -1552,7 +1649,7 @@ namespace {
             mutexLock(&g_stateLock);
             const bool promptShown = g_surface.isReady() && tMs < g_promptUntilMs;
             mutexUnlock(&g_stateLock);
-            const bool needDisplay = (ovlVisible || promptShown) && tMs >= appLaunchGraceUntil;
+            const bool needDisplay = (ovlVisible || promptShown) && tMs >= appLaunchGraceUntil && tMs >= captureUntilMs;
 
             // Shown: put whatever is really in front behind the overlay. Counting HOME presses
             // alone (preferHome) is wrong after a restart of the overlay (every close) or a
@@ -1570,7 +1667,6 @@ namespace {
                 // quick settings) left the state wrong until the next change of focus, and a
                 // frozen game frame behind the overlay with it. Within those seconds a HOME press
                 // just made stands (the log may not have it yet).
-                constexpr s64 kLogSettleSec = 3;
                 const bool stateSettled = wallSec() - g_frontSec >= kLogSettleSec;
                 const bool useLog = f >= 0 && f != g_front &&
                                     (g_front < 0 || evSec > g_frontSec || stateSettled);
@@ -1611,6 +1707,22 @@ namespace {
                 if (block != inputBlocked) {
                     setBackgroundInputBlocked(block);
                     inputBlocked = block;
+                    blockedAppPid = g_surface.activeAppPid();
+                    nextInputClaimMs = tMs + kInputClaimMs;
+                } else if (block && tMs >= nextInputClaimMs) {
+                    // Kept while it lasts, as Switch 1 does (the title-ID one-shot, the launch
+                    // window, the re-assert burst): a game launched with the overlay shown was
+                    // never blocked (it got the input underneath once loaded), and am gives the
+                    // game its input back as it comes to the front. A new application is taken
+                    // in full; the same one is asked again (one call).
+                    nextInputClaimMs = tMs + kInputClaimMs;
+                    const u64 app = g_surface.activeAppPid();
+                    if (app != blockedAppPid) {
+                        setBackgroundInputBlocked(true);
+                        blockedAppPid = app;
+                    } else if (app != 0 && g_hidsysOk) {
+                        (void)hidsysSetAruidInput(false, app);
+                    }
                 }
             }
 
@@ -2028,6 +2140,12 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
     mutexUnlock(&g_stateLock);
 }
 
+void uhBackendOverlayStays(void) {
+    mutexLock(&g_stateLock);
+    g_overlayStays = true;
+    mutexUnlock(&g_stateLock);
+}
+
 void uhBackendWaitFrameTaken(uint64_t timeout_ns) {
     (void)waitSingle(waiterForUEvent(&g_frameTaken), timeout_ns);
 }
@@ -2096,7 +2214,11 @@ void uhBackendGetInput(UltrahandBackendInput* out) {
     out->toggle_requested = g_togglePending ? 1u : 0u;
     g_togglePending = false;
     out->hide_pressed = g_hidePending ? 1u : 0u;
-    g_hidePending = false;
+    out->home_pressed  = g_homePending ? 1u : 0u;
+    out->power_pressed = g_powerPending ? 1u : 0u;
+    g_hidePending  = false;
+    g_homePending  = false;
+    g_powerPending = false;
     mutexUnlock(&g_stateLock);
 }
 
