@@ -19849,6 +19849,280 @@ namespace tsl {
             return 0;
         }
 
+        // Shows the notification files waiting in NOTIFICATIONS_PATH (every 300 ms; both
+        // backgroundEventPoller variants). notifWatchTick / notifWatchTime: when the poller
+        // started (notifications written before that waited unseen: notificationIsStale).
+        static void pollNotificationFiles(u64 nowTick, u64& lastNotifCheck, u64 notifWatchTick, time_t notifWatchTime) {
+            if (armTicksToNs(nowTick - lastNotifCheck) >= 300'000'000ULL) {
+                std::lock_guard<std::mutex> jsonLock(notificationJsonMutex);
+                if (!powerOffPending.load(std::memory_order_acquire)) {
+                    lastNotifCheck = nowTick;
+
+                    DIR* dir = opendir(ult::NOTIFICATIONS_PATH.c_str());
+                    if (dir) {
+
+                        if (ult::useNotifications) {
+                            static u32 seenGeneration = UINT32_MAX;
+                            const u32 curGen = notificationGeneration.load(std::memory_order_acquire);
+                            const bool firstPoll = (seenGeneration != curGen);
+                            if (firstPoll) seenGeneration = curGen;
+                            const std::string& notifPath = ult::NOTIFICATIONS_PATH;
+
+                            if (!firstPoll && notification && notification->activeCount() >= maxNotifications) {
+                                closedir(dir);
+                            } else {
+
+                                // ── Single-pass: stat + JSON read + top-N insertion ─────────────
+                                // No candidates vector — filenames never heap-copied unless they
+                                // beat the current worst slot. Safe on small heap threads.
+                                struct NotifData {
+                                    std::string fname, text, title;
+                                    struct timespec mtime;
+                                    int priority, fontSize;
+                                    int duration = 0;
+                                    bool showTime;
+                                    bool silent = false;   // "silent": no sound
+                                    std::string alignment;
+                                    std::string splitTypeStr; // "char"/"word" explicit, empty = auto
+                                    char timestamp[10] = {}; 
+                                };
+                                static NotifData topSlots[NotificationPrompt::MAX_VISIBLE];
+                                static int topCount = 0;
+                                topCount = 0;
+
+                                const int activeNow   = notification ? notification->activeCount() : 0;
+                                const int slotsWanted = firstPoll
+                                    ? (maxNotifications - activeNow)
+                                    : 1;
+
+                                auto isBetter = [](const NotifData& a, const NotifData& b) noexcept {
+                                    if (a.priority != b.priority) return a.priority > b.priority;
+                                    if (a.mtime.tv_sec  != b.mtime.tv_sec)  return a.mtime.tv_sec  < b.mtime.tv_sec;
+                                    return a.mtime.tv_nsec < b.mtime.tv_nsec;
+                                };
+
+                                static std::string fullPath;
+                                struct dirent* entry;
+
+                                while ((entry = readdir(dir)) != nullptr) {
+                                    if (entry->d_type != DT_REG) continue;
+
+                                    const char*  fname = entry->d_name;
+                                    const size_t len   = strlen(fname);
+
+                                    if (len <= 7 || strcmp(fname + len - 7, ".notify") != 0)
+                                        continue;
+
+                                    if (notification && notification->hasActiveFile(fname))
+                                        continue;
+
+                                    // ── Flag check: suppress & delete if {APP_NAME}.flag exists ──────
+                                    {
+                                        const char* dash = strchr(fname, '-');
+                                        if (dash) {
+                                            static std::string flagPath;
+                                            flagPath  = ult::NOTIFICATIONS_FLAGS_PATH;
+                                            flagPath.append(fname, dash - fname);  // extract APP_NAME
+                                            flagPath += ".flag";
+
+                                            if (ult::isFile(flagPath)) {
+                                                fullPath  = notifPath;
+                                                fullPath += fname;
+                                                remove(fullPath.c_str());
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    // ── End flag check ────────────────────────────────────────────────
+
+                                    fullPath  = notifPath;
+                                    fullPath += fname;
+
+                                    struct stat fileStat;
+                                    struct timespec mtime = {0, 0};
+                                    const bool haveTime = stat(fullPath.c_str(), &fileStat) == 0;
+                                    if (haveTime) mtime = fileStat.st_mtim;
+
+                                    std::unique_ptr<ult::json_t, ult::JsonDeleter> r(
+                                        ult::readJsonFromFile(fullPath), ult::JsonDeleter());
+                                    if (!r) continue;
+
+                                    cJSON* cr = reinterpret_cast<cJSON*>(r.get());
+
+                                    const cJSON* textObj = cJSON_GetObjectItemCaseSensitive(cr, "text");
+                                    if (!cJSON_IsString(textObj) || !textObj->valuestring || !textObj->valuestring[0])
+                                        continue;
+
+                                    // Waited unseen past its grace (live, the default): dropped
+                                    if (notificationIsStale(cJSON_GetObjectItemCaseSensitive(cr, "live"), fname,
+                                                            notifWatchTick, notifWatchTime, haveTime, mtime.tv_sec)) {
+                                        remove(fullPath.c_str());
+                                        continue;
+                                    }
+
+                                    const cJSON* priorityObj = cJSON_GetObjectItemCaseSensitive(cr, "priority");
+
+                                    NotifData nd;
+                                    nd.priority = cJSON_IsNumber(priorityObj) ? (int)priorityObj->valuedouble : 20;
+                                    nd.mtime    = mtime;
+
+                                    // Prune before copying strings — skip heap allocs for non-qualifiers.
+                                    if (topCount == slotsWanted) {
+                                        if (!isBetter(nd, topSlots[topCount - 1])) continue;
+                                    }
+
+                                    const cJSON* titleObj    = cJSON_GetObjectItemCaseSensitive(cr, "title");
+                                    const cJSON* fontSizeObj = cJSON_GetObjectItemCaseSensitive(cr, "font_size");
+                                    const cJSON* durationObj = cJSON_GetObjectItemCaseSensitive(cr, "duration");
+                                    const cJSON* showTimeObj = cJSON_GetObjectItemCaseSensitive(cr, "show_time");
+                                    const cJSON* alignmentObj = cJSON_GetObjectItemCaseSensitive(cr, "alignment");
+                                    const cJSON* splitTypeObj = cJSON_GetObjectItemCaseSensitive(cr, "split_type");
+                                    const cJSON* silentObj    = cJSON_GetObjectItemCaseSensitive(cr, "silent");
+
+                                    // Shown time: when the file was written (like a phone's post time), so
+                                    // one that waited while the overlay was closed keeps its own time. Both
+                                    // are POSIX UTC (libnx fsdev), formatted the same way. Without a time, or
+                                    // with one ahead of the clock, show() stamps the current time.
+                                    if (haveTime && mtime.tv_sec <= time(nullptr))
+                                        ult::formatTimestamp(mtime.tv_sec, nd.timestamp, sizeof(nd.timestamp));
+                                    nd.showTime = !(cJSON_IsString(showTimeObj) && showTimeObj->valuestring && strcmp(showTimeObj->valuestring, ult::FALSE_STR.c_str()) == 0);
+                                    // "silent": "true" (or true): shown without the notification sound
+                                    nd.silent   = cJSON_IsTrue(silentObj) ||
+                                                  (cJSON_IsString(silentObj) && silentObj->valuestring && strcmp(silentObj->valuestring, ult::TRUE_STR.c_str()) == 0);
+                                    nd.fname    = fname;
+                                    nd.text     = textObj->valuestring;
+                                    nd.title    = (cJSON_IsString(titleObj) && titleObj->valuestring) ? titleObj->valuestring : "";
+                                    nd.fontSize = cJSON_IsNumber(fontSizeObj) ? std::clamp((int)fontSizeObj->valuedouble, 8, 48)
+                                                                              : (nd.title.empty() ? 26 : 24);
+                                    nd.duration = cJSON_IsNumber(durationObj)
+                                        ? ((int)durationObj->valuedouble == 0 ? -1 : std::clamp((int)durationObj->valuedouble, 500, 30000))
+                                        : 0;
+
+                                    const bool alignmentExplicit = cJSON_IsString(alignmentObj) && alignmentObj->valuestring && alignmentObj->valuestring[0];
+                                    nd.alignment = alignmentExplicit ? alignmentObj->valuestring
+                                                                     : (nd.title.empty() ? "" : ult::LEFT_STR);
+                                    // Pass the explicit split_type through; unset = auto
+                                    nd.splitTypeStr = (cJSON_IsString(splitTypeObj) && splitTypeObj->valuestring)
+                                                      ? splitTypeObj->valuestring : "";
+
+                                    int pos = topCount;
+                                    while (pos > 0 && isBetter(nd, topSlots[pos - 1])) --pos;
+
+                                    if (pos < slotsWanted) {
+                                        if (topCount < slotsWanted) ++topCount;
+                                        for (int i = topCount - 1; i > pos; --i)
+                                            topSlots[i] = std::move(topSlots[i - 1]);
+                                        topSlots[pos] = std::move(nd);
+                                    }
+                                }
+                                closedir(dir);
+
+                                // ── Dispatch ────────────────────────────────────────────────────
+                                if (notification) {
+                                    for (int i = 0; i < topCount; ++i) {
+                                        if (notification->activeCount() >= maxNotifications) break;
+                                        const NotifData& nd = topSlots[i];
+                                        // Resume: stagger expiry so earlier slots fade first.
+                                        // Slot 0 of N loses (N-1) seconds, slot 1 loses (N-2), …, last loses 0.
+                                        const int baseDuration = nd.duration > 0 ? nd.duration : 4000;
+                                        const u32 duration = nd.duration == -1 ? 0u
+                                            : (firstPoll && topCount > 1)
+                                                ? static_cast<u32>(std::max(500, baseDuration - (topCount - 1 - i) * 200))
+                                                : static_cast<u32>(baseDuration);
+                                        notification->show(nd.text, nd.fontSize, nd.priority,
+                                                           nd.fname, nd.title, duration,
+                                                           false, firstPoll, nd.showTime,
+                                                           nd.alignment,
+                                                           nd.splitTypeStr,
+                                                           nd.timestamp,
+                                                           nd.silent);
+                                    }
+                                }
+
+                            } // end dispatch branch
+
+                        } else {
+                            // Notifications disabled: delete all .notify files.
+                            struct dirent* entry;
+                            static std::string fullPath;
+
+                            while ((entry = readdir(dir)) != nullptr) {
+                                if (entry->d_type != DT_REG) continue;
+
+                                const char*  fname = entry->d_name;
+                                const size_t len   = strlen(fname);
+
+                                if (len > 7 && strcmp(fname + len - 7, ".notify") == 0) {
+                                    fullPath.clear();
+                                    fullPath = ult::NOTIFICATIONS_PATH;
+                                    fullPath.append(fname, len);
+                                    remove(fullPath.c_str());
+                                }
+                            }
+                            closedir(dir);
+                        }
+                    }
+                }
+            }
+        }
+
+        // The MINUS button alone (both backgroundEventPoller variants): a press dismisses the
+        // topmost notification, a 3 s hold toggles notifications (notifications_hotkey).
+        // Consumed from shData's keys when it acts.
+        static void handleMinusKey(SharedThreadData* shData, u64 nowTick, bool& minusHoldArmed, u64& minusHoldStartTick) {
+            // KEY_MINUS: dismiss topmost notification, consume key
+            // Fires whether overlay is open or hidden.
+            // Skipped if MINUS is (part of) a launch combo, or if
+            // other buttons are also held (which means it's mid-combo).
+            if ((shData->keysDown & KEY_MINUS)
+                && !(shData->keysHeld & ~KEY_MINUS & ALL_KEYS_MASK)
+                && tsl::cfg::launchCombo  != KEY_MINUS
+                && tsl::cfg::launchCombo2 != KEY_MINUS
+                && notification && notification->isActive()) {
+                notification->dismissFront();
+                shData->keysDown &= ~KEY_MINUS;
+                shData->keysHeld &= ~KEY_MINUS;
+            }
+
+            // KEY_MINUS: hold 3s to toggle notifications
+            if (ult::useNotificationsHotkey && tsl::cfg::launchCombo  != KEY_MINUS
+                                            && tsl::cfg::launchCombo2 != KEY_MINUS) {
+                const bool minusAlone = (shData->keysHeld & KEY_MINUS)
+                                     && !(shData->keysHeld & ~KEY_MINUS & ALL_KEYS_MASK);
+                if (minusAlone) {
+                    if (!minusHoldArmed) {
+                        minusHoldArmed     = true;
+                        minusHoldStartTick = nowTick;
+                    } else if (armTicksToNs(nowTick - minusHoldStartTick) >= 3'000'000'000ULL) {
+                        minusHoldArmed = false;
+                        ult::useNotifications = !ult::useNotifications;
+                        ult::setIniFileValue(
+                            ult::ULTRAHAND_CONFIG_INI_PATH,
+                            ult::ULTRAHAND_PROJECT_NAME,
+                            "notifications",
+                            ult::useNotifications ? ult::TRUE_STR : ult::FALSE_STR
+                        );
+                        if (ult::useNotifications) {
+                            if (!ult::isFile(ult::NOTIFICATIONS_FLAG_FILEPATH)) {
+                                if (FILE* f = std::fopen(ult::NOTIFICATIONS_FLAG_FILEPATH.c_str(), "w"))
+                                    std::fclose(f);
+                            }
+                            if (notification)
+                                notification->show(ult::NOTIFY_HEADER + ult::API_NOTIFICATIONS_ENABLED, 22, 0);
+                        } else {
+                            ult::deleteFileOrDirectory(ult::NOTIFICATIONS_FLAG_FILEPATH);
+                            if (notification)
+                                notification->show(ult::NOTIFY_HEADER + ult::API_NOTIFICATIONS_DISABLED, 22, 0);
+                        }
+                        shData->keysDown &= ~KEY_MINUS;
+                        shData->keysHeld &= ~KEY_MINUS;
+                    }
+                } else {
+                    minusHoldArmed = false;
+                }
+            }
+        }
+
         /**
          * @brief Background event polling loop thread
          *
@@ -19870,7 +20144,14 @@ namespace tsl {
             tsl::hlp::loadEntryKeyCombos();   // the overlays' and packages' launch combos (overlays.ini, packages.ini)
             u64 prevButtons = 0;
             const u64 startNs = ult::nowNs();   // (launch combos wait 150 ms after the start, as on Switch 1)
+            // Notifications, as the Switch 1 poller: their files, and the MINUS button
+            const u64 notifWatchTick = armGetSystemTick();
+            const time_t notifWatchTime = time(nullptr);
+            u64 lastNotifCheck = 0;
+            u64 minusHoldStartTick = 0;
+            bool minusHoldArmed = false;
             while (shData->running.load(std::memory_order_acquire)) {
+                const u64 nowTick = armGetSystemTick();
                 UltrahandBackendInput bi{};
                 uhBackendGetInput(&bi);
                 const u64 held = bi.buttons;
@@ -19880,7 +20161,6 @@ namespace tsl {
                     std::lock_guard<std::mutex> lock(shData->dataMutex);
                     shData->keysDown = down;
                     shData->keysHeld = held;
-                    shData->keysDownPending |= down;
                     shData->joyStickPosLeft  = { bi.lstick_x, bi.lstick_y };
                     shData->joyStickPosRight = { bi.rstick_x, bi.rstick_y };
                     shData->touchState       = { 0 };
@@ -19919,6 +20199,14 @@ namespace tsl {
                         ult::internalTouchReleased.store(false, std::memory_order_release);
                 } else {
                     ult::internalTouchReleased.store(true, std::memory_order_release);
+                }
+                pollNotificationFiles(nowTick, lastNotifCheck, notifWatchTick, notifWatchTime);
+                // MINUS (dismiss / hold to toggle notifications) before the keys reach the overlay,
+                // which then does not see a MINUS that acted here
+                {
+                    std::lock_guard<std::mutex> lock(shData->dataMutex);
+                    handleMinusKey(shData, nowTick, minusHoldArmed, minusHoldStartTick);
+                    shData->keysDownPending |= shData->keysDown;
                 }
                 // HOME or power hides the overlay, as the Switch 1 poller does on their events
                 if (bi.hide_pressed && shData->overlayOpen && !disableHiding) {
@@ -20266,217 +20554,7 @@ namespace tsl {
                     }
 
                     // Process notification files every 300ms (the lock only when it is due)
-                    if (armTicksToNs(nowTick - lastNotifCheck) >= 300'000'000ULL) {
-                        std::lock_guard<std::mutex> jsonLock(notificationJsonMutex);
-                        if (!powerOffPending.load(std::memory_order_acquire)) {
-                            lastNotifCheck = nowTick;
-
-                            DIR* dir = opendir(ult::NOTIFICATIONS_PATH.c_str());
-                            if (dir) {
-
-                                if (ult::useNotifications) {
-                                    static u32 seenGeneration = UINT32_MAX;
-                                    const u32 curGen = notificationGeneration.load(std::memory_order_acquire);
-                                    const bool firstPoll = (seenGeneration != curGen);
-                                    if (firstPoll) seenGeneration = curGen;
-                                    const std::string& notifPath = ult::NOTIFICATIONS_PATH;
-
-                                    if (!firstPoll && notification && notification->activeCount() >= maxNotifications) {
-                                        closedir(dir);
-                                    } else {
-
-                                        // ── Single-pass: stat + JSON read + top-N insertion ─────────────
-                                        // No candidates vector — filenames never heap-copied unless they
-                                        // beat the current worst slot. Safe on small heap threads.
-                                        struct NotifData {
-                                            std::string fname, text, title;
-                                            struct timespec mtime;
-                                            int priority, fontSize;
-                                            int duration = 0;
-                                            bool showTime;
-                                            bool silent = false;   // "silent": no sound
-                                            std::string alignment;
-                                            std::string splitTypeStr; // "char"/"word" explicit, empty = auto
-                                            char timestamp[10] = {}; 
-                                        };
-                                        static NotifData topSlots[NotificationPrompt::MAX_VISIBLE];
-                                        static int topCount = 0;
-                                        topCount = 0;
-
-                                        const int activeNow   = notification ? notification->activeCount() : 0;
-                                        const int slotsWanted = firstPoll
-                                            ? (maxNotifications - activeNow)
-                                            : 1;
-
-                                        auto isBetter = [](const NotifData& a, const NotifData& b) noexcept {
-                                            if (a.priority != b.priority) return a.priority > b.priority;
-                                            if (a.mtime.tv_sec  != b.mtime.tv_sec)  return a.mtime.tv_sec  < b.mtime.tv_sec;
-                                            return a.mtime.tv_nsec < b.mtime.tv_nsec;
-                                        };
-
-                                        static std::string fullPath;
-                                        struct dirent* entry;
-
-                                        while ((entry = readdir(dir)) != nullptr) {
-                                            if (entry->d_type != DT_REG) continue;
-
-                                            const char*  fname = entry->d_name;
-                                            const size_t len   = strlen(fname);
-
-                                            if (len <= 7 || strcmp(fname + len - 7, ".notify") != 0)
-                                                continue;
-
-                                            if (notification && notification->hasActiveFile(fname))
-                                                continue;
-                                            
-                                            // ── Flag check: suppress & delete if {APP_NAME}.flag exists ──────
-                                            {
-                                                const char* dash = strchr(fname, '-');
-                                                if (dash) {
-                                                    static std::string flagPath;
-                                                    flagPath  = ult::NOTIFICATIONS_FLAGS_PATH;
-                                                    flagPath.append(fname, dash - fname);  // extract APP_NAME
-                                                    flagPath += ".flag";
-                                            
-                                                    if (ult::isFile(flagPath)) {
-                                                        fullPath  = notifPath;
-                                                        fullPath += fname;
-                                                        remove(fullPath.c_str());
-                                                        continue;
-                                                    }
-                                                }
-                                            }
-                                            // ── End flag check ────────────────────────────────────────────────
-                                            
-                                            fullPath  = notifPath;
-                                            fullPath += fname;
-                                            
-                                            struct stat fileStat;
-                                            struct timespec mtime = {0, 0};
-                                            const bool haveTime = stat(fullPath.c_str(), &fileStat) == 0;
-                                            if (haveTime) mtime = fileStat.st_mtim;
-
-                                            std::unique_ptr<ult::json_t, ult::JsonDeleter> r(
-                                                ult::readJsonFromFile(fullPath), ult::JsonDeleter());
-                                            if (!r) continue;
-
-                                            cJSON* cr = reinterpret_cast<cJSON*>(r.get());
-
-                                            const cJSON* textObj = cJSON_GetObjectItemCaseSensitive(cr, "text");
-                                            if (!cJSON_IsString(textObj) || !textObj->valuestring || !textObj->valuestring[0])
-                                                continue;
-
-                                            // Waited unseen past its grace (live, the default): dropped
-                                            if (notificationIsStale(cJSON_GetObjectItemCaseSensitive(cr, "live"), fname,
-                                                                    notifWatchTick, notifWatchTime, haveTime, mtime.tv_sec)) {
-                                                remove(fullPath.c_str());
-                                                continue;
-                                            }
-
-                                            const cJSON* priorityObj = cJSON_GetObjectItemCaseSensitive(cr, "priority");
-
-                                            NotifData nd;
-                                            nd.priority = cJSON_IsNumber(priorityObj) ? (int)priorityObj->valuedouble : 20;
-                                            nd.mtime    = mtime;
-
-                                            // Prune before copying strings — skip heap allocs for non-qualifiers.
-                                            if (topCount == slotsWanted) {
-                                                if (!isBetter(nd, topSlots[topCount - 1])) continue;
-                                            }
-
-                                            const cJSON* titleObj    = cJSON_GetObjectItemCaseSensitive(cr, "title");
-                                            const cJSON* fontSizeObj = cJSON_GetObjectItemCaseSensitive(cr, "font_size");
-                                            const cJSON* durationObj = cJSON_GetObjectItemCaseSensitive(cr, "duration");
-                                            const cJSON* showTimeObj = cJSON_GetObjectItemCaseSensitive(cr, "show_time");
-                                            const cJSON* alignmentObj = cJSON_GetObjectItemCaseSensitive(cr, "alignment");
-                                            const cJSON* splitTypeObj = cJSON_GetObjectItemCaseSensitive(cr, "split_type");
-                                            const cJSON* silentObj    = cJSON_GetObjectItemCaseSensitive(cr, "silent");
-
-                                            // Shown time: when the file was written (like a phone's post time), so
-                                            // one that waited while the overlay was closed keeps its own time. Both
-                                            // are POSIX UTC (libnx fsdev), formatted the same way. Without a time, or
-                                            // with one ahead of the clock, show() stamps the current time.
-                                            if (haveTime && mtime.tv_sec <= time(nullptr))
-                                                ult::formatTimestamp(mtime.tv_sec, nd.timestamp, sizeof(nd.timestamp));
-                                            nd.showTime = !(cJSON_IsString(showTimeObj) && showTimeObj->valuestring && strcmp(showTimeObj->valuestring, ult::FALSE_STR.c_str()) == 0);
-                                            // "silent": "true" (or true): shown without the notification sound
-                                            nd.silent   = cJSON_IsTrue(silentObj) ||
-                                                          (cJSON_IsString(silentObj) && silentObj->valuestring && strcmp(silentObj->valuestring, ult::TRUE_STR.c_str()) == 0);
-                                            nd.fname    = fname;
-                                            nd.text     = textObj->valuestring;
-                                            nd.title    = (cJSON_IsString(titleObj) && titleObj->valuestring) ? titleObj->valuestring : "";
-                                            nd.fontSize = cJSON_IsNumber(fontSizeObj) ? std::clamp((int)fontSizeObj->valuedouble, 8, 48)
-                                                                                      : (nd.title.empty() ? 26 : 24);
-                                            nd.duration = cJSON_IsNumber(durationObj)
-                                                ? ((int)durationObj->valuedouble == 0 ? -1 : std::clamp((int)durationObj->valuedouble, 500, 30000))
-                                                : 0;
-
-                                            const bool alignmentExplicit = cJSON_IsString(alignmentObj) && alignmentObj->valuestring && alignmentObj->valuestring[0];
-                                            nd.alignment = alignmentExplicit ? alignmentObj->valuestring
-                                                                             : (nd.title.empty() ? "" : ult::LEFT_STR);
-                                            // Pass the explicit split_type through; unset = auto
-                                            nd.splitTypeStr = (cJSON_IsString(splitTypeObj) && splitTypeObj->valuestring)
-                                                              ? splitTypeObj->valuestring : "";
-
-                                            int pos = topCount;
-                                            while (pos > 0 && isBetter(nd, topSlots[pos - 1])) --pos;
-
-                                            if (pos < slotsWanted) {
-                                                if (topCount < slotsWanted) ++topCount;
-                                                for (int i = topCount - 1; i > pos; --i)
-                                                    topSlots[i] = std::move(topSlots[i - 1]);
-                                                topSlots[pos] = std::move(nd);
-                                            }
-                                        }
-                                        closedir(dir);
-
-                                        // ── Dispatch ────────────────────────────────────────────────────
-                                        if (notification) {
-                                            for (int i = 0; i < topCount; ++i) {
-                                                if (notification->activeCount() >= maxNotifications) break;
-                                                const NotifData& nd = topSlots[i];
-                                                // Resume: stagger expiry so earlier slots fade first.
-                                                // Slot 0 of N loses (N-1) seconds, slot 1 loses (N-2), …, last loses 0.
-                                                const int baseDuration = nd.duration > 0 ? nd.duration : 4000;
-                                                const u32 duration = nd.duration == -1 ? 0u
-                                                    : (firstPoll && topCount > 1)
-                                                        ? static_cast<u32>(std::max(500, baseDuration - (topCount - 1 - i) * 200))
-                                                        : static_cast<u32>(baseDuration);
-                                                notification->show(nd.text, nd.fontSize, nd.priority,
-                                                                   nd.fname, nd.title, duration,
-                                                                   false, firstPoll, nd.showTime,
-                                                                   nd.alignment,
-                                                                   nd.splitTypeStr,
-                                                                   nd.timestamp,
-                                                                   nd.silent);
-                                            }
-                                        }
-
-                                    } // end dispatch branch
-
-                                } else {
-                                    // Notifications disabled: delete all .notify files.
-                                    struct dirent* entry;
-                                    static std::string fullPath;
-
-                                    while ((entry = readdir(dir)) != nullptr) {
-                                        if (entry->d_type != DT_REG) continue;
-
-                                        const char*  fname = entry->d_name;
-                                        const size_t len   = strlen(fname);
-
-                                        if (len > 7 && strcmp(fname + len - 7, ".notify") == 0) {
-                                            fullPath.clear();
-                                            fullPath = ult::NOTIFICATIONS_PATH;
-                                            fullPath.append(fname, len);
-                                            remove(fullPath.c_str());
-                                        }
-                                    }
-                                    closedir(dir);
-                                }
-                            }
-                        }
-                    }
+                    pollNotificationFiles(nowTick, lastNotifCheck, notifWatchTick, notifWatchTime);
                     
                     // Combine inputs from both controllers
                     const u64 kDown_p1 = padGetButtonsDown(&pad_p1);
@@ -20575,57 +20653,7 @@ namespace tsl {
                     }
                     #endif
                     
-                    // KEY_MINUS: dismiss topmost notification, consume key
-                    // Fires whether overlay is open or hidden.
-                    // Skipped if MINUS is (part of) a launch combo, or if
-                    // other buttons are also held (which means it's mid-combo).
-                    if ((shData->keysDown & KEY_MINUS)
-                        && !(shData->keysHeld & ~KEY_MINUS & ALL_KEYS_MASK)
-                        && tsl::cfg::launchCombo  != KEY_MINUS
-                        && tsl::cfg::launchCombo2 != KEY_MINUS
-                        && notification && notification->isActive()) {
-                        notification->dismissFront();
-                        shData->keysDown &= ~KEY_MINUS;
-                        shData->keysHeld &= ~KEY_MINUS;
-                    }
-
-                    // KEY_MINUS: hold 3s to toggle notifications
-                    if (ult::useNotificationsHotkey && tsl::cfg::launchCombo  != KEY_MINUS
-                                                    && tsl::cfg::launchCombo2 != KEY_MINUS) {
-                        const bool minusAlone = (shData->keysHeld & KEY_MINUS)
-                                             && !(shData->keysHeld & ~KEY_MINUS & ALL_KEYS_MASK);
-                        if (minusAlone) {
-                            if (!minusHoldArmed) {
-                                minusHoldArmed     = true;
-                                minusHoldStartTick = nowTick;
-                            } else if (armTicksToNs(nowTick - minusHoldStartTick) >= 3'000'000'000ULL) {
-                                minusHoldArmed = false;
-                                ult::useNotifications = !ult::useNotifications;
-                                ult::setIniFileValue(
-                                    ult::ULTRAHAND_CONFIG_INI_PATH,
-                                    ult::ULTRAHAND_PROJECT_NAME,
-                                    "notifications",
-                                    ult::useNotifications ? ult::TRUE_STR : ult::FALSE_STR
-                                );
-                                if (ult::useNotifications) {
-                                    if (!ult::isFile(ult::NOTIFICATIONS_FLAG_FILEPATH)) {
-                                        if (FILE* f = std::fopen(ult::NOTIFICATIONS_FLAG_FILEPATH.c_str(), "w"))
-                                            std::fclose(f);
-                                    }
-                                    if (notification)
-                                        notification->show(ult::NOTIFY_HEADER + ult::API_NOTIFICATIONS_ENABLED, 22, 0);
-                                } else {
-                                    ult::deleteFileOrDirectory(ult::NOTIFICATIONS_FLAG_FILEPATH);
-                                    if (notification)
-                                        notification->show(ult::NOTIFY_HEADER + ult::API_NOTIFICATIONS_DISABLED, 22, 0);
-                                }
-                                shData->keysDown &= ~KEY_MINUS;
-                                shData->keysHeld &= ~KEY_MINUS;
-                            }
-                        } else {
-                            minusHoldArmed = false;
-                        }
-                    }
+                    handleMinusKey(shData, nowTick, minusHoldArmed, minusHoldStartTick);
 
                     // Check main launch combo first (highest priority)
                     if ((((shData->keysHeld & tsl::cfg::launchCombo) == tsl::cfg::launchCombo) && shData->keysDown & tsl::cfg::launchCombo)) {
