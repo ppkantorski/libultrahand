@@ -1678,6 +1678,14 @@ namespace tsl {
 
     // Renderer
     
+    // HiDPI drawing (Switch 2): compiled in where the VI2 backend is and the overlay does not opt
+    // out (ULTRAHAND_NO_HIDPI: it writes the framebuffer itself). See Renderer::s_hidpi.
+    #if defined(ULTRAHAND_OUNCE_BACKEND) && !defined(ULTRAHAND_NO_HIDPI)
+        #define TSL_HIDPI 1
+    #else
+        #define TSL_HIDPI 0
+    #endif
+
     namespace gfx {
         TESLA_OPT_SPEED_PUSH
 
@@ -1965,15 +1973,15 @@ namespace tsl {
                 StringHold(const StringHold&) = delete;
                 StringHold& operator=(const StringHold&) = delete;
 
-                const Glyph* get(u32 character, bool monospace, u32 fontSize, bool notification) {
+                const Glyph* get(u32 character, bool monospace, u32 fontSize, bool notification, bool phys = false) {
                     auto& cache = notification ? s_notificationGlyphCache : s_sharedGlyphCache;
                     if (s_initialized) {
-                        const auto it = cache.find(generateCacheKey(character, monospace, fontSize));
+                        const auto it = cache.find(generateCacheKey(character, monospace, fontSize) | (phys ? kPhysKey : 0ULL));
                         if (it != cache.end()) return it->second.get();
                     }
                     s_cacheMutex.unlock_shared(); m_held = false;
                     m_miss = getOrCreateGlyphInternal(character, monospace, fontSize,
-                                                      notification ? CacheType::Notification : CacheType::Regular);
+                                                      notification ? CacheType::Notification : CacheType::Regular, phys);
                     s_cacheMutex.lock_shared(); m_held = true;
                     return m_miss.get();
                 }
@@ -2000,8 +2008,12 @@ namespace tsl {
             };
         private:
         
-            static std::shared_ptr<Glyph> getOrCreateGlyphInternal(u32 character, bool monospace, u32 fontSize, CacheType cacheType) {
-                const u64 key = generateCacheKey(character, monospace, fontSize);
+            // phys: the glyph rasterised at 1.5x the size (HiDPI; its own cache key, kPhysKey)
+            static constexpr u64 kPhysKey = 1ULL << 62;
+            static std::shared_ptr<Glyph> getOrCreateGlyphInternal(u32 character, bool monospace, u32 fontSize, CacheType cacheType,
+                                                                   bool phys = false) {
+                const u64 key = generateCacheKey(character, monospace, fontSize) | (phys ? kPhysKey : 0ULL);
+                const float fs = phys ? static_cast<float>(fontSize) * 1.5f : static_cast<float>(fontSize);
                 auto& targetCache = (cacheType == CacheType::Notification)
                                   ? s_notificationGlyphCache : s_sharedGlyphCache;
         
@@ -2031,10 +2043,10 @@ namespace tsl {
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 // As Switch 1 sizes its fonts (see tsl::kS1Ascent): per em, the standard
                 // font's capitals at Switch 1's height
-                glyph->currFontSize = stbtt_ScaleForMappingEmToPixels(glyph->currFont, fontSize) *
+                glyph->currFontSize = stbtt_ScaleForMappingEmToPixels(glyph->currFont, fs) *
                                       (glyph->currFont->data == tsl::ounceStdData ? tsl::ounceStdScale : 1.0f);
             #else
-                glyph->currFontSize = stbtt_ScaleForPixelHeight(glyph->currFont, fontSize);
+                glyph->currFontSize = stbtt_ScaleForPixelHeight(glyph->currFont, fs);
             #endif
                 glyph->codepoint = character;
         
@@ -2048,7 +2060,7 @@ namespace tsl {
                     int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
                     if (stbtt_GetCodepointBox(glyph->currFont, static_cast<int>(character), &bx0, &by0, &bx1, &by1) &&
                         by1 > by0 && bx1 > bx0) {
-                        const float px1 = fontSize / s1ext::kUpem;   // Switch 1: pixels per its font unit
+                        const float px1 = fs / s1ext::kUpem;   // Switch 1: pixels per its font unit
                         const float s   = static_cast<float>(s1->y1 - s1->y0) * px1 / static_cast<float>(by1 - by0);
                         glyph->currFontSize = s;
                         glyph->shiftX = (s1->x0 + s1->x1) * 0.5f * px1 - (bx0 + bx1) * 0.5f * s;
@@ -2067,7 +2079,7 @@ namespace tsl {
                                            &glyph->xAdvance, &yAdvance);
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 if (s1)   // Switch 1's advance, in this glyph's units (advance x currFontSize)
-                    glyph->xAdvance = static_cast<int>(s1->adv * (fontSize / s1ext::kUpem) / glyph->currFontSize + 0.5f);
+                    glyph->xAdvance = static_cast<int>(s1->adv * (fs / s1ext::kUpem) / glyph->currFontSize + 0.5f);
             #endif
         
                 glyph->glyphBmp = stbtt_GetCodepointBitmapSubpixel(glyph->currFont,
@@ -2231,6 +2243,63 @@ namespace tsl {
 
             using Glyph = FontManager::Glyph;
 
+            // HiDPI (Switch 2; claude/switch2-hidpi-renderer-plan.md). Layout stays in
+            // cfg::FramebufferWidth x cfg::FramebufferHeight (448x720, "logical" pixels: every
+            // element, overlay and Switch 1 lays out in them). The framebuffer itself is
+            // s_physW x s_physH: the same, or 1.5x that (672x1080) with HiDPI on, decided once at
+            // the first init() (the "hidpi" setting, enough free memory, and an overlay not built
+            // with ULTRAHAND_NO_HIDPI, for overlays that write the framebuffer themselves).
+            // Clipping, bounds and the block-linear addressing (offsetWidthVar) use the physical
+            // size. Phase 1: the size only; drawing still uses logical coordinates as pixels, so
+            // with HiDPI on the UI shows at 2/3 its size, in the top-left (a pipeline test).
+            // (u16 as cfg::FramebufferWidth/Height: in comparisons they promote to int the same
+            //  way, so the lines that switched to them clip negative coordinates as before)
+            static inline u16  s_physW = 448, s_physH = 720;
+            static inline bool s_hidpi = false;
+            static bool hidpi() { return s_hidpi; }
+            static u32 physWidth()  { return s_physW; }
+            static u32 physHeight() { return s_physH; }
+            // The pixels a logical length is drawn with: round(1.5 len) with HiDPI, else len.
+            // For images made at the drawing resolution (drawBitmapRGBA4444Native).
+            static u32 physLength(u32 len) { return s_hidpi ? (len * 3u + 1u) / 2u : len; }
+        #if TSL_HIDPI
+            // Phase 2/3: each public drawing call takes logical coordinates and, with HiDPI on,
+            // maps them to physical pixels once at its entry (scaleNow), then runs as before on
+            // the physical numbers. PhysGuard marks that: drawing calls made from inside (one
+            // primitive using another) are already physical and are not mapped again.
+            //   Edges map as p(x) = floor(1.5 x), so neighbouring rectangles still meet exactly;
+            //   spans of 1-2 logical pixels (lines, borders) get round(1.5 w) = 2-3 pixels
+            //   wherever they are, so a 1 px line is 2 px everywhere, not 1 here and 2 there.
+            //   Radii and thicknesses scale as round(1.5 r).
+            static inline u32 s_physDepth = 0;
+            struct PhysGuard {
+                PhysGuard() { ++s_physDepth; }
+                ~PhysGuard() { --s_physDepth; }
+                PhysGuard(const PhysGuard&) = delete;
+                PhysGuard& operator=(const PhysGuard&) = delete;
+            };
+            static bool scaleNow() { return s_hidpi && s_physDepth == 0; }
+            static s32 hpx(s32 v) { return (v * 3) >> 1; }          // floor(1.5 v), negative too
+            static s32 hth(s32 t) { return (t * 3 + 1) >> 1; }      // round(1.5 t)
+            static void hspan(s32& p, s32& len) {
+                const s32 a = hpx(p);
+                const s32 b = (len > 0 && len <= 2) ? a + hth(len) : hpx(p + len);
+                p = a;
+                len = b - a;
+            }
+            // Scratch for the scaled bitmaps (one physical row, kept between calls)
+            static inline u8*    s_rowBuf = nullptr;
+            static inline size_t s_rowCap = 0;
+            static u8* rowBuffer(size_t bytes) {
+                if (bytes > s_rowCap) {
+                    std::free(s_rowBuf);
+                    s_rowBuf = static_cast<u8*>(std::malloc(bytes));
+                    s_rowCap = s_rowBuf ? bytes : 0;
+                }
+                return s_rowBuf;
+            }
+        #endif
+
             Renderer& operator=(Renderer&) = delete;
             
             friend class tsl::Overlay;
@@ -2379,6 +2448,14 @@ namespace tsl {
              * @param h Height
              */
             inline void enableScissoring(const u32 x, const u32 y, const u32 w, const u32 h) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {   // kept in physical pixels, as the drawing checks it
+                    s32 X = s32(x), Y = s32(y), W = s32(w), H = s32(h);
+                    hspan(X, W); hspan(Y, H);
+                    this->m_scissorStack[this->m_scissorDepth++] = {u32(X), u32(Y), u32(X + W), u32(Y + H)};
+                    return;
+                }
+            #endif
                 this->m_scissorStack[this->m_scissorDepth++] = {x, y, x + w, y + h};
             }
             
@@ -2397,6 +2474,15 @@ namespace tsl {
              * @param color Color
              */
             inline void setPixel(const u32 x, const u32 y, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {   // a logical pixel: its 1-2 x 1-2 physical block
+                    PhysGuard g;
+                    const s32 X0 = hpx(s32(x)), X1 = hpx(s32(x) + 1), Y0 = hpx(s32(y)), Y1 = hpx(s32(y) + 1);
+                    for (s32 yy = Y0; yy < Y1; ++yy)
+                        for (s32 xx = X0; xx < X1; ++xx) setPixel(u32(xx), u32(yy), color);
+                    return;
+                }
+            #endif
                 const u32 offset = this->getPixelOffset(x, y);
                 if (offset != UINT32_MAX) [[likely]] {
                     Color* framebuffer = static_cast<Color*>(this->m_currentFramebuffer);
@@ -2440,6 +2526,15 @@ namespace tsl {
              * @param color Color
              */
             inline void setPixelBlendSrc(const u32 x, const u32 y, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {   // a logical pixel: its 1-2 x 1-2 physical block
+                    PhysGuard g;
+                    const s32 X0 = hpx(s32(x)), X1 = hpx(s32(x) + 1), Y0 = hpx(s32(y)), Y1 = hpx(s32(y) + 1);
+                    for (s32 yy = Y0; yy < Y1; ++yy)
+                        for (s32 xx = X0; xx < X1; ++xx) setPixelBlendSrc(u32(xx), u32(yy), color);
+                    return;
+                }
+            #endif
                 const u32 offset = this->getPixelOffset(x, y);
                 if (offset == UINT32_MAX) [[unlikely]]
                     return;
@@ -2463,6 +2558,15 @@ namespace tsl {
 
             // Compromise version - keep framebuffer lookup but inline the rest
             inline void setPixelBlendDst(const u32 x, const u32 y, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {   // a logical pixel: its 1-2 x 1-2 physical block
+                    PhysGuard g;
+                    const s32 X0 = hpx(s32(x)), X1 = hpx(s32(x) + 1), Y0 = hpx(s32(y)), Y1 = hpx(s32(y) + 1);
+                    for (s32 yy = Y0; yy < Y1; ++yy)
+                        for (s32 xx = X0; xx < X1; ++xx) setPixelBlendDst(u32(xx), u32(yy), color);
+                    return;
+                }
+            #endif
                 const u32 offset = this->getPixelOffset(x, y);
                 if (offset == UINT32_MAX) [[unlikely]]
                     return;
@@ -2482,13 +2586,22 @@ namespace tsl {
             }
 
             inline void drawRect(const s32 x, const s32 y, const s32 w, const s32 h, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); hspan(Y, H);
+                    drawRect(X, Y, W, H, color);
+                    return;
+                }
+            #endif
                 if (w <= 0 || h <= 0) [[unlikely]] return;
                 
                 // Calculate clipped bounds
                 const s32 x_start = x < 0 ? 0 : x;
                 const s32 y_start = y < 0 ? 0 : y;
-                const s32 x_end = (x + w > cfg::FramebufferWidth) ? cfg::FramebufferWidth : x + w;
-                const s32 y_end = (y + h > cfg::FramebufferHeight) ? cfg::FramebufferHeight : y + h;
+                const s32 x_end = (x + w > s_physW) ? s_physW : x + w;
+                const s32 y_end = (y + h > s_physH) ? s_physH : y + h;
                 
                 // Early exit if completely outside bounds
                 if (x_start >= x_end || y_start >= y_end) [[unlikely]] return;
@@ -2604,14 +2717,23 @@ namespace tsl {
             }
 
             inline void drawRectMultiThreaded(const s32 x, const s32 y, const s32 w, const s32 h, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); hspan(Y, H);
+                    drawRectMultiThreaded(X, Y, W, H, color);
+                    return;
+                }
+            #endif
                 // Early exit for invalid dimensions
                 if (w <= 0 || h <= 0) return;
                 
                 // Calculate clipped bounds
                 const s32 x_start = x < 0 ? 0 : x;
                 const s32 y_start = y < 0 ? 0 : y;
-                const s32 x_end = (x + w > cfg::FramebufferWidth) ? cfg::FramebufferWidth : x + w;
-                const s32 y_end = (y + h > cfg::FramebufferHeight) ? cfg::FramebufferHeight : y + h;
+                const s32 x_end = (x + w > s_physW) ? s_physW : x + w;
+                const s32 y_end = (y + h > s_physH) ? s_physH : y + h;
                 
                 // Early exit if completely outside bounds
                 if (x_start >= x_end || y_start >= y_end) return;
@@ -2639,6 +2761,15 @@ namespace tsl {
             }
 
             inline void drawRectAdaptive(s32 x, s32 y, s32 w, s32 h, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); hspan(Y, H);
+                    drawRectAdaptive(X, Y, W, H, color);
+                    return;
+                }
+            #endif
                 if (!ult::limitedMemory)
                     drawRectMultiThreaded(x, y, w, h, color);
                 else
@@ -2656,28 +2787,42 @@ namespace tsl {
              * @param color Color
              */
             inline void drawEmptyRect(s32 x, s32 y, s32 w, s32 h, Color color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {   // its 1 px outline, 2 px wide
+                    PhysGuard g;
+                    if (w <= 0 || h <= 0) return;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); hspan(Y, H);
+                    const s32 t = std::min(std::min(hth(1), W), H);
+                    drawRect(X, Y, W, t, color);
+                    drawRect(X, Y + H - t, W, t, color);
+                    drawRect(X, Y + t, t, H - 2 * t, color);
+                    drawRect(X + W - t, Y + t, t, H - 2 * t, color);
+                    return;
+                }
+            #endif
                 const s32 x_end = x + w - 1;
                 const s32 y_end = y + h - 1;
 
                 if (x_end < 0 || y_end < 0 ||
-                    x >= cfg::FramebufferWidth ||
-                    y >= cfg::FramebufferHeight) [[unlikely]] return;
+                    x >= s_physW ||
+                    y >= s_physH) [[unlikely]] return;
 
                 const s32 line_x_start = x < 0 ? 0 : x;
-                const s32 line_x_end   = x_end >= cfg::FramebufferWidth
-                                         ? cfg::FramebufferWidth - 1 : x_end;
+                const s32 line_x_end   = x_end >= s_physW
+                                         ? s_physW - 1 : x_end;
 
                 u16* const fb16 = reinterpret_cast<u16*>(this->m_currentFramebuffer);
                 const u32  owv  = offsetWidthVar;
                 const u8   alpha = color.a;
 
                 // ── Horizontal lines — NEON row fill (xe is exclusive) ────────────
-                if (y >= 0 && y < cfg::FramebufferHeight)
+                if (y >= 0 && y < s_physH)
                     fillRowSpanNEON(fb16,
                         blockLinearYPart(static_cast<u32>(y), owv),
                         line_x_start, line_x_end + 1, color);
 
-                if (h > 1 && y_end >= 0 && y_end < cfg::FramebufferHeight)
+                if (h > 1 && y_end >= 0 && y_end < s_physH)
                     fillRowSpanNEON(fb16,
                         blockLinearYPart(static_cast<u32>(y_end), owv),
                         line_x_start, line_x_end + 1, color);
@@ -2687,11 +2832,11 @@ namespace tsl {
                 // xPart depends only on px, so hoist it out of the row loop.
                 if (h > 2) {
                     const s32 line_y_start = (y + 1) < 0 ? 0 : (y + 1);
-                    const s32 line_y_end   = (y_end - 1) >= cfg::FramebufferHeight
-                                             ? cfg::FramebufferHeight - 1 : (y_end - 1);
+                    const s32 line_y_end   = (y_end - 1) >= s_physH
+                                             ? s_physH - 1 : (y_end - 1);
 
                     if (line_y_start <= line_y_end) {
-                        if (x >= 0 && x < cfg::FramebufferWidth) {
+                        if (x >= 0 && x < s_physW) {
                             const u32 px = static_cast<u32>(x);
                             const u32 xPartL = ((px >> 5u) << 12u) | ((px & 16u) << 3u)
                                              | ((px & 8u)  <<  1u) |  (px & 7u);
@@ -2700,7 +2845,7 @@ namespace tsl {
                                     blockLinearYPart(static_cast<u32>(yi), owv) + xPartL,
                                     color, alpha);
                         }
-                        if (w > 1 && x_end >= 0 && x_end < cfg::FramebufferWidth) {
+                        if (w > 1 && x_end >= 0 && x_end < s_physW) {
                             const u32 px = static_cast<u32>(x_end);
                             const u32 xPartR = ((px >> 5u) << 12u) | ((px & 16u) << 3u)
                                              | ((px & 8u)  <<  1u) |  (px & 7u);
@@ -2723,9 +2868,26 @@ namespace tsl {
              * @param color Color
              */
             inline void drawLine(s32 x0, s32 y0, s32 x1, s32 y1, Color color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {   // 2 px wide: a rectangle when straight
+                    PhysGuard g;
+                    if (y0 == y1 || x0 == x1) {
+                        s32 X = std::min(x0, x1), Y = std::min(y0, y1);
+                        s32 W = std::max(x0, x1) - X + 1, H = std::max(y0, y1) - Y + 1;
+                        hspan(X, W); hspan(Y, H);
+                        drawRect(X, Y, W, H, color);
+                    } else {
+                        const bool steep = std::abs(y1 - y0) > std::abs(x1 - x0);
+                        drawLine(hpx(x0), hpx(y0), hpx(x1), hpx(y1), color);
+                        drawLine(hpx(x0) + (steep ? 1 : 0), hpx(y0) + (steep ? 0 : 1),
+                                 hpx(x1) + (steep ? 1 : 0), hpx(y1) + (steep ? 0 : 1), color);
+                    }
+                    return;
+                }
+            #endif
                 // Early exit for single point
                 if (x0 == x1 && y0 == y1) {
-                    if (x0 >= 0 && y0 >= 0 && x0 < cfg::FramebufferWidth && y0 < cfg::FramebufferHeight) {
+                    if (x0 >= 0 && y0 >= 0 && x0 < s_physW && y0 < s_physH) {
                         this->setPixelBlendDst(x0, y0, color);
                     }
                     return;
@@ -2748,7 +2910,7 @@ namespace tsl {
 
                 while (true) {
                     // Bounds check and draw pixel
-                    if (x >= 0 && y >= 0 && x < cfg::FramebufferWidth && y < cfg::FramebufferHeight) {
+                    if (x >= 0 && y >= 0 && x < s_physW && y < s_physH) {
                         this->setPixelBlendDst(x, y, color);
                     }
                     
@@ -2780,6 +2942,13 @@ namespace tsl {
              * @param color Color
              */
             inline void drawDashedLine(s32 x0, s32 y0, s32 x1, s32 y1, s32 line_width, Color color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    drawDashedLine(hpx(x0), hpx(y0), hpx(x1), hpx(y1), hth(line_width), color);
+                    return;
+                }
+            #endif
                 // Source of formula: https://www.cc.gatech.edu/grads/m/Aaron.E.McClennen/Bresenham/code.html
 
                 const s32 x_min = std::min(x0, x1);
@@ -2787,7 +2956,7 @@ namespace tsl {
                 const s32 y_min = std::min(y0, y1);
                 const s32 y_max = std::max(y0, y1);
 
-                if (x_min < 0 || y_min < 0 || x_min >= cfg::FramebufferWidth || y_min >= cfg::FramebufferHeight)
+                if (x_min < 0 || y_min < 0 || x_min >= s_physW || y_min >= s_physH)
                     return;
 
                 const s32 dx = x_max - x_min;
@@ -2814,7 +2983,7 @@ namespace tsl {
                         y++;
                     }
                     rendered++;
-                    if (x < 0 || y < 0 || x >= cfg::FramebufferWidth || y >= cfg::FramebufferHeight)
+                    if (x < 0 || y < 0 || x >= s_physW || y >= s_physH)
                         continue;
                     if (x <= x_max && y <= y_max) {
                         if (rendered > 0 && rendered < line_width) {
@@ -2829,6 +2998,13 @@ namespace tsl {
             }
 
             inline void drawCircle(const s32 centerX, const s32 centerY, const u16 radius, const bool filled, const Color& color, const Switch2Wheel* wheel = nullptr) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    drawCircle(hpx(centerX), hpx(centerY), static_cast<u16>(hth(radius)), filled, color, wheel);
+                    return;
+                }
+            #endif
                 // Small-radius fast path: radius ∈ {0,1,2,3}.
                 if (radius <= 3) {
                     if (filled) {
@@ -2848,8 +3024,8 @@ namespace tsl {
                         const s32 r = static_cast<s32>(radius);
                         // Clamp to framebuffer bounds here (not just scissor) so that
                         // blockLinearYPart never receives a negative or out-of-range row.
-                        s32 clip_left   = 0,                                       clip_right  = static_cast<s32>(cfg::FramebufferWidth);
-                        s32 clip_top    = std::max(centerY - r, 0),                clip_bottom = std::min(centerY + r, static_cast<s32>(cfg::FramebufferHeight) - 1);
+                        s32 clip_left   = 0,                                       clip_right  = static_cast<s32>(s_physW);
+                        s32 clip_top    = std::max(centerY - r, 0),                clip_bottom = std::min(centerY + r, static_cast<s32>(s_physH) - 1);
                         if (clip_top > clip_bottom) return;
                         if (this->m_scissorDepth != 0) [[unlikely]] {
                             const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
@@ -2897,9 +3073,9 @@ namespace tsl {
                 
                 const s32 bound = radius + 2;
                 s32 clip_left   = std::max(0, centerX - bound);
-                s32 clip_right  = std::min(static_cast<s32>(cfg::FramebufferWidth),  centerX + bound);
+                s32 clip_right  = std::min(static_cast<s32>(s_physW),  centerX + bound);
                 s32 clip_top    = std::max(0, centerY - bound);
-                s32 clip_bottom = std::min(static_cast<s32>(cfg::FramebufferHeight), centerY + bound);
+                s32 clip_bottom = std::min(static_cast<s32>(s_physH), centerY + bound);
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
                     clip_left   = std::max(clip_left,   static_cast<s32>(sc.x));
@@ -3023,15 +3199,22 @@ namespace tsl {
             // only at the inner and outer edges so the stroke stays smooth but solid.
             inline void drawRing(const s32 centerX, const s32 centerY, const u16 rOuter,
                                  const u16 thickness, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    drawRing(hpx(centerX), hpx(centerY), static_cast<u16>(hth(rOuter)), static_cast<u16>(hth(thickness)), color);
+                    return;
+                }
+            #endif
                 const float ro     = static_cast<float>(rOuter);
                 const float ri     = static_cast<float>(rOuter > thickness ? rOuter - thickness : 0);
                 const u8    base_a = color.a;
 
                 const s32 bound = static_cast<s32>(rOuter) + 2;
                 s32 clip_left   = std::max(0, centerX - bound);
-                s32 clip_right  = std::min(static_cast<s32>(cfg::FramebufferWidth),  centerX + bound);
+                s32 clip_right  = std::min(static_cast<s32>(s_physW),  centerX + bound);
                 s32 clip_top    = std::max(0, centerY - bound);
-                s32 clip_bottom = std::min(static_cast<s32>(cfg::FramebufferHeight), centerY + bound);
+                s32 clip_bottom = std::min(static_cast<s32>(s_physH), centerY + bound);
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
                     clip_left   = std::max(clip_left,   static_cast<s32>(sc.x));
@@ -3155,6 +3338,15 @@ namespace tsl {
             }
 
             inline void drawBorderedRoundedRect(const s32 x, const s32 y, const s32 width, const s32 height, const s32 thickness, const s32 radius, const Color& highlightColor, const Switch2Wheel* wheel = nullptr) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = width, H = height;
+                    hspan(X, W); hspan(Y, H);
+                    drawBorderedRoundedRect(X, Y, W, H, hth(thickness), hth(radius), highlightColor, wheel);
+                    return;
+                }
+            #endif
             #if USING_LIVE_LOGGING_DIRECTIVE
                 DrawTimer drawTimer_{0};
             #endif
@@ -3194,8 +3386,8 @@ namespace tsl {
                 const u8   base_a = highlightColor.a;
 
                 // Scissor bounds
-                s32 sc_x = 0, sc_xe = static_cast<s32>(cfg::FramebufferWidth);
-                s32 sc_y = 0, sc_ye = static_cast<s32>(cfg::FramebufferHeight);
+                s32 sc_x = 0, sc_xe = static_cast<s32>(s_physW);
+                s32 sc_y = 0, sc_ye = static_cast<s32>(s_physH);
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
                     sc_x  = static_cast<s32>(sc.x);
@@ -3388,7 +3580,7 @@ namespace tsl {
                                 // Skip off-screen AA pixels: getPixelOffset only checks the scissor, so a negative x / y
                                 // (border partly off the left / top edge) would wrap and write outside the framebuffer.
                                 auto aa = [&](s32 px, s32 py, const Color& c) {
-                                    if (static_cast<u32>(px) < cfg::FramebufferWidth && static_cast<u32>(py) < cfg::FramebufferHeight)
+                                    if (static_cast<u32>(px) < s_physW && static_cast<u32>(py) < s_physH)
                                         this->setPixelBlendDst(px, py, c);
                                 };
                                 aa(edgeX,  edgeY,  aaColor1);
@@ -3741,9 +3933,9 @@ namespace tsl {
                 // radius == 0: degenerate to a plain filled rectangle
                 if (radius <= 0) {
                     const s32 clip_x     = std::max({0, x, (self->m_scissorDepth ? (s32)self->m_scissorStack[self->m_scissorDepth-1].x     : 0)});
-                    const s32 clip_x_end = std::min({(s32)cfg::FramebufferWidth,  x_end, (self->m_scissorDepth ? (s32)self->m_scissorStack[self->m_scissorDepth-1].x_max : (s32)cfg::FramebufferWidth)});
+                    const s32 clip_x_end = std::min({(s32)s_physW,  x_end, (self->m_scissorDepth ? (s32)self->m_scissorStack[self->m_scissorDepth-1].x_max : (s32)s_physW)});
                     const s32 clip_y     = std::max({0, y, (self->m_scissorDepth ? (s32)self->m_scissorStack[self->m_scissorDepth-1].y     : 0)});
-                    const s32 clip_y_end = std::min({(s32)cfg::FramebufferHeight, y_end, (self->m_scissorDepth ? (s32)self->m_scissorStack[self->m_scissorDepth-1].y_max : (s32)cfg::FramebufferHeight)});
+                    const s32 clip_y_end = std::min({(s32)s_physH, y_end, (self->m_scissorDepth ? (s32)self->m_scissorStack[self->m_scissorDepth-1].y_max : (s32)s_physH)});
                     if (clip_x >= clip_x_end || clip_y >= clip_y_end) return;
                     u16* fb16 = reinterpret_cast<u16*>(self->m_currentFramebuffer);
                     for (s32 yc = std::max(startRow, clip_y); yc < std::min(endRow, clip_y_end); ++yc) {
@@ -3755,9 +3947,9 @@ namespace tsl {
         
                 // Clamp x/y extents to both framebuffer AND active scissor rectangle
                 s32 clip_x     = std::max(0, x);
-                s32 clip_x_end = std::min<s32>(cfg::FramebufferWidth, x_end);
+                s32 clip_x_end = std::min<s32>(s_physW, x_end);
                 s32 clip_y     = std::max(0, y);
-                s32 clip_y_end = std::min<s32>(cfg::FramebufferHeight, y_end);
+                s32 clip_y_end = std::min<s32>(s_physH, y_end);
                 if (self->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = self->m_scissorStack[self->m_scissorDepth - 1];
                     clip_x     = std::max(clip_x,     static_cast<s32>(sc.x));
@@ -3848,6 +4040,15 @@ namespace tsl {
              * @param color Color
              */
             inline void drawRoundedRectMultiThreaded(const s32 x, const s32 y, const s32 w, const s32 h, const s32 radius, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); hspan(Y, H);
+                    drawRoundedRectMultiThreaded(X, Y, W, H, hth(radius), color);
+                    return;
+                }
+            #endif
             #if USING_LIVE_LOGGING_DIRECTIVE
                 DrawTimer drawTimer_{3};
             #endif
@@ -3856,8 +4057,8 @@ namespace tsl {
                 // Calculate clipped bounds for early exit check
                 const s32 clampedX = std::max(0, x);
                 const s32 clampedY = std::max(0, y);
-                const s32 clampedXEnd = std::min(static_cast<s32>(cfg::FramebufferWidth), x + w);
-                const s32 clampedYEnd = std::min(static_cast<s32>(cfg::FramebufferHeight), y + h);
+                const s32 clampedXEnd = std::min(static_cast<s32>(s_physW), x + w);
+                const s32 clampedYEnd = std::min(static_cast<s32>(s_physH), y + h);
                 
                 // Early exit if nothing to draw after clamping
                 if (clampedX >= clampedXEnd || clampedY >= clampedYEnd) return;
@@ -3900,22 +4101,40 @@ namespace tsl {
              * @param color Color
              */
             inline void drawRoundedRectSingleThreaded(s32 x, s32 y, s32 w, s32 h, s32 radius, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); hspan(Y, H);
+                    drawRoundedRectSingleThreaded(X, Y, W, H, hth(radius), color);
+                    return;
+                }
+            #endif
             #if USING_LIVE_LOGGING_DIRECTIVE
                 DrawTimer drawTimer_{3};
             #endif
                 if (w <= 0 || h <= 0) return;
             
                 const s32 clampedY = std::max(0, y);
-                const s32 clampedYEnd = std::min(static_cast<s32>(cfg::FramebufferHeight), y + h);
+                const s32 clampedYEnd = std::min(static_cast<s32>(s_physH), y + h);
             
                 // Early exit if nothing to draw after clamping
-                if (x + w <= 0 || x >= static_cast<s32>(cfg::FramebufferWidth) || clampedY >= clampedYEnd)
+                if (x + w <= 0 || x >= static_cast<s32>(s_physW) || clampedY >= clampedYEnd)
                     return;
             
                 processRoundedRectChunk(this, x, y, w, h, radius, color, clampedY, clampedYEnd);
             }
             
             inline void drawRoundedRect(s32 x, s32 y, s32 w, s32 h, s32 radius, Color color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); hspan(Y, H);
+                    drawRoundedRect(X, Y, W, H, hth(radius), color);
+                    return;
+                }
+            #endif
                 if (!ult::limitedMemory)
                     drawRoundedRectMultiThreaded(x, y, w, h, radius, color);
                 else
@@ -3924,6 +4143,15 @@ namespace tsl {
             
                                                 
             inline void drawUniformRoundedRect(const s32 x, const s32 y, const s32 w, const s32 h, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); hspan(Y, H);
+                    drawUniformRoundedRect(X, Y, W, H, color);
+                    return;
+                }
+            #endif
             #if USING_LIVE_LOGGING_DIRECTIVE
                 DrawTimer drawTimer_{3};
             #endif
@@ -3931,8 +4159,8 @@ namespace tsl {
                 // Clamp to framebuffer bounds
                 s32 clip_left   = std::max(0, x);
                 s32 clip_top    = std::max(0, y);
-                s32 clip_right  = std::min(static_cast<s32>(cfg::FramebufferWidth),  x + w);
-                s32 clip_bottom = std::min(static_cast<s32>(cfg::FramebufferHeight), y + h);
+                s32 clip_right  = std::min(static_cast<s32>(s_physW),  x + w);
+                s32 clip_bottom = std::min(static_cast<s32>(s_physH), y + h);
 
                 // Also clamp to active scissor rectangle
                 if (this->m_scissorDepth != 0) [[unlikely]] {
@@ -4050,6 +4278,15 @@ namespace tsl {
                                                       const s32 w, const s32 h,
                                                       const s32 T, const Color& color,
                                                       const Switch2Wheel* wheel = nullptr) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); hspan(Y, H);
+                    drawUniformRoundedRectBorder(X, Y, W, H, hth(T), color, wheel);
+                    return;
+                }
+            #endif
             #if USING_LIVE_LOGGING_DIRECTIVE
                 DrawTimer drawTimer_{1};
             #endif
@@ -4059,8 +4296,8 @@ namespace tsl {
 
                 s32 clip_left   = std::max(0, x);
                 s32 clip_top    = std::max(0, y);
-                s32 clip_right  = std::min(static_cast<s32>(cfg::FramebufferWidth),  x + w);
-                s32 clip_bottom = std::min(static_cast<s32>(cfg::FramebufferHeight), y + h);
+                s32 clip_right  = std::min(static_cast<s32>(s_physW),  x + w);
+                s32 clip_bottom = std::min(static_cast<s32>(s_physH), y + h);
 
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
@@ -4440,9 +4677,246 @@ namespace tsl {
                 }
             }
             
+        #if TSL_HIDPI
+            // Bilinear taps for physical pixel i of n over a source of m pixels (centres aligned)
+            static void hidpiTap(s32 i, s32 n, s32 m, s32& i0, s32& i1, u32& f8) {
+                const float p = (static_cast<float>(i) + 0.5f) * static_cast<float>(m) / static_cast<float>(n) - 0.5f;
+                const float c = p < 0.0f ? 0.0f : (p > static_cast<float>(m - 1) ? static_cast<float>(m - 1) : p);
+                i0 = static_cast<s32>(c);
+                i1 = i0 + 1 < m ? i0 + 1 : i0;
+                f8 = static_cast<u32>((c - static_cast<float>(i0)) * 256.0f + 0.5f);
+            }
+            // Four RGBA samples (any bits per channel, given as 0..max) mixed bilinearly,
+            // premultiplied, back to straight: out[4], each 0..max
+            static void hidpiMix(const u32 a[4], const u32 b[4], const u32 c[4], const u32 d[4],
+                                 u32 fx, u32 fy, u32 maxv, u32 out[4]) {
+                const u32 wa = (256 - fx) * (256 - fy), wb = fx * (256 - fy), wc = (256 - fx) * fy, wd = fx * fy;
+                const u32 al = (a[3] * wa + b[3] * wb + c[3] * wc + d[3] * wd + 32768u) >> 16;
+                out[3] = al;
+                if (!al) { out[0] = out[1] = out[2] = 0; return; }
+                const u64 pa = a[3], pb = b[3], pc = c[3], pd = d[3];
+                for (u32 k = 0; k < 3; ++k) {
+                    const u64 v = a[k] * pa * wa + b[k] * pb * wb + c[k] * pc * wc + d[k] * pd * wd;   // x alpha x 65536
+                    const u64 den = static_cast<u64>(al) << 16;
+                    u64 r = (v + den / 2) / den;
+                    out[k] = static_cast<u32>(r > maxv ? maxv : r);
+                }
+            }
+            // Resamples a w x h bitmap (RGBA8888, or drawBitmapRGBA4444's 4444 bytes) to W x H, bilinear
+            // and premultiplied, into out (W * H * bpp bytes).
+            static void hidpiResample(const u8* src, s32 w, s32 h, s32 W, s32 H, bool is4444, u8* out) {
+                static s32 s_x0[2048], s_x1[2048];
+                static u32 s_fx[2048];
+                if (W > 2048) return;
+                for (s32 c = 0; c < W; ++c) hidpiTap(c, W, w, s_x0[c], s_x1[c], s_fx[c]);
+                const u32 bpp = is4444 ? 2u : 4u;
+                for (s32 r = 0; r < H; ++r) {
+                    s32 y0, y1; u32 fy;
+                    hidpiTap(r, H, h, y0, y1, fy);
+                    const u8* const ra = src + static_cast<size_t>(y0) * w * bpp;
+                    const u8* const rb = src + static_cast<size_t>(y1) * w * bpp;
+                    u8* q = out + static_cast<size_t>(r) * W * bpp;
+                    for (s32 c = 0; c < W; ++c, q += bpp) {
+                        u32 A[4], B[4], C[4], D[4], o[4];
+                        if (is4444) {
+                            auto un = [](const u8* p, u32 v[4]) { v[0] = p[0] >> 4; v[1] = p[0] & 15u; v[2] = p[1] >> 4; v[3] = p[1] & 15u; };
+                            un(ra + s_x0[c] * 2, A); un(ra + s_x1[c] * 2, B); un(rb + s_x0[c] * 2, C); un(rb + s_x1[c] * 2, D);
+                            hidpiMix(A, B, C, D, s_fx[c], fy, 15u, o);
+                            q[0] = static_cast<u8>((o[0] << 4) | o[1]);
+                            q[1] = static_cast<u8>((o[2] << 4) | o[3]);
+                        } else {
+                            const u8 *pa = ra + s_x0[c] * 4, *pb = ra + s_x1[c] * 4, *pc = rb + s_x0[c] * 4, *pd = rb + s_x1[c] * 4;
+                            for (u32 k = 0; k < 4; ++k) { A[k] = pa[k]; B[k] = pb[k]; C[k] = pc[k]; D[k] = pd[k]; }
+                            hidpiMix(A, B, C, D, s_fx[c], fy, 255u, o);
+                            q[0] = u8(o[0]); q[1] = u8(o[1]); q[2] = u8(o[2]); q[3] = u8(o[3]);
+                        }
+                    }
+                }
+            }
+            // The resampled bitmaps of recent frames, so an image shown frame after frame (album
+            // art, icons) is resampled once. Keyed by the source's address, size and a hash of its
+            // bytes (an image changed in place, or another one at the same address, misses).
+            // At most kHidpiCacheMax bytes, least recently drawn out first; none taken when the heap
+            // would keep less than kHidpiKeepFree.
+            struct HidpiImg { const u8* src; s32 w, h, W, H; u64 hash; u32 used; bool is4444; u8* data; size_t bytes; };
+            static constexpr u32    kHidpiSlots    = 8;
+            static constexpr size_t kHidpiCacheMax = 1024u * 1024u;
+            static constexpr u64    kHidpiKeepFree = 2ull * 1024u * 1024u;
+            static inline HidpiImg s_hImg[kHidpiSlots] = {};
+            static inline size_t   s_hBytes = 0;
+            static inline u32      s_hTick = 0;
+            static u64 hidpiHash(const u8* p, size_t n) {
+                u64 h = 0x9E3779B97F4A7C15ull ^ n;
+                size_t i = 0;
+                for (; i + 8 <= n; i += 8) { u64 v; std::memcpy(&v, p + i, 8); h = (h ^ v) * 0x100000001B3ull; h ^= h >> 29; }
+                for (; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+                return h;
+            }
+            static void hidpiDrop(HidpiImg& e) { std::free(e.data); s_hBytes -= e.bytes; e = HidpiImg{}; }
+            // The w x h bitmap resampled to W x H: from the cache, or made and kept; nullptr when it
+            // cannot be kept (too large, or memory short): the caller resamples it row by row.
+            static const u8* hidpiCached(const u8* src, s32 w, s32 h, s32 W, s32 H, bool is4444) {
+                const size_t sbytes = static_cast<size_t>(w) * h * (is4444 ? 2u : 4u);
+                const size_t bytes  = static_cast<size_t>(W) * H * (is4444 ? 2u : 4u);
+                if (bytes > kHidpiCacheMax) return nullptr;
+                const u64 hash = hidpiHash(src, sbytes);
+                ++s_hTick;
+                for (auto& e : s_hImg)
+                    if (e.data && e.src == src && e.w == w && e.h == h && e.W == W && e.H == H &&
+                        e.is4444 == is4444 && e.hash == hash) { e.used = s_hTick; return e.data; }
+                // Room: its old contents (same source and sizes) out first, then the least
+                // recently drawn until there are a free slot and the bytes
+                for (auto& e : s_hImg)
+                    if (e.data && e.src == src && e.w == w && e.h == h && e.W == W && e.H == H && e.is4444 == is4444) hidpiDrop(e);
+                for (;;) {
+                    HidpiImg* lru = nullptr;
+                    bool freeSlot = false;
+                    for (auto& e : s_hImg) {
+                        if (!e.data) freeSlot = true;
+                        else if (!lru || e.used < lru->used) lru = &e;
+                    }
+                    if ((freeSlot && s_hBytes + bytes <= kHidpiCacheMax) || !lru) break;
+                    hidpiDrop(*lru);
+                }
+                if (s_hBytes + bytes > kHidpiCacheMax || ult::ounceFreeHeapBytes() < bytes + kHidpiKeepFree) return nullptr;
+                u8* const data = static_cast<u8*>(std::malloc(bytes));
+                if (!data) return nullptr;
+                hidpiResample(src, w, h, W, H, is4444, data);
+                for (auto& e : s_hImg)
+                    if (!e.data) {
+                        e = HidpiImg{src, w, h, W, H, hash, s_hTick, is4444, data, bytes};
+                        s_hBytes += bytes;
+                        return data;
+                    }
+                std::free(data);
+                return nullptr;
+            }
+            // An RGBA8888 bitmap (sw x sh) drawn over the logical rectangle (x, y, w, h) at its
+            // physical size: resampled once (cache), then drawn by drawBitmap as it is.
+            inline void drawBitmapScaled8888(s32 x, s32 y, s32 w, s32 h, const u8* bmp, s32 sw, s32 sh) {
+                if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0 || !bmp) return;
+                const s32 X = hpx(x), Y = hpx(y), W = hpx(x + w) - X, H = hpx(y + h) - Y;
+                if (W <= 0 || H <= 0) return;
+                if (const u8* const img = hidpiCached(bmp, sw, sh, W, H, false)) {
+                    drawBitmap(X, Y, W, H, img);
+                    return;
+                }
+                u8* row = rowBuffer(static_cast<size_t>(W) * 4u);   // not kept: row by row
+                if (!row) return;
+                for (s32 r = 0; r < H; ++r) {
+                    s32 y0, y1; u32 fy;
+                    hidpiTap(r, H, sh, y0, y1, fy);
+                    const u8* ra = bmp + static_cast<size_t>(y0) * sw * 4u;
+                    const u8* rb = bmp + static_cast<size_t>(y1) * sw * 4u;
+                    for (s32 c = 0; c < W; ++c) {
+                        s32 x0, x1; u32 fx;
+                        hidpiTap(c, W, sw, x0, x1, fx);
+                        const u8 *pa = ra + x0 * 4, *pb = ra + x1 * 4, *pc = rb + x0 * 4, *pd = rb + x1 * 4;
+                        const u32 A[4] = {pa[0], pa[1], pa[2], pa[3]}, B[4] = {pb[0], pb[1], pb[2], pb[3]};
+                        const u32 C[4] = {pc[0], pc[1], pc[2], pc[3]}, D[4] = {pd[0], pd[1], pd[2], pd[3]};
+                        u32 o[4];
+                        hidpiMix(A, B, C, D, fx, fy, 255u, o);
+                        u8* q = row + c * 4;
+                        q[0] = u8(o[0]); q[1] = u8(o[1]); q[2] = u8(o[2]); q[3] = u8(o[3]);
+                    }
+                    drawBitmap(X, Y + r, W, 1, row);
+                }
+            }
+            // An RGBA4444 bitmap (drawBitmapRGBA4444's byte layout: R|G, B|A nibbles) over the logical
+            // (x, y, w, h) at its physical size: resampled once (cache), then blended by
+            // drawBitmapRGBA4444 itself when it lies inside the frame, else row by row clipped.
+            inline void drawBitmapScaled4444(s32 x, s32 y, s32 w, s32 h, const u8* data, float opacity, bool preserveAlpha) {
+                if (w <= 0 || h <= 0 || !data) return;
+                const s32 X = hpx(x), Y = hpx(y), W = hpx(x + w) - X, H = hpx(y + h) - Y;
+                if (W <= 0 || H <= 0) return;
+                const u8 alphaLimit = static_cast<u8>(0xF * opacity);
+                const s32 c0 = X < 0 ? -X : 0;
+                const s32 c1 = std::min(W, static_cast<s32>(s_physW) - X);
+                if (c0 >= c1) return;
+                const u8* const img = hidpiCached(data, w, h, W, H, true);
+                if (img && c0 == 0 && c1 == W && Y >= 0 && Y + H <= static_cast<s32>(s_physH)) {
+                    drawBitmapRGBA4444(static_cast<u32>(X), static_cast<u32>(Y), static_cast<u32>(W), static_cast<u32>(H),
+                                       img, opacity, preserveAlpha);
+                    return;
+                }
+                u8* row = img ? nullptr : rowBuffer(static_cast<size_t>(W) * 2u);
+                if (!img && !row) return;
+                auto unpack = [](const u8* p, u32 v[4]) { v[0] = p[0] >> 4; v[1] = p[0] & 15u; v[2] = p[1] >> 4; v[3] = p[1] & 15u; };
+                for (s32 r = 0; r < H; ++r) {
+                    const s32 py = Y + r;
+                    if (py < 0) continue;
+                    if (py >= static_cast<s32>(s_physH)) break;
+                    const u8* line;
+                    if (img) {
+                        line = img + static_cast<size_t>(r) * W * 2u;
+                    } else {
+                        s32 y0, y1; u32 fy;
+                        hidpiTap(r, H, h, y0, y1, fy);
+                        const u8* ra = data + static_cast<size_t>(y0) * w * 2u;
+                        const u8* rb = data + static_cast<size_t>(y1) * w * 2u;
+                        for (s32 c = c0; c < c1; ++c) {
+                            s32 x0, x1; u32 fx;
+                            hidpiTap(c, W, w, x0, x1, fx);
+                            u32 A[4], B[4], C[4], D[4], o[4];
+                            unpack(ra + x0 * 2, A); unpack(ra + x1 * 2, B); unpack(rb + x0 * 2, C); unpack(rb + x1 * 2, D);
+                            hidpiMix(A, B, C, D, fx, fy, 15u, o);
+                            u8* q = row + c * 2;
+                            q[0] = static_cast<u8>((o[0] << 4) | o[1]);
+                            q[1] = static_cast<u8>((o[2] << 4) | o[3]);
+                        }
+                        line = row;
+                    }
+                    processBMPChunk(static_cast<u32>(X + c0), static_cast<u32>(py), c1 - c0, line + c0 * 2, 0, 1,
+                                    alphaLimit, preserveAlpha);
+                }
+            }
+        #endif
+
+            /**
+             * @brief An RGBA4444 image (drawBitmapRGBA4444's byte layout) made at the drawing
+             * resolution: dw x dh pixels with HiDPI (see physLength), drawn 1:1 with its top-left
+             * at the logical (x, y). Without HiDPI the same as drawBitmapRGBA4444(x, y, dw, dh).
+             */
+            inline void drawBitmapRGBA4444Native(s32 x, s32 y, u32 dw, u32 dh, const u8* data,
+                                                 float opacity = 1.0f, bool preserveAlpha = false) {
+                if (!data || !dw || !dh) return;
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    const s32 X = hpx(x), Y = hpx(y), W = static_cast<s32>(dw), H = static_cast<s32>(dh);
+                    const s32 c0 = X < 0 ? -X : 0;
+                    const s32 c1 = std::min(W, static_cast<s32>(s_physW) - X);
+                    if (c0 >= c1) return;
+                    if (c0 == 0 && c1 == W && Y >= 0 && Y + H <= static_cast<s32>(s_physH)) {
+                        drawBitmapRGBA4444(static_cast<u32>(X), static_cast<u32>(Y), dw, dh, data, opacity, preserveAlpha);
+                        return;
+                    }
+                    const u8 alphaLimit = static_cast<u8>(0xF * opacity);
+                    for (s32 r = 0; r < H; ++r) {   // partly outside the frame: row by row, clipped
+                        const s32 py = Y + r;
+                        if (py < 0) continue;
+                        if (py >= static_cast<s32>(s_physH)) break;
+                        processBMPChunk(static_cast<u32>(X + c0), static_cast<u32>(py), c1 - c0,
+                                        data + (static_cast<size_t>(r) * W + c0) * 2u, 0, 1, alphaLimit, preserveAlpha);
+                    }
+                    return;
+                }
+            #endif
+                if (x < 0 || y < 0) return;   // (as drawBitmapRGBA4444's unsigned position)
+                drawBitmapRGBA4444(static_cast<u32>(x), static_cast<u32>(y), dw, dh, data, opacity, preserveAlpha);
+            }
+
             // --- Draw bitmap RGBA4444 ---
             inline void drawBitmapRGBA4444(const u32 x, const u32 y, const u32 imageW, const u32 imageH,
                                            const u8* preprocessedData, float opacity = 1.0f, bool preserveAlpha = false) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    drawBitmapScaled4444(s32(x), s32(y), s32(imageW), s32(imageH), preprocessedData,
+                                         opacity, preserveAlpha);
+                    return;
+                }
+            #endif
 
                 const u8 globalAlphaLimit = static_cast<u8>(0xF * opacity);
 
@@ -4461,7 +4935,7 @@ namespace tsl {
             }
             
 
-            template<bool kDark>
+            template<bool kDark, u32 kW = 448u>   // kW: the source rows' width (672: HiDPI rows)
             ALWAYS_INLINE static void drawWallpaperRows(
                 const u32 rowStart,
                 const u32 rowEnd,
@@ -4476,8 +4950,7 @@ namespace tsl {
                 const u8 bg_a,
                 const ult::WallAdj* const adj = nullptr)   // live preview of the colour sliders (6 / 8 MB)
             {
-                static constexpr u32 kW  = 448u;
-                static constexpr u32 kGW = kW / 8u; // 56 groups
+                static constexpr u32 kGW = kW / 8u; // 56 groups (84 for HiDPI rows)
             
                 // ── NEON constants — hoisted once per worker ─────────────────────────────
                 const uint8x8_t  v_mask4     = vdup_n_u8(0x0Fu);
@@ -4708,6 +5181,39 @@ namespace tsl {
                     }
                     const ult::WallAdj* const adj = wa.on ? &wa : nullptr;
             
+                #if TSL_HIDPI
+                    // HiDPI: each 672x1080 row from its nearest wallpaper row, widened to 672 px
+                    // (nearest pixel) in a row buffer and drawn by the same NEON rows. The widened
+                    // row is reused for the next frame row when it maps to the same source row.
+                    if (s_hidpi) {
+                        static constexpr u32 PW = 672u, PH = 1080u;
+                        static u32  s_pY[PH];
+                        static u32  s_pX[PW / 8u];
+                        static u16  s_sx[PW];
+                        static bool s_pReady = false;
+                        if (__builtin_expect(!s_pReady, 0)) {
+                            const u32 owv = offsetWidthVar;
+                            for (u32 yi = 0u; yi < PH; ++yi) s_pY[yi] = blockLinearYPart(yi, owv);
+                            for (u32 g = 0u; g < PW / 8u; ++g) s_pX[g] = blockLinearOffset(g * 8u, 0u);
+                            for (u32 xi = 0u; xi < PW; ++xi) s_sx[xi] = static_cast<u16>((2u * xi + 1u) / 3u);
+                            s_pReady = true;
+                        }
+                        dispatchRowChunks(PH, [=](u32 r0, u32 r1) {
+                            alignas(16) u16 row[PW];
+                            u32 last = ~0u;
+                            for (u32 Y = r0; Y < r1; ++Y) {
+                                const u32 sy = (2u * Y + 1u) / 3u;
+                                if (sy != last) {
+                                    const u16* const srow = reinterpret_cast<const u16*>(src_base) + sy * kW;
+                                    for (u32 xi = 0u; xi < PW; ++xi) row[xi] = srow[s_sx[xi]];
+                                    last = sy;
+                                }
+                                drawWallpaperRows<true, PW>(0u, 1u, framebuffer, reinterpret_cast<const u8*>(row),
+                                                            s_pY + Y, s_pX, globalAlphaLimit, 0u, 0u, 0u, bg_a, adj);
+                            }
+                        });
+                    } else
+                #endif
                     // bg is always black — always use the kDark=true fast path.
                     dispatchRowChunks(kH, [=](u32 rowStart, u32 rowEnd) {
                         drawWallpaperRows<true>(
@@ -6647,6 +7153,13 @@ namespace tsl {
              * @param bmp Pointer to bitmap data
              */
             inline void drawBitmap(s32 x, s32 y, s32 w, s32 h, const u8 *bmp) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    drawBitmapScaled8888(x, y, w, h, bmp, w, h);
+                    return;
+                }
+            #endif
                 if (w <= 0 || h <= 0) [[unlikely]] return;
                 
                 const u8* __restrict__ src = bmp;
@@ -6766,6 +7279,23 @@ namespace tsl {
                     
             
             // Optimized unified drawString method with thread safety
+            // A glyph of drawString at the logical pen (x, y): as it is, or with HiDPI on the same
+            // character rasterised at 1.5x the size (from the same hold) at 1.5x the position.
+            // The layout (pen, advances, the size drawString returns) stays the logical one.
+            inline void drawGlyphAt(FontManager::StringHold& glyphs, const FontManager::Glyph* glyph,
+                                    u32 character, bool monospace, u32 fontSize, bool notificationCache,
+                                    s32 x, s32 y, const Color& color, bool skipAlphaLimit) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    const FontManager::Glyph* pg = glyphs.get(character, monospace, fontSize, notificationCache, true);
+                    if (pg && pg->glyphBmp)
+                        renderGlyph(pg, static_cast<float>(x) * 1.5f, static_cast<float>(y) * 1.5f, color, skipAlphaLimit);
+                    return;
+                }
+            #endif
+                renderGlyph(glyph, x, y, color, skipAlphaLimit);
+            }
+
             inline std::pair<s32, s32> drawString(const std::string& originalString, bool monospace, 
                                                   const s32 x, const s32 y, const u32 fontSize, 
                                                   const Color& defaultColor, const ssize_t maxWidth = 0, 
@@ -6851,11 +7381,13 @@ namespace tsl {
                         maxY = std::max(maxY, currY + lineHeight);
                         
                         // Render if needed
+                        const s32 adv = static_cast<s32>(glyph->xAdvance * glyph->currFontSize);
                         if (draw && glyph->glyphBmp && currCharacter > 32) {
-                            renderGlyph(glyph, currX, currY, *currentColor, useNotificationCache);
+                            drawGlyphAt(glyphs, glyph, currCharacter, monospace, fontSize, useNotificationCache,
+                                        currX, currY, *currentColor, useNotificationCache);
                         }
                         
-                        currX += static_cast<s32>(glyph->xAdvance * glyph->currFontSize);
+                        currX += adv;
                     }
                 } else {
                     // UTF-8 path with special symbols support
@@ -6891,10 +7423,12 @@ namespace tsl {
                                             if (glyph) {
                                                 maxY = std::max(maxY, currY + lineHeight);
                                                 
+                                                const s32 adv = static_cast<s32>(glyph->xAdvance * glyph->currFontSize);
                                                 if (draw && glyph->glyphBmp && symChar > 32) {
-                                                    renderGlyph(glyph, currX, currY, *highlightColor, useNotificationCache);
+                                                    drawGlyphAt(glyphs, glyph, symChar, monospace, fontSize, false,
+                                                                currX, currY, *highlightColor, useNotificationCache);
                                                 }
-                                                currX += static_cast<s32>(glyph->xAdvance * glyph->currFontSize);
+                                                currX += adv;
                                             }
                                         }
                                         i += symWidth;
@@ -6951,11 +7485,13 @@ namespace tsl {
                         maxY = std::max(maxY, currY + lineHeight);
                         
                         // Render if needed
+                        const s32 adv = static_cast<s32>(glyph->xAdvance * glyph->currFontSize);
                         if (draw && glyph->glyphBmp && currCharacter > 32) {
-                            renderGlyph(glyph, currX, currY, *currentColor, useNotificationCache);
+                            drawGlyphAt(glyphs, glyph, currCharacter, monospace, fontSize, false,
+                                        currX, currY, *currentColor, useNotificationCache);
                         }
                         
-                        currX += static_cast<s32>(glyph->xAdvance * glyph->currFontSize);
+                        currX += adv;
                     }
                 }
                 
@@ -7749,11 +8285,11 @@ namespace tsl {
             inline void renderPackedBorder(const u8* const packed, const s32 bw, const s32 bh,
                                            const s32 xPos, const s32 yPos,
                                            const Color& color, bool skipAlphaLimit) {
-                if (xPos >= static_cast<s32>(cfg::FramebufferWidth) || yPos >= static_cast<s32>(cfg::FramebufferHeight) ||
+                if (xPos >= static_cast<s32>(s_physW) || yPos >= static_cast<s32>(s_physH) ||
                     xPos + bw <= 0 || yPos + bh <= 0) [[unlikely]] return;
                 s32 startX = std::max(0, -xPos), startY = std::max(0, -yPos);
-                s32 endX = std::min(bw, static_cast<s32>(cfg::FramebufferWidth) - xPos);
-                s32 endY = std::min(bh, static_cast<s32>(cfg::FramebufferHeight) - yPos);
+                s32 endX = std::min(bw, static_cast<s32>(s_physW) - xPos);
+                s32 endY = std::min(bh, static_cast<s32>(s_physH) - yPos);
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
                     startX = std::max(startX, static_cast<s32>(sc.x) - xPos);
@@ -7839,11 +8375,11 @@ namespace tsl {
             inline void renderBorderedCoverage(const u8* const border, const u8* const fill,
                                                const s32 bw, const s32 bh, const s32 xPos, const s32 yPos,
                                                const Color& color, bool skipAlphaLimit) {
-                if (xPos >= static_cast<s32>(cfg::FramebufferWidth) || yPos >= static_cast<s32>(cfg::FramebufferHeight) ||
+                if (xPos >= static_cast<s32>(s_physW) || yPos >= static_cast<s32>(s_physH) ||
                     xPos + bw <= 0 || yPos + bh <= 0) [[unlikely]] return;
                 s32 startX = std::max(0, -xPos), startY = std::max(0, -yPos);
-                s32 endX = std::min(bw, static_cast<s32>(cfg::FramebufferWidth) - xPos);
-                s32 endY = std::min(bh, static_cast<s32>(cfg::FramebufferHeight) - yPos);
+                s32 endX = std::min(bw, static_cast<s32>(s_physW) - xPos);
+                s32 endY = std::min(bh, static_cast<s32>(s_physH) - yPos);
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
                     startX = std::max(startX, static_cast<s32>(sc.x) - xPos);
@@ -7852,7 +8388,13 @@ namespace tsl {
                     endY   = std::min(endY,   static_cast<s32>(sc.y_max) - yPos);
                     if (endX <= startX || endY <= startY) return;
                 }
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // Glyphs wider than this lost their right part (UltraGB's D-pad, 134 px at 1x: 201
+                // with HiDPI). 512 covers any glyph on a 672-wide frame.
+                constexpr s32 kMaxSpan = 512;
+            #else
                 constexpr s32 kMaxSpan = 128;
+            #endif
                 const s32 span = std::min(endX - startX, kMaxSpan);
                 const u32 limit = skipAlphaLimit ? color.a : static_cast<u32>(0xF * Renderer::s_opacity);
                 u16* const fb16 = reinterpret_cast<u16*>(this->m_currentFramebuffer);
@@ -7914,15 +8456,15 @@ namespace tsl {
                                        const s32 xPos, const s32 yPos,
                                        const Color& color, bool skipAlphaLimit) {
 
-                if (xPos >= static_cast<s32>(cfg::FramebufferWidth)  ||
-                    yPos >= static_cast<s32>(cfg::FramebufferHeight)  ||
+                if (xPos >= static_cast<s32>(s_physW)  ||
+                    yPos >= static_cast<s32>(s_physH)  ||
                     xPos + glyphWidth  <= 0 ||
                     yPos + glyphHeight <= 0) [[unlikely]] return;
 
                 s32 startX = std::max(0, -xPos);
                 s32 startY = std::max(0, -yPos);
-                s32 endX   = std::min(glyphWidth,  static_cast<s32>(cfg::FramebufferWidth)  - xPos);
-                s32 endY   = std::min(glyphHeight, static_cast<s32>(cfg::FramebufferHeight) - yPos);
+                s32 endX   = std::min(glyphWidth,  static_cast<s32>(s_physW)  - xPos);
+                s32 endY   = std::min(glyphHeight, static_cast<s32>(s_physH) - yPos);
 
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
@@ -7939,7 +8481,13 @@ namespace tsl {
 
                 u16* const fb16 = reinterpret_cast<u16*>(static_cast<Color*>(this->m_currentFramebuffer));
 
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // Glyphs wider than this lost their right part (UltraGB's D-pad, 134 px at 1x: 201
+                // with HiDPI). 512 covers any glyph on a 672-wide frame.
+                constexpr s32 kMaxSpan = 512;
+            #else
                 constexpr s32 kMaxSpan = 128;
+            #endif
                 u32 colOff[kMaxSpan];
                 const s32  safeSpan   = std::min(spanW, kMaxSpan);
                 prefetchArea(fb16, xPos + startX, xPos + startX + safeSpan, yPos + startY, yPos + endY);
@@ -8251,8 +8799,7 @@ namespace tsl {
             // then queue). A linear-buffer framebuffer (not used here) still uses framebufferEnd.
             inline void flushThenWaitVSync() {
             #ifdef ULTRAHAND_OUNCE_BACKEND
-                this->waitForVSync();
-                return;
+                return;   // (Switch 2: the wait comes after submitting, in queueFrame)
             #endif
             #if ULT_GLASS_REGIONS
                 this->applyLayerPos();                   // (see setLayerPosImpl)
@@ -8278,9 +8825,13 @@ namespace tsl {
                 }
                 if (this->m_linearFb) {
                     uhBackendSubmitFrame(this->m_linearFb,
-                                         cfg::FramebufferWidth,
-                                         cfg::FramebufferHeight);
+                                         s_physW,
+                                         s_physH);
                 }
+                // The host thread reads the frame from m_linearFb (no copy is made at submit), so
+                // the next one is drawn once it has: the wait for it is here, after submitting
+                // (it paces the frames by the presents, as the vsync wait did; see waitForVSync).
+                this->waitForVSync();
                 return;
             #endif
                 Framebuffer* const fb = &this->m_framebuffer;
@@ -8339,7 +8890,26 @@ namespace tsl {
                 cfg::FramebufferWidth  = ult::DefaultFramebufferWidth;
                 cfg::FramebufferHeight = ult::DefaultFramebufferHeight;
 
-                offsetWidthVar = (((cfg::FramebufferWidth / 2) >> 4) << 3);
+            #if defined(ULTRAHAND_OUNCE_BACKEND) && !defined(ULTRAHAND_NO_HIDPI)
+                if (!this->m_initialized) {
+                    // The "hidpi" setting, and enough free memory for the larger frame and the
+                    // backend's copies of it (kHidpiMinFree: checked here, before they are taken)
+                    constexpr u64 kHidpiMinFree = 10ull * 1024 * 1024;
+                    const bool wanted = ult::parseValueFromIniSection(ult::ULTRAHAND_CONFIG_INI_PATH,
+                                            ult::ULTRAHAND_PROJECT_NAME, "hidpi") == ult::TRUE_STR;
+                    const u64 freeNow = ult::ounceFreeHeapBytes();
+                    s_hidpi = wanted && freeNow >= kHidpiMinFree &&
+                              ult::DefaultFramebufferWidth == 448 && ult::DefaultFramebufferHeight == 720;
+                    char line[128];
+                    std::snprintf(line, sizeof(line), "[ultrahand] hidpi: %s (setting %s, memory free %llu KiB)\n",
+                                  s_hidpi ? "on, 672x1080 frame" : "off", wanted ? "on" : "off",
+                                  static_cast<unsigned long long>(freeNow / 1024));
+                    uhBackendLog(line);
+                }
+            #endif
+                s_physW = static_cast<u16>(s_hidpi ? cfg::FramebufferWidth  * 3u / 2u : cfg::FramebufferWidth);
+                s_physH = static_cast<u16>(s_hidpi ? cfg::FramebufferHeight * 3u / 2u : cfg::FramebufferHeight);
+                offsetWidthVar = (((s_physW / 2) >> 4) << 3);   // (the framebuffer's: physical)
 
                 ult::correctFrameSize = (cfg::FramebufferWidth == 448 && cfg::FramebufferHeight == 720); // for detecting the correct Overlay display size
                 //cfg::LayerWidth  = cfg::ScreenWidth * (float(cfg::FramebufferWidth) / float(cfg::LayerMaxWidth));
@@ -8354,8 +8924,8 @@ namespace tsl {
                 ult::useFrostedGlass = false;
                 ult::useGlassLayer   = false;
                 this->m_fullColor    = false;
-                const size_t alignedH = (static_cast<size_t>(cfg::FramebufferHeight) + 127u) & ~size_t(127u);
-                const size_t fbBytes  = static_cast<size_t>(cfg::FramebufferWidth) * alignedH * sizeof(u16);
+                const size_t alignedH = (static_cast<size_t>(s_physH) + 127u) & ~size_t(127u);
+                const size_t fbBytes  = static_cast<size_t>(s_physW) * alignedH * sizeof(u16);
                 this->m_linearFb      = static_cast<u16*>(calloc(1, fbBytes));
                 this->m_framebuffer.fb_size = static_cast<u32>(fbBytes);
                 uhBackendSetLayerPos(static_cast<int16_t>(cfg::LayerPosX),
@@ -8490,6 +9060,7 @@ namespace tsl {
                 FontManager::cleanup();
                 std::free(s_ounceSdFont);
                 s_ounceSdFont = nullptr;
+                uhBackendReclaimFrame();   // (the host thread reads it while a frame is held)
                 free(this->m_linearFb);
                 this->m_linearFb = nullptr;
                 this->m_currentFramebuffer = nullptr;
@@ -8761,6 +9332,44 @@ namespace tsl {
             }
             
 
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // Switch 2, HiDPI plan phase 0 (claude/switch2-hidpi-renderer-plan.md): how long Tesla
+            // itself takes to draw a frame (startFrame to the hand-over in endFrame), wall time and
+            // this thread's own run time, with the free memory; one line every 10 s of drawing.
+            // (To be removed or folded into the backend's statistics once the plan is decided.)
+            struct OunceDrawStats { u64 start, runStart, wall, run, maxWall, t0; u32 n; };
+            static inline OunceDrawStats s_ounceDraw{};
+            static u64 ounceRunTicks() {
+                u64 v = 0;
+                if (R_FAILED(svcGetInfo(&v, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, TickCountInfo_Total)))
+                    return 0;
+                return v;
+            }
+            static void ounceDrawEnd() {
+                OunceDrawStats& d = s_ounceDraw;
+                if (!d.start) return;
+                const u64 now = armGetSystemTick();
+                const u64 wall = now - d.start;
+                const u64 runNow = ounceRunTicks();
+                d.wall += wall;
+                d.run  += (runNow && d.runStart) ? runNow - d.runStart : 0;
+                if (wall > d.maxWall) d.maxWall = wall;
+                ++d.n;
+                d.start = 0;
+                if (!d.t0) { d.t0 = now; return; }
+                if (armTicksToNs(now - d.t0) < 10'000'000'000ULL) return;
+                char line[200];
+                std::snprintf(line, sizeof(line),
+                              "[ultrahand] draw: %u frames, %.2f ms each (this thread ran %.2f), longest %.2f ms; "
+                              "%ux%u frame; memory free %llu KiB\n",
+                              d.n, armTicksToNs(d.wall / d.n) / 1e6, armTicksToNs(d.run / d.n) / 1e6,
+                              armTicksToNs(d.maxWall) / 1e6, s_physW, s_physH,
+                              static_cast<unsigned long long>(ult::ounceFreeHeapBytes() / 1024));
+                uhBackendLog(line);
+                d = OunceDrawStats{};
+                d.t0 = now;
+            }
+        #endif
         #if USING_LIVE_LOGGING_DIRECTIVE
             // Frame-time breakdown (full colour): where the 16.7 ms go.
             struct FrameTimes { u64 frameStart, runStart, glassPrep;
@@ -8800,6 +9409,9 @@ namespace tsl {
              * @warning Don't call this more than once before calling \ref endFrame
              */
             inline void startFrame() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                uhBackendReclaimFrame();   // m_linearFb is drawn into: not read by the host any more
+            #endif
             #if IS_STATUS_MONITOR_DIRECTIVE
                 // Frame limiter: wait before the frame is drawn rather than before it's presented,
                 // so what's shown is one interval fresher.
@@ -8869,6 +9481,8 @@ namespace tsl {
                 }
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 this->m_currentFramebuffer = this->m_linearFb;
+                s_ounceDraw.start = armGetSystemTick();
+                s_ounceDraw.runStart = ounceRunTicks();
             #else
                 this->m_currentFramebuffer = framebufferBegin(&this->m_framebuffer, nullptr);
             #endif
@@ -9117,6 +9731,9 @@ namespace tsl {
                 #if USING_LIVE_LOGGING_DIRECTIVE
                     const u64 tDraw = ult::glassLog ? armGetSystemTick() : 0;
                     const u64 runDraw = ult::glassLog ? threadRunTicks() : 0;
+                #endif
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    ounceDrawEnd();                          // (drawn: before the wait for the backend)
                 #endif
                     if (s_moveReady) applyLayerMove();       // see s_moveLayerX
                     this->flushThenWaitVSync();

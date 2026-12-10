@@ -969,6 +969,7 @@ namespace ult {
     std::string VERSION_SETTINGS;
     std::string LABEL_COLORS;
     std::string SWITCH_2_STYLE;
+    std::string HIDPI;
     std::string UNIFORM_LOGO;
     std::string TEXT_BORDER;
     std::string LIGHT;
@@ -2365,6 +2366,19 @@ namespace ult {
         }
     }
     
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    u64 ounceFreeHeapBytes() {
+        // Free = the heap malloc has not taken yet (its whole size less what it took:
+        // mallinfo().arena) plus what it took and holds free (fordblks).
+        const struct mallinfo mi = mallinfo();
+        const u64 heapBytes = (fake_heap_start && fake_heap_end > fake_heap_start)
+                              ? static_cast<u64>(fake_heap_end - fake_heap_start) : 0;
+        const u64 taken     = static_cast<u64>(mi.arena);
+        const u64 untouched = heapBytes > taken ? heapBytes - taken : 0;
+        return untouched + static_cast<u64>(mi.fordblks);
+    }
+#endif
+
     // Implementation
     OverlayHeapSize getCurrentHeapSize() {
         // Fast path: return cached value if already loaded
@@ -2379,14 +2393,7 @@ namespace ult {
         // backend took before Ultrahand started. Its features follow that, rounded down
         // to 2 MB (4 MB at least), as they follow the heap size on Switch 1.
         {
-            // Free = the heap malloc has not taken yet (its whole size less what it took:
-            // mallinfo().arena) plus what it took and holds free (fordblks).
-            const struct mallinfo mi = mallinfo();
-            const u64 heapBytes = (fake_heap_start && fake_heap_end > fake_heap_start)
-                                  ? static_cast<u64>(fake_heap_end - fake_heap_start) : 0;
-            const u64 taken     = static_cast<u64>(mi.arena);
-            const u64 untouched = heapBytes > taken ? heapBytes - taken : 0;
-            const u64 freeBytes = untouched + static_cast<u64>(mi.fordblks);
+            const u64 freeBytes = ounceFreeHeapBytes();
             constexpr u64 twoMB = 0x200000;
             u64 size = (freeBytes / twoMB) * twoMB;
             if (size < static_cast<u64>(OverlayHeapSize::Size_4MB))

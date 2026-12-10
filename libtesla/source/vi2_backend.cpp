@@ -31,6 +31,8 @@
  *     ounce_touch_space     = auto | 720 | 1080    (the space HID reports touches in)
  *     ounce_handheld_square = 1 (0 = off)          (handheld: a 1080x1080 image, see hostStart)
  *     ounce_alpha_gamma     = 2.1 (1 = off)        (the frame background's alpha, see g_alphaGamma)
+ *     ounce_chat_hold_ms    = 500 (0 = off)        (holding C opens / closes as the combo, see kChatLifoOffset)
+ *     ounce_hid_probe       = 0 (1 = on)           (logs HID shared memory changes, see HidProbe)
  *   Log: sdmc:/kaihen/vi2.log, kept across restarts (up to 64 KB).
  *
  *   For the latest updates and contributions, visit the project's GitHub repository.
@@ -77,7 +79,7 @@ namespace {
     // (UltraGB's players: 608x640, windows up to 800x720). The copies below are sized to the
     // frame in use.
     constexpr u32 kFbMaxW = 1280;
-    constexpr u32 kFbMaxH = 720;
+    constexpr u32 kFbMaxH = 1080;   // (HiDPI frames are 672x1080)
 
     //-----------------------------------------------------------------------------
     // Log (/kaihen/vi2.log, appended to, started over past 64 KB)
@@ -165,8 +167,20 @@ namespace {
     //-----------------------------------------------------------------------------
 
     Mutex g_stateLock{};
-    u16*   g_pixels    = nullptr;       // linear RGBA4444 copy of the last frame (under g_stateLock)
-    size_t g_pixelsCap = 0;             // its size in pixels
+    // The frame is not copied at submit: the host thread reads Tesla's own (block-linear)
+    // buffer while copying out (prepareBlitFrame), and Tesla does not draw into it until then
+    // (it waits after submitting: uhBackendWaitFrameTaken). g_frameHeld: the last submitted frame
+    // is the host's to read; Tesla takes it back (uhBackendReclaimFrame) before drawing, and
+    // after the wait times out (nothing presented). Without it the host reads nothing, and what
+    // changed waits in g_dirty for the next frame. Saves the frame's linear copy (1.4 MB at
+    // 672x1080). Under g_stateLock.
+    const u16* g_src      = nullptr;    // the submitted frame (Tesla's buffer)
+    u32        g_srcOwv   = 0;          // its block-linear stride (OWV)
+    bool       g_frameHeld = false;
+    // Change detection without the last frame: a hash per 8-pixel run of each row (the runs
+    // the copy compared before). ((w + 7) / 8) x h, 363 KB at 672x1080.
+    u32*   g_runHash    = nullptr;
+    size_t g_runHashCap = 0;
     u32*   g_pm        = nullptr;       // the host thread's copy, RGBA8888 premultiplied, laid
     size_t g_pmCap     = 0;             // out with the lines its first pass reads contiguous
     u32   g_frameW = 0, g_frameH = 0;
@@ -197,6 +211,7 @@ namespace {
     u32   g_frameSeq = 0;                // bumped for each changed frame or layer move
     u32   g_submitCount = 0;             // frames Tesla handed over (the 10 s statistics)
     UEvent g_frameTaken;                 // signalled once the host thread has copied a frame out
+    UEvent g_frameSubmitted;             // signalled by each submit (the host thread takes it early)
 
     // Full-colour images in the frame: notification icons (uhBackendFrameImage) and images an
     // overlay keeps (uhBackendImageCreate: sys-tune's album art). The frame has them as RGBA4444,
@@ -462,6 +477,17 @@ namespace {
         return premulDiv((p & 0xFu) * ta + 127u) | (premulDiv(((p >> 4) & 0xFu) * ta + 127u) << 8) |
                (premulDiv(((p >> 8) & 0xFu) * ta + 127u) << 16) | ((a4 * 17u) << 24);
     }
+    // The submitted frame's pixels (under g_stateLock, g_frameHeld): block-linear as Tesla
+    // draws them (Renderer::getPixelOffset)
+    inline u32 srcYPart(u32 y) {
+        return ((((y & 127u) >> 4u) + ((y >> 7u) * g_srcOwv)) << 9u) +
+               ((y & 8u) << 5u) + ((y & 6u) << 4u) + ((y & 1u) << 3u);
+    }
+    inline u32 srcXPart(u32 x) {
+        return (((x >> 5u) << 3u) << 9u) + ((x & 16u) << 3u) + ((x & 8u) << 1u) + (x & 7u);
+    }
+    inline u16 srcPx(u32 x, u32 y) { return g_src[srcYPart(y) + srcXPart(x)]; }
+
     // The same for 8 pixels: the first four in *lo, the last four in *hi.
     inline void premul8(uint16x8_t p, uint32x4_t* lo, uint32x4_t* hi) {
         const uint16x8_t m  = vdupq_n_u16(0xF);
@@ -705,7 +731,11 @@ namespace {
     // Ultrahand can hand over its next frame while this one is scaled) and lets Ultrahand
     // draw the next. Then sets up the filter for this layout. Returns the rectangle the frame
     // covers, and in *changed the frame pixels that changed since the last call.
-    BlitRect prepareBlitFrame(u32 surfW, u32 surfH, int rot, BoxList* changed) {
+    // take: copy the submitted frame out (false: the layout only; the frame was taken early).
+    // s_lastTook: this call read a frame; s_takenSeq: g_frameSeq when it did.
+    bool s_lastTook = false;
+    u32  s_takenSeq = 0;
+    BlitRect prepareBlitFrame(u32 surfW, u32 surfH, int rot, BoxList* changed, bool take = true) {
         constexpr float kScreenW = static_cast<float>(Vi2Surface::kWidth);    // 1280
         constexpr float kScreenH = static_cast<float>(Vi2Surface::kHeight);   // 720
         if (!s_lutReady)
@@ -722,17 +752,37 @@ namespace {
             if (g_pm) g_pmCap = static_cast<size_t>(fw) * fh;
             else      fw = fh = 0;   // no memory for it: nothing drawn (logged by the caller's empty rect)
         }
-        BoxList dl = g_dirty;
-        g_dirty.clear();
-        g_submitUnseen = false;
-        if (fw && fh) {
+        // The frame's pixels are read only while it is held (see g_frameHeld). Taken back
+        // before this (Tesla drawing again): nothing is copied, and what changed stays in g_dirty
+        // for the next frame (presented again for it).
+        const bool held = take && g_frameHeld && g_src;
+        s_lastTook = held;
+        BoxList dl;
+        if (held) {
+            dl = g_dirty;
+            g_dirty.clear();
+            s_takenSeq = g_frameSeq;
+            g_submitUnseen = false;
+        } else if (take && g_dirty.n) {
+            ++g_frameSeq;
+        }
+        if (!held) {
+            // (layout below as usual; no pixels, icons or masks this time.) If g_pm is laid out
+            // for another size or rotation, the next frame read is copied whole.
+            if (take && fw && fh && (fw != s_pmW || fh != s_pmH || turned != s_pmTurned)) {
+                s_pmW = s_pmH = 0;
+                ++g_frameSeq;
+            }
+        } else if (fw && fh) {
             // All of it when g_pm holds another frame size or layout (or none yet)
             if (fw != s_pmW || fh != s_pmH || turned != s_pmTurned) {
                 dl.clear();
                 boxListAdd(dl, Box{ 0, fw, 0, fh });
                 s_pmW = fw; s_pmH = fh; s_pmTurned = turned;
             }
-            for (u32 i = 0; i < dl.n; ++i) {
+            for (u32 i = 0; i < dl.n; ++i) {   // whole 8-pixel runs (the frame is read 8 at a time)
+                dl.b[i].x0 &= ~7u;
+                dl.b[i].x1 = (dl.b[i].x1 + 7u) & ~7u;
                 if (dl.b[i].x1 > fw) dl.b[i].x1 = fw;
                 if (dl.b[i].y1 > fh) dl.b[i].y1 = fh;
             }
@@ -745,17 +795,17 @@ namespace {
             if (d.empty()) continue;
             if (!turned) {   // lines = frame rows: 8 pixels at a time
                 for (u32 y = d.y0; y < d.y1; ++y) {
-                    const u16* src = g_pixels + static_cast<size_t>(y) * fw;
+                    const u16* src = g_src + srcYPart(y);
                     u32* dst = g_pm + static_cast<size_t>(y) * fw;
                     u32 x = d.x0;
-                    for (; x + 8u <= d.x1; x += 8u) {
+                    for (; x + 8u <= d.x1; x += 8u) {   // (x a multiple of 8: one contiguous run)
                         uint32x4_t lo, hi;
-                        premul8(vld1q_u16(src + x), &lo, &hi);
+                        premul8(vld1q_u16(src + srcXPart(x)), &lo, &hi);
                         vst1q_u32(dst + x, lo);
                         vst1q_u32(dst + x + 4u, hi);
                     }
                     for (; x < d.x1; ++x)
-                        dst[x] = premul1(src[x]);
+                        dst[x] = premul1(src[srcXPart(x)]);
                 }
             } else {         // lines = frame columns: 4 rows x 8 columns at a time, turned
                              // (4x4 transposes) so each column gets 4 pixels in one store
@@ -766,7 +816,7 @@ namespace {
                         for (; x + 8u <= d.x1; x += 8u) {
                             uint32x4_t lo[4], hi[4];
                             for (u32 i = 0; i < 4; ++i)
-                                premul8(vld1q_u16(g_pixels + static_cast<size_t>(y0 + i) * fw + x), &lo[i], &hi[i]);
+                                premul8(vld1q_u16(g_src + srcYPart(y0 + i) + srcXPart(x)), &lo[i], &hi[i]);
                             transpose4(lo);
                             transpose4(hi);
                             for (u32 j = 0; j < 4; ++j) {
@@ -778,7 +828,7 @@ namespace {
                     for (; x < d.x1; ++x) {
                         u32* dst = g_pm + static_cast<size_t>(x) * fh;
                         for (u32 i = 0; i < yn; ++i)
-                            dst[y0 + i] = premul1(g_pixels[static_cast<size_t>(y0 + i) * fw + x]);
+                            dst[y0 + i] = premul1(srcPx(x, y0 + i));
                     }
                 }
             }
@@ -787,7 +837,7 @@ namespace {
         // for kept images (the RGBA4444 drawn)
         const auto shows = [&](const ImgEntry& e, s32 x, s32 y, u32 lx, u32 ly) -> bool {
             if (x < 0 || y < 0 || x >= static_cast<s32>(fw) || y >= static_cast<s32>(fh)) return false;
-            const u16 f = g_pixels[static_cast<size_t>(y) * fw + x];
+            const u16 f = srcPx(static_cast<u32>(x), static_cast<u32>(y));
             if ((f >> 12) != 0xFu) return false;
             for (u32 c = 0; c < 3; ++c) {
                 const s32 fn = (f >> (4u * c)) & 0xFu;
@@ -806,7 +856,7 @@ namespace {
             return true;
         };
         // Icons: their 8-bit colour over what was just copied out
-        for (u32 ii = 0; ii < g_imgN && fw && fh; ++ii) {
+        for (u32 ii = 0; ii < g_imgN && held && fw && fh; ++ii) {
             const FrameImage& im = g_img[ii];
             const ImgEntry* e = findEntry(im.key);
             if (!e || !e->px || e->w != im.w || e->h != im.h) continue;
@@ -832,8 +882,8 @@ namespace {
         // The images with a larger version, for drawImages: where the frame shows them
         s_holN = g_olN;
         for (u32 i = 0; i < g_olN; ++i) s_hol[i] = g_ol[i];
-        s_himgN = 0;
-        for (u32 ii = 0; ii < g_imgN && fw && fh; ++ii) {
+        if (held) s_himgN = 0;   // (not held: the last masks stay)
+        for (u32 ii = 0; ii < g_imgN && held && fw && fh; ++ii) {
             const FrameImage& im = g_img[ii];
             const ImgEntry* e = findEntry(im.key);
             if (!e || !e->hi || !e->hiN || (!e->px && !e->ref) || e->w != im.w || e->h != im.h) continue;
@@ -865,8 +915,9 @@ namespace {
             }
             ++s_himgN;
         }
+        if (held) g_frameHeld = false; // read: Tesla's again
         mutexUnlock(&g_stateLock);
-        ueventSignal(&g_frameTaken);   // Tesla may submit its next frame now
+        if (held) ueventSignal(&g_frameTaken);   // Tesla may draw its next frame now
         *changed = dl;
 
         if (s_layoutValid && key == s_layout)
@@ -1107,8 +1158,8 @@ namespace {
     // The whole of s_rect. (One thread: a kaiHEN plugin gets no other core to share it with.)
     // prepareBlitFrame, then the images' larger versions resized to their size on the surface
     // for this layout (once per image and layout; under the lock, from their entries)
-    BlitRect prepareBlit(u32 surfW, u32 surfH, int rot, BoxList* changed) {
-        const BlitRect r = prepareBlitFrame(surfW, surfH, rot, changed);
+    BlitRect prepareBlit(u32 surfW, u32 surfH, int rot, BoxList* changed, bool take = true) {
+        const BlitRect r = prepareBlitFrame(surfW, surfH, rot, changed, take);
         if (!s_himgN || !s_layoutValid || r.x0 >= r.x1)
             return r;
         for (u32 ii = 0; ii < s_himgN; ++ii) {
@@ -1336,10 +1387,16 @@ namespace {
     int  g_rotSetting = -1;          // config.ini ounce_rotation: -1 auto, else 0 / 90 / 270
     int  g_resSetting = -1;          // config.ini ounce_resolution: -1 auto, 720, 1080
     bool g_squareSetting = true;     // config.ini ounce_handheld_square (default 1; 0 = off, see hostStart)
+    u32  g_chatHoldMs = 500;         // config.ini ounce_chat_hold_ms (default 500; 0 = off, see kChatLifoOffset)
+    bool g_hidProbe = false;         // config.ini ounce_hid_probe (default 0, see HidProbe)
     bool g_hiRes = false;            // 1080p chosen at start (else 720p, for good)
 
     // The image for a rotation: 1080x1080 handheld (the panel's own 1080 across the overlay's
     // height), 1920x1080 docked; 1280x720 when 1080p does not fit.
+    // (Handheld, the screen's width gets the image's 1080 rows, so the overlay's width has 378
+    // image pixels for its 672 on the panel. A 1080x1920 image, tried for 1920 rows, is not taken
+    // that way: the display fits buffers in its own landscape orientation, and it came out
+    // stretched and off the screen.)
     void imageSizeFor(int rot, u32* w, u32* h) {
         if (!g_hiRes)                                   { *w = Vi2Surface::kWidth; *h = Vi2Surface::kHeight; }
         else if (g_squareSetting && g_rotSetting < 0 && rot != 0) { *w = 1080; *h = 1080; }
@@ -1393,6 +1450,15 @@ namespace {
                             const char* v = line + 21;
                             while (*v == ' ' || *v == '\t' || *v == '=') ++v;
                             g_squareSetting = !(*v == '0' || std::strncmp(v, "false", 5) == 0);
+                        } else if (inSection && std::strncmp(line, "ounce_hid_probe", 15) == 0) {
+                            const char* v = line + 15;
+                            while (*v == ' ' || *v == '\t' || *v == '=') ++v;
+                            g_hidProbe = (*v == '1' || std::strncmp(v, "true", 4) == 0);
+                        } else if (inSection && std::strncmp(line, "ounce_chat_hold_ms", 18) == 0) {
+                            const char* v = line + 18;
+                            while (*v == ' ' || *v == '\t' || *v == '=') ++v;
+                            const long ms = std::strtol(v, nullptr, 10);
+                            g_chatHoldMs = ms <= 0 ? 0u : static_cast<u32>(std::clamp<long>(ms, 200, 3000));
                         } else if (inSection && std::strncmp(line, "ounce_touch_space", 17) == 0) {
                             const char* v = line + 17;
                             while (*v == ' ' || *v == '\t' || *v == '=') ++v;
@@ -1434,6 +1500,160 @@ namespace {
     bool  g_homeEventOk = false;
     Event g_powerEvent{};                // power (sleep) button: Tesla hides, as on Switch 1
     bool  g_powerEventOk = false;
+    // The C (GameChat) button: holding it for g_chatHoldMs opens or closes the overlay, as the
+    // open combo does; a shorter press is left to the system (GameChat).
+    //
+    // Where: Switch 2's HID shared memory keeps C in a block at 0x3E000, past the end of Switch
+    // 1's layout (found with HidProbe, FW 23.0.1). It is laid out as HOME's lifo: a 0x20 header,
+    // then 17 entries of 0x18, and C is bit 0 of the word 0x10 into each entry (0x3E030 + n x
+    // 0x18). Only those words are relied on: its header and sampling fields do not behave as
+    // HOME's (reading the entry at the header's tail never saw a press). While C is down the
+    // system writes a sample into the slots in turn, ~13 ms apart, all 17 within ~225 ms; so all
+    // 17 set means down (a tap shorter than that never is), and any back at 0 means let go.
+    //
+    // Why shared memory: hid:sys 171 (AcquireCButtonEventHandle, as Moonlight-Switch reads C)
+    // gives an event that is granted to this process but never signalled: it goes to the
+    // foreground application only. hid:sys 181 is called first, taken to be C's Activate (171 /
+    // 181 are Switch 2's new pair after HOME's 101 / 111, sleep's 121 / 131, capture's 141 / 151),
+    // as HOME's state is read after 111.
+    //
+    // A header that does not say 17 entries (another firmware's layout) turns the hold off.
+    constexpr size_t kChatLifoOffset = 0x3E000;
+
+    // How many of the C block's 17 entries have C set (0 to 17), or -2 when its header does not
+    // say 17 entries
+    int chatSlotsDown() {
+        const u8* mem = static_cast<const u8*>(hidGetSharedmemAddr());
+        if (!mem) return 0;
+        static_assert(kChatLifoOffset + sizeof(HidHomeButtonLifo) <= 0x40000, "inside the mapped memory");
+        // (HOME's lifo struct, used for its layout: storage at +0x20, 0x18 an entry, buttons 0x10 in)
+        static_assert(offsetof(HidHomeButtonLifo, storage) == 0x20, "lifo header");
+        static_assert(sizeof(HidHomeButtonStateAtomicStorage) == 0x18, "entry size");
+        static_assert(offsetof(HidHomeButtonStateAtomicStorage, state) + offsetof(HidHomeButtonState, buttons) == 0x10,
+                      "buttons in the entry");
+        const auto* lifo = reinterpret_cast<const HidHomeButtonLifo*>(mem + kChatLifoOffset);
+        if (__atomic_load_n(&lifo->header.buffer_count, __ATOMIC_ACQUIRE) != 17) return -2;
+        int n = 0;
+        for (const auto& e : lifo->storage)
+            n += (__atomic_load_n(&e.state.buttons, __ATOMIC_ACQUIRE) & 1u) ? 1 : 0;
+        return n;
+    }
+
+    // hid:sys 181, C's Activate (see kChatLifoOffset): the same input as HOME's 111
+    Result activateChatButton() {
+        const u64 aruid = appletGetAppletResourceUserId();
+        return serviceDispatchIn(hidsysGetServiceSession(), 181, aruid, .in_send_pid = true);
+    }
+
+    // A diagnostic, off unless config.ini ounce_hid_probe = 1: finds where Switch 2's HID shared
+    // memory keeps an input libounce's (Switch 1) layout does not know (it found C's block).
+    //   Calibration: for kCalibrateMs every 8-byte word that changes is marked noisy (sensors,
+    //   timestamps, counters moving with nothing pressed); it starts again while a button or the
+    //   touch screen is in use, so a press does not mark its own words.
+    //   Then each change of another word is logged (offset, old -> new, ms since start), except
+    //   counter steps (up by 1..0x40 from non-zero, or a non-single-bit value of 0x11 or less going
+    //   to 0: sampling numbers and lifo positions); at most kPerWord lines a word and kMaxLines in
+    //   all, with a summary of the words that changed every kSummaryMs.
+    //   Use: set it, let the overlay restart, keep still until "calibrated", press only the input
+    //   being looked for. Read-only (the memory is mapped R); ~292 KiB (a copy, marks and counts)
+    //   only while it is on.
+    struct HidProbe {
+        static constexpr size_t kBytes = 0x40000;            // libounce maps this much
+        static constexpr size_t kWords = kBytes / 8;
+        static constexpr u64    kCalibrateMs = 5000;
+        static constexpr u32    kMaxLines = 400;
+        static constexpr u8     kPerWord = 6;
+        static constexpr u64    kSummaryMs = 10000;
+        static constexpr u32    kMaxHits = 64;
+        u8*  perWord = nullptr;                              // lines so far, per word
+        u32  hitOff[kMaxHits] = {};                          // words changed since the last summary
+        u32  hitN[kMaxHits] = {};
+        u32  hits = 0;
+        u64  lastSummaryMs = 0;
+        u64* prev = nullptr;
+        u8*  noisy = nullptr;                                // a bit per word
+        u64  startMs = 0;
+        u32  lines = 0;
+        bool calibrated = false;
+
+        bool start(u64 nowMs) {
+            const u64* mem = static_cast<const u64*>(hidGetSharedmemAddr());
+            if (!mem) return false;
+            prev  = static_cast<u64*>(std::malloc(kBytes));
+            noisy = static_cast<u8*>(std::calloc(kWords / 8, 1));
+            perWord = static_cast<u8*>(std::calloc(kWords, 1));
+            if (!prev || !noisy || !perWord) { stop(); return false; }
+            std::memcpy(prev, mem, kBytes);
+            startMs = nowMs;
+            logf("[vi2] hid probe: on; calibrating %llu ms, keep still (known: home 0x%zx, sleep 0x%zx, "
+                 "capture 0x%zx, npad 0x%zx, size 0x%zx)\n", static_cast<unsigned long long>(kCalibrateMs),
+                 offsetof(HidSharedMemory, home_button), offsetof(HidSharedMemory, sleep_button),
+                 offsetof(HidSharedMemory, capture_button), offsetof(HidSharedMemory, npad), sizeof(HidSharedMemory));
+            return true;
+        }
+        void stop() {
+            std::free(prev);  prev = nullptr;
+            std::free(noisy); noisy = nullptr;
+            std::free(perWord); perWord = nullptr;
+        }
+        static bool counterStep(u64 a, u64 b) {
+            // (a button word going from 0 to its bit is no counter: B's 0 -> 2 must show)
+            return (a != 0 && b > a && b - a <= 0x40) || (b == 0 && a != 0 && a <= 0x11 && (a & (a - 1)) != 0);
+        }
+        void poll(u64 nowMs, bool inputActive) {
+            if (!prev) return;
+            const u64* mem = static_cast<const u64*>(hidGetSharedmemAddr());
+            if (!mem) return;
+            if (!calibrated && inputActive) {   // (the marks so far are from the press: start again)
+                if (nowMs - startMs >= 1000)
+                    logf("[vi2] hid probe: input during calibration, starting it again\n");
+                startMs = nowMs;
+                std::memset(noisy, 0, kWords / 8);
+                std::memcpy(prev, mem, kBytes);
+                return;
+            }
+            const bool calibrating = nowMs - startMs < kCalibrateMs;
+            if (!calibrating && !calibrated) {
+                calibrated = true;
+                u32 n = 0;
+                for (size_t i = 0; i < kWords / 8; ++i) n += static_cast<u32>(__builtin_popcount(noisy[i]));
+                logf("[vi2] hid probe: calibrated (%u of %zu words move by themselves); press the button now\n",
+                     n, kWords);
+            }
+            for (size_t i = 0; i < kWords; ++i) {
+                const u64 v = mem[i];
+                if (v == prev[i]) continue;
+                if (calibrating) {
+                    noisy[i >> 3] |= static_cast<u8>(1u << (i & 7));
+                } else if (!(noisy[i >> 3] & (1u << (i & 7))) && !counterStep(prev[i], v)) {
+                    u32 h = 0;
+                    while (h < hits && hitOff[h] != i * 8) ++h;
+                    if (h == hits && hits < kMaxHits) { hitOff[hits] = static_cast<u32>(i * 8); hitN[hits++] = 0; }
+                    if (h < hits) ++hitN[h];
+                    if (lines < kMaxLines && perWord[i] < kPerWord) {
+                        ++lines;
+                        ++perWord[i];
+                        logf("[vi2] hid probe +%llu ms: 0x%05zx  %016llx -> %016llx\n",
+                             static_cast<unsigned long long>(nowMs - startMs), i * 8,
+                             static_cast<unsigned long long>(prev[i]), static_cast<unsigned long long>(v));
+                        if (lines == kMaxLines) logf("[vi2] hid probe: %u lines, only summaries now\n", kMaxLines);
+                    }
+                }
+                prev[i] = v;
+            }
+            if (calibrated && hits && nowMs - lastSummaryMs >= kSummaryMs) {
+                lastSummaryMs = nowMs;
+                char buf[640];
+                int n = std::snprintf(buf, sizeof(buf), "[vi2] hid probe summary +%llu ms:",
+                                      static_cast<unsigned long long>(nowMs - startMs));
+                for (u32 h = 0; h < hits && n > 0 && n < static_cast<int>(sizeof(buf)) - 24; ++h)
+                    n += std::snprintf(buf + n, sizeof(buf) - n, " 0x%05x x%u", hitOff[h], hitN[h]);
+                logf("%s\n", buf);
+                hits = 0;
+            }
+        }
+    };
+    HidProbe g_probe;
 
     u64    g_blockedAruids[32];
     size_t g_blockedAruidCount = 0;
@@ -1795,6 +2015,11 @@ namespace {
         u64  appLaunchGraceUntil = 0;
         u64  lastAppPid          = 0;
         bool prevCombo           = false;
+        bool chatDown            = false;   // the C button (see kChatLifoOffset)
+        bool chatFired           = false;   // this hold has opened / closed the overlay (or let go)
+        bool chatAll             = false;   // all 17 slots were set during this press
+        bool inputActive         = false;   // a button or touch at the last poll (HidProbe)
+        u64  chatDownMs          = 0;
         bool prevHomeDown        = false;
         bool prevPowerDown       = false;
         bool prevCaptureDown     = false;
@@ -1843,6 +2068,28 @@ namespace {
         u64  statScaleNs         = 0;
         u64  statPresentNs       = 0;
         int  presentedRot        = -1;
+        // A frame taken early (copied into g_pm as soon as Tesla submits it, once the frame
+        // before is on screen), presented at the next refresh: Tesla draws the one after it in
+        // the meantime, a frame ahead as when the submit copied the frame. One at a time, so
+        // the presents still pace Tesla. (See g_frameHeld.)
+        bool     earlyTaken          = false;
+        BoxList  earlyChanged        = {};
+        u32      earlySeq            = 0;
+        int      earlyRot            = 0;
+        const auto takeEarly = [&]() {
+            if (earlyTaken || !wasDisplaying || !g_surface.isReady()) return;
+            mutexLock(&g_stateLock);
+            const bool ready = g_frameHeld && g_frameSeq != presentedSeq;
+            mutexUnlock(&g_stateLock);
+            if (!ready) return;
+            BoxList ch;
+            (void)prepareBlit(g_surface.frameWidth(), g_surface.frameHeight(), rotation, &ch, true);
+            if (!s_lastTook) return;
+            earlyTaken   = true;
+            earlyChanged = ch;
+            earlySeq     = s_takenSeq;
+            earlyRot     = rotation;
+        };
 
         while (!g_hostStop.load(std::memory_order_acquire)) {
             const u64 loopStartNs = armTicksToNs(armGetSystemTick());
@@ -1866,6 +2113,26 @@ namespace {
             // neither (counting it left the wrong layer behind the overlay until the game closed).
             bool homeEdge = false;
             bool homePress = false;
+            // C held for g_chatHoldMs: one open / close, as the combo (once per hold)
+            bool chatHoldEdge = false;
+            g_probe.poll(tMs, inputActive);
+            if (g_chatHoldMs && g_hidOk) {
+                // Idle until a slot is set: the press is timed from then. It fires once, when all 17
+                // are set and g_chatHoldMs has passed. Slots clearing after all 17 were set is the
+                // release: that press is over (chatDown stays until none is set).
+                const int n = chatSlotsDown();
+                if (n <= 0) {
+                    chatDown = false;
+                } else {
+                    if (!chatDown) { chatDown = true; chatDownMs = tMs; chatFired = false; chatAll = false; }
+                    if (n == 17) chatAll = true;
+                    else if (chatAll) chatFired = true;   // (releasing: this press is over)
+                    if (n == 17 && !chatFired && tMs - chatDownMs >= g_chatHoldMs) {
+                        chatFired = true;
+                        chatHoldEdge = true;
+                    }
+                }
+            }
             if (g_hidsysOk) {
                 if (g_homeEventOk)
                     (void)eventWait(&g_homeEvent, 0);
@@ -2074,10 +2341,11 @@ namespace {
                 // Right+ZR, are not: Right+ZR fired in games)
                 const u64 userCombo = tsl::cfg::launchCombo;
                 const bool comboNow = userCombo && (btns & userCombo) == userCombo;
-                const bool toggleEdge = comboNow && !prevCombo;
+                const bool toggleEdge = (comboNow && !prevCombo) || chatHoldEdge;
                 prevCombo = comboNow;
                 u32 tx = 0, ty = 0;
                 const bool touching = pollTouch(&tx, &ty);
+                inputActive = btns != 0 || touching;
                 publishInput(btns, lx, ly, rx, ry, toggleEdge, touching, tx, ty);
                 if (btns && !loggedInput) {
                     loggedInput = true;
@@ -2086,7 +2354,7 @@ namespace {
                          static_cast<unsigned long long>(userCombo));
                 }
                 if (toggleEdge)
-                    logf("[vi2] combo pressed, visible=%d\n", isVisible() ? 1 : 0);
+                    logf("[vi2] %s, visible=%d\n", chatHoldEdge ? "C held" : "combo pressed", isVisible() ? 1 : 0);
             } else {
                 prevCombo = false;
             }
@@ -2192,6 +2460,7 @@ namespace {
                     if (!changed && unseen && tMs - lastPresentMs >= kMinPresentGapMs) {
                         mutexLock(&g_stateLock);
                         g_submitUnseen = false;
+                        g_frameHeld = false;   // (unchanged: nothing to read)
                         mutexUnlock(&g_stateLock);
                         ueventSignal(&g_frameTaken);
                         lastPresentMs = tMs;
@@ -2228,7 +2497,15 @@ namespace {
                         const u32 bi = g_surface.nextBufferIndex() & 1u;
                         const u64 drawStartNs = armTicksToNs(armGetSystemTick());
                         BoxList changedPx;
-                        const BlitRect r = prepareBlit(g_surface.frameWidth(), g_surface.frameHeight(), rotation, &changedPx);
+                        BlitRect r;
+                        if (earlyTaken && earlyRot == rotation) {   // in g_pm already (takeEarly)
+                            r = prepareBlit(g_surface.frameWidth(), g_surface.frameHeight(), rotation, &changedPx, false);
+                            changedPx    = earlyChanged;
+                            presentedSeq = earlySeq;   // (a newer frame may be waiting: presented next)
+                        } else {
+                            r = prepareBlit(g_surface.frameWidth(), g_surface.frameHeight(), rotation, &changedPx);
+                        }
+                        earlyTaken = false;
                         for (u32 k = 0; k < Vi2Surface::kNumBufs; ++k)
                             boxListAdd(bufStale[k], changedPx);
                         const u32 lutGen = s_lutGen.load(std::memory_order_relaxed);
@@ -2372,7 +2649,19 @@ namespace {
                 const u64 spent = armTicksToNs(armGetSystemTick()) - loopStartNs;
                 sleepNs = waitingSlot ? 2'000'000ULL : (spent + 1'000'000ULL < kTickNs ? kTickNs - spent : 1'000'000ULL);
             }
-            svcSleepThread(static_cast<s64>(sleepNs));
+            // The sleep, woken by each submit to take the frame early (takeEarly). Its end is
+            // fixed before the take, so the take's time comes out of the sleep and the passes
+            // keep their 60 Hz period (counted after it, they drifted to ~50 presents a second).
+            {
+                const u64 until = armTicksToNs(armGetSystemTick()) + sleepNs;
+                if (needDisplay) takeEarly();
+                for (;;) {
+                    const u64 now = armTicksToNs(armGetSystemTick());
+                    if (now >= until) break;
+                    if (R_FAILED(waitSingle(waiterForUEvent(&g_frameSubmitted), until - now))) break;
+                    if (needDisplay) takeEarly();
+                }
+            }
         }
 
         if (inputBlocked)
@@ -2381,8 +2670,9 @@ namespace {
 
     void hostStart() {
         g_rotSetting = readRotationSetting();
-        logf("[vi2] ounce_rotation = %d, ounce_resolution = %d, ounce_touch_space = %d (-1 = auto), ounce_alpha_gamma = %.2f\n",
-             g_rotSetting, g_resSetting, g_touchSetting, static_cast<double>(g_alphaGamma));
+        logf("[vi2] ounce_rotation = %d, ounce_resolution = %d, ounce_touch_space = %d (-1 = auto), ounce_alpha_gamma = %.2f, "
+             "ounce_chat_hold_ms = %u, ounce_hid_probe = %d\n",
+             g_rotSetting, g_resSetting, g_touchSetting, static_cast<double>(g_alphaGamma), g_chatHoldMs, g_hidProbe ? 1 : 0);
 
         // 1080p surface when the heap has room for it and still leaves Ultrahand its share
         // (the loader gives 32 MiB when the system allows it), else 720p.
@@ -2420,6 +2710,7 @@ namespace {
             }
         }
         ueventCreate(&g_frameTaken, true);
+        ueventCreate(&g_frameSubmitted, true);
         g_hidOk = initOverlayHid();
         if (R_SUCCEEDED(hidsysInitialize())) {
             g_hidsysOk = true;
@@ -2429,7 +2720,19 @@ namespace {
             g_powerEventOk = R_SUCCEEDED(hidsysAcquireSleepButtonEventHandle(&g_powerEvent, false));
             if (g_powerEventOk)
                 eventClear(&g_powerEvent);   // (a press from before the overlay started)
-            logf("[vi2] HOME event %d, power event %d\n", g_homeEventOk ? 1 : 0, g_powerEventOk ? 1 : 0);
+            if (g_chatHoldMs) {
+                const Result arc = activateChatButton();
+                if (R_FAILED(arc))
+                    logf("[vi2] C button activate: 0x%x\n", arc);
+                if (g_hidOk && chatSlotsDown() == -2) {
+                    logf("[vi2] C button: no lifo at 0x%zx (another layout): holding C does nothing\n", kChatLifoOffset);
+                    g_chatHoldMs = 0;
+                }
+            }
+            if (g_hidProbe && g_hidOk && !g_probe.start(armTicksToNs(armGetSystemTick()) / 1000000ULL))
+                logf("[vi2] hid probe: no memory for it\n");
+            logf("[vi2] HOME event %d, power event %d, C hold %u ms\n", g_homeEventOk ? 1 : 0,
+                 g_powerEventOk ? 1 : 0, g_chatHoldMs);
         }
 
         // Before Ultrahand starts, so its allocations cannot fragment the heap
@@ -2483,6 +2786,7 @@ namespace {
             eventClose(&g_powerEvent);
             g_powerEventOk = false;
         }
+        g_probe.stop();
         if (g_hidsysOk) {
             hidsysExit();
             g_hidsysOk = false;
@@ -2513,49 +2817,56 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
     mutexLock(&g_stateLock);
     // Every pixel counts as changed when the frame size changes (or is new)
     bool whole = (w != g_frameW || h != g_frameH);
-    if (static_cast<size_t>(w) * h > g_pixelsCap) {   // a larger frame than before
+    const u32 gw = (w + 7u) / 8u;   // 8-pixel runs per row
+    if (static_cast<size_t>(gw) * h > g_runHashCap) {   // a larger frame than before
         whole = true;
-        std::free(g_pixels);
-        g_pixelsCap = 0;
-        g_pixels = static_cast<u16*>(std::malloc(static_cast<size_t>(w) * h * sizeof(u16)));
-        if (!g_pixels) {
+        std::free(g_runHash);
+        g_runHashCap = 0;
+        g_runHash = static_cast<u32*>(std::malloc(static_cast<size_t>(gw) * h * sizeof(u32)));
+        if (!g_runHash) {
             g_frameW = g_frameH = 0;
+            g_frameHeld = false;
             mutexUnlock(&g_stateLock);
             logf("[vi2] no memory for a %ux%u frame\n", w, h);
             return;
         }
-        g_pixelsCap = static_cast<size_t>(w) * h;
+        g_runHashCap = static_cast<size_t>(gw) * h;
     }
-    // Copied out linear, and compared on the way: the pixels that changed (in 8-pixel
-    // runs) are all the host thread draws again. Changed rows close together make a band,
-    // and each band a rectangle.
+    // Compared with the last frame run by run through a 32-bit hash of each run's 8 pixels
+    // (the frame itself is read later, by the host thread): the runs that changed are all the
+    // host thread draws again. Changed rows close together make a band, and each band a
+    // rectangle. (A changed run with the same hash, 1 in 2^32, would wait for its next change.)
+    const auto runHash = [](u64 lo, u64 hi) -> u32 {
+        u64 m = (lo * 0x9E3779B97F4A7C15ull) ^ ((hi ^ (hi >> 29)) * 0xC2B2AE3D27D4EB4Full);
+        m ^= m >> 31;
+        m *= 0xBF58476D1CE4E5B9ull;
+        return static_cast<u32>(m ^ (m >> 32));
+    };
     BoxList changed;
     Box d{ w, 0, h, 0 };   // the open band
     for (u32 y = 0; y < h; ++y) {
-        u16* dst = &g_pixels[y * w];
+        u32* const hrow = g_runHash + static_cast<size_t>(y) * gw;
         const u32 yHi = ((((y & 127u) >> 4u) + ((y >> 7u) * owv)) << 9u) +
                         ((y & 8u) << 5u) + ((y & 6u) << 4u) + ((y & 1u) << 3u);
         u32 rx0 = w, rx1 = 0;
-        u32 x = 0;
-        for (; x + 8u <= w; x += 8u) {
-            const u32 off = yHi + (((x >> 5u) << 3u) << 9u) +
-                            ((x & 16u) << 3u) + ((x & 8u) << 1u);
-            const uint16x8_t v = vld1q_u16(swizzled + off);
-            const uint16x8_t o = vld1q_u16(dst + x);
-            const bool runChanged = vmaxvq_u16(veorq_u16(v, o)) != 0;
-            if (runChanged) {
-                vst1q_u16(dst + x, v);
-                if (rx0 == w) rx0 = x;
-                rx1 = x + 8u;
+        for (u32 g = 0; g < gw; ++g) {
+            const u32 x = g * 8u;
+            const u32 off = yHi + (((x >> 5u) << 3u) << 9u) + ((x & 16u) << 3u) + ((x & 8u) << 1u);
+            u64 lo, hi;
+            if (x + 8u <= w) {
+                std::memcpy(&lo, swizzled + off, 8);
+                std::memcpy(&hi, swizzled + off + 4, 8);
+            } else {   // (a last run shorter than 8)
+                u16 t[8] = {};
+                for (u32 i = 0; x + i < w; ++i) t[i] = swizzled[off + i];
+                std::memcpy(&lo, t, 8);
+                std::memcpy(&hi, t + 4, 8);
             }
-        }
-        for (; x < w; ++x) {
-            const u32 off = yHi + (((x >> 5u) << 3u) << 9u) +
-                            ((x & 16u) << 3u) + ((x & 8u) << 1u) + (x & 7u);
-            if (dst[x] != swizzled[off]) {
-                dst[x] = swizzled[off];
+            const u32 hv = runHash(lo, hi);
+            if (whole || hrow[g] != hv) {
+                hrow[g] = hv;
                 if (rx0 == w) rx0 = x;
-                rx1 = x + 1u;
+                rx1 = std::min(x + 8u, w);
             }
         }
         if (rx0 < rx1) {
@@ -2569,6 +2880,10 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
             d.y1 = y + 1u;
         }
     }
+    // The host thread reads this frame from Tesla's buffer (see g_frameHeld)
+    g_src       = swizzled;
+    g_srcOwv    = owv;
+    g_frameHeld = true;
     if (d.y0 != h)
         boxListAdd(changed, d);
     // The full-colour images: this frame's become the current ones. Where they differ from
@@ -2636,6 +2951,7 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
     g_submitUnseen = true;
     ++g_submitCount;
     mutexUnlock(&g_stateLock);
+    ueventSignal(&g_frameSubmitted);
 }
 
 // (under g_stateLock) This frame shows image key at x, y
@@ -2727,7 +3043,25 @@ void uhBackendOverlayStays(void) {
 }
 
 void uhBackendWaitFrameTaken(uint64_t timeout_ns) {
-    (void)waitSingle(waiterForUEvent(&g_frameTaken), timeout_ns);
+    // Until the host thread has read the frame (g_frameHeld cleared), or the time is up: then
+    // the frame is taken back, so Tesla can draw into its buffer again (see g_frameHeld).
+    const u64 start = armTicksToNs(armGetSystemTick());
+    for (;;) {
+        mutexLock(&g_stateLock);
+        const bool held = g_frameHeld;
+        mutexUnlock(&g_stateLock);
+        if (!held) return;
+        const u64 now = armTicksToNs(armGetSystemTick());
+        if (now - start >= timeout_ns) break;
+        (void)waitSingle(waiterForUEvent(&g_frameTaken), timeout_ns - (now - start));
+    }
+    uhBackendReclaimFrame();
+}
+
+void uhBackendReclaimFrame(void) {
+    mutexLock(&g_stateLock);   // (waits for a copy in progress)
+    g_frameHeld = false;
+    mutexUnlock(&g_stateLock);
 }
 
 void uhBackendSetBackgroundAlpha(uint8_t alpha4) {

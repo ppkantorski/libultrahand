@@ -1935,7 +1935,9 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
         #ifdef ULTRAHAND_OUNCE_BACKEND
             // Fully shown: its 8 bits on screen (see uhBackendFrameImage). While it fades, the
             // frame's RGBA4444 alone.
-            if (slot.icon8888 && fadeAlpha >= 1.0f)
+            // (Not with HiDPI yet: the backend places it in frame pixels and matches it against
+            // the 1x icon, which the 1.5x frame no longer holds; the scaled icon stays.)
+            if (slot.icon8888 && fadeAlpha >= 1.0f && !tsl::gfx::Renderer::hidpi())
                 uhBackendFrameImage(static_cast<int16_t>(dstX), static_cast<int16_t>(iconVertPad + baseY),
                                     static_cast<uint16_t>(NOTIF_ICON_DIM), static_cast<uint16_t>(NOTIF_ICON_DIM),
                                     slot.icon8888.get(), slot.iconHi.get(), slot.iconHiSide, slot.iconKey);
@@ -2060,8 +2062,10 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
         if (fadedBorderColor.a) {
             const u32 rgba = u32(fadedBorderColor.r) * 17u | (u32(fadedBorderColor.g) * 17u << 8) |
                              (u32(fadedBorderColor.b) * 17u << 16) | (u32(fadedBorderColor.a) * 17u << 24);
-            uhBackendFrameOutline(float(g.boxX), float(boxY), float(g.boxW), float(boxH),
-                                  float(S2_RADIUS), float(S2_BORDER), rgba);
+            // In frame pixels: 1.5x the layout's with HiDPI
+            const float k = tsl::gfx::Renderer::hidpi() ? 1.5f : 1.0f;
+            uhBackendFrameOutline(float(g.boxX) * k, float(boxY) * k, float(g.boxW) * k, float(boxH) * k,
+                                  float(S2_RADIUS) * k, float(S2_BORDER) * k, rgba);
         }
 #else
         drawRoundedOutline(renderer, g.boxX, boxY, g.boxW, boxH, S2_RADIUS, S2_BORDER, fadedBorderColor);

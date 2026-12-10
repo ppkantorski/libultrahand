@@ -83,9 +83,13 @@ void uhBackendGetInput(UltrahandBackendInput* out);
 /// HOME (hide_pressed) left the overlay shown (a game session that keeps it): what is behind
 /// the overlay follows the switch between game and Home Menu at once.
 void uhBackendOverlayStays(void);
-/// Tesla's vsync wait: returns when the host thread has put the last submitted frame
-/// on screen (it takes a new one), or after timeout_ns.
+/// Tesla's vsync wait, after submitting: returns when the host thread has read the submitted
+/// frame (it reads it from Tesla's buffer, which Tesla must not draw into before), or after
+/// timeout_ns, taking the frame back then (uhBackendReclaimFrame).
 void uhBackendWaitFrameTaken(uint64_t timeout_ns);
+/// The submitted frame's buffer is Tesla's again (the host thread will not read it): called
+/// before drawing into it, and before freeing it.
+void uhBackendReclaimFrame(void);
 /// True once the host thread has opened HID (npads), which haptics need.
 bool uhBackendHidReady(void);
 void uhBackendLog(const char* msg);

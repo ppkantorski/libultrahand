@@ -452,6 +452,7 @@ namespace ult {
     extern std::string VERSION_SETTINGS;
     extern std::string LABEL_COLORS;
     extern std::string SWITCH_2_STYLE;
+    extern std::string HIDPI;
     extern std::string UNIFORM_LOGO;
     extern std::string TEXT_BORDER;
     extern std::string LIGHT;
@@ -873,6 +874,11 @@ namespace ult {
 
     // Implementation
     OverlayHeapSize getCurrentHeapSize();
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    // Switch 2: the memory free in this process's heap now (what malloc has not taken, plus
+    // what it took and holds free), as getCurrentHeapSize measures it at start
+    u64 ounceFreeHeapBytes();
+#endif
     
     extern OverlayHeapSize currentHeapSize;
     

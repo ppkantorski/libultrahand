@@ -60,6 +60,7 @@ ULTRA_OPT_SIZE_PUSH
 #include "hex_funcs.hpp"
 #include "download_funcs.hpp"
 #include "mod_funcs.hpp"
+#include "module_funcs.hpp"   // (Switch 2 only)
 #include "audio.hpp"
 #include "haptics.hpp"
 ULTRA_OPT_SIZE_POP
