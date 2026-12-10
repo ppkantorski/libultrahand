@@ -529,6 +529,8 @@ namespace ult {
     extern std::string SOUND_SUPPORT_ENABLED;
     extern std::string FULL_COLOR_SUPPORT_ENABLED;
     extern std::string FULL_COLOR_SUPPORT_DISABLED;
+    extern std::string IMAGE_QUALITY_DEGRADED;
+    extern std::string IMAGE_QUALITY_RESTORED;
     extern std::string EXIT_OVERLAY_SYSTEM;
 
     extern std::string ULTRAHAND_ABOUT;

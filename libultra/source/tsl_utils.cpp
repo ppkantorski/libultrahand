@@ -1033,6 +1033,8 @@ namespace ult {
     std::string SOUND_SUPPORT_ENABLED;
     std::string FULL_COLOR_SUPPORT_ENABLED;
     std::string FULL_COLOR_SUPPORT_DISABLED;
+    std::string IMAGE_QUALITY_DEGRADED;
+    std::string IMAGE_QUALITY_RESTORED;
     std::string EXIT_OVERLAY_SYSTEM;
     std::string ULTRAHAND_ABOUT;
     std::string ULTRAHAND_CREDITS_START;
@@ -2359,8 +2361,8 @@ namespace ult {
         }
     #ifdef ULTRAHAND_OUNCE_BACKEND
 
-        // Switch 2: heap_size.bin does not size anything (nx-ovlloader's heap is fixed;
-        // the file only makes it reload the menu). The memory Ultrahand really has is
+        // Switch 2: heap_size.bin sizes nx-ovlloader's whole heap (26-44 MB), not the
+        // overlay's own, which is what is left of it. The memory Ultrahand really has is
         // what is free now: the loader's heap less the display buffers, which the
         // backend took before Ultrahand started. Its features follow that, rounded down
         // to 2 MB (4 MB at least), as they follow the heap size on Switch 1.
@@ -2438,8 +2440,12 @@ namespace ult {
         
         // Update cache on successful write
         if (success) {
+        #ifndef ULTRAHAND_OUNCE_BACKEND
+            // (Switch 2: the file is nx-ovlloader's whole heap; the cache stays the
+            // memory measured free, which the features follow.)
             heapSizeCache.cachedSize = heapSize;
             heapSizeCache.initialized = true;
+        #endif
 
             // Create reloading flag to indicate this was an intentional restart
             ult::createDirectory(ult::FLAGS_PATH);
