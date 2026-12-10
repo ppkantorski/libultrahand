@@ -45,6 +45,29 @@ typedef struct UltrahandBackendInput {
 
 /// Implemented by vi2_backend.cpp.
 void uhBackendSubmitFrame(const uint16_t* rgba4444, uint16_t width, uint16_t height);
+/// A full-colour image drawn in the frame being made (a notification icon): x, y, w, h in
+/// frame pixels; rgba8888 straight (R, G, B, A bytes), w x h, as drawn; hires (optional, null
+/// for none): the same image larger, hiresSide x hiresSide, shown at the screen's resolution
+/// over the w x h box; key: changes when the image does. Its opaque pixels keep their 8 bits
+/// on screen where the frame still shows the image (the frame has it as RGBA4444 too, as
+/// drawn). Up to 8 per frame, until the frame is handed over (uhBackendSubmitFrame).
+void uhBackendFrameImage(int16_t x, int16_t y, uint16_t w, uint16_t h, const uint8_t* rgba8888,
+                         const uint8_t* hires, uint16_t hiresSide, uint32_t key);
+/// An image the overlay keeps on screen for a while (sys-tune's album art), drawn at the
+/// screen's resolution: w x h in frame pixels, its larger version hiresSide x hiresSide.
+/// Returns its key (0: no memory) and, in *ref4444 and *hires8888, buffers the backend owns:
+/// the overlay fills *ref4444 with the image's RGBA4444 as it draws it in the frame (w x h)
+/// and *hires8888 with the larger version (RGBA8888 straight: R, G, B, A bytes), before it
+/// first shows it. Shown in each frame drawn with uhBackendFrameImageRef (where it is drawn,
+/// fully opaque: not while fading); freed with uhBackendImageRelease (the buffers with it).
+uint32_t uhBackendImageCreate(uint16_t w, uint16_t h, uint16_t hiresSide, uint16_t** ref4444, uint8_t** hires8888);
+void uhBackendFrameImageRef(int16_t x, int16_t y, uint32_t key);
+void uhBackendImageRelease(uint32_t key);
+/// A rounded rectangle's outline drawn in the frame being made, drawn by the backend at the
+/// surface's resolution instead of from the frame (a 1 px line scaled up 1.5x came out uneven):
+/// x, y, w, h, radius and width in frame pixels; the colour straight RGBA8888 (R in the low
+/// byte; its alpha includes any fade). Up to 8 per frame, over everything else.
+void uhBackendFrameOutline(float x, float y, float w, float h, float radius, float width, uint32_t rgba8888);
 void uhBackendSetVisible(bool visible);
 // Whether the overlay holds input while shown (tsl::hlp::requestForeground): false gives it
 // to the game and the system, the overlay still shown and still reading it.

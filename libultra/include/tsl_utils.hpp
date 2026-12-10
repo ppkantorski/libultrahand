@@ -68,7 +68,7 @@ namespace ult {
     // applies the console's time zone as newlib's localtime did with the TZ libnx sets (a fixed offset,
     // read by readTimeZone() at startup), and formatTime() is newlib's C-locale strftime (same
     // conversions, flags, widths, results and 0 on overflow or an unknown conversion), %z / %Z / %s
-    // from that zone.
+    // from that zone, plus glibc's '-' flag: a number without its leading zeros or spaces ("%-d").
     void readTimeZone();                         // (__appInit, with the time service open)
     struct tm* localTime(time_t t, struct tm* out);
     size_t formatTime(char* s, size_t maxsize, const char* format, const struct tm* t);

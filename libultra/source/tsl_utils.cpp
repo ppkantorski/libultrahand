@@ -215,6 +215,10 @@ namespace ult {
             ++format;
             char pad = '\0';
             unsigned long width = 0;
+            // '-' (glibc / BSD): a number without its leading zeros or spaces ("%-d": "1", not "01")
+            const bool noPad = *format == '-';
+            if (noPad) ++format;
+            const size_t fieldStart = count;
 
             // POSIX-1.2008: '0' / '+' and a minimum width (used by %C %F %G %Y %v)
             if (*format == '0' || *format == '+') pad = *format++;
@@ -467,6 +471,14 @@ namespace ult {
                     break;
                 default:
                     return 0;
+            }
+            if (noPad) {   // (one digit at least)
+                size_t z = fieldStart;
+                while (z + 1 < count && (s[z] == '0' || s[z] == ' ')) ++z;
+                if (z > fieldStart) {
+                    memmove(&s[fieldStart], &s[z], count - z);
+                    count -= z - fieldStart;
+                }
             }
 
             if (*format) ++format;

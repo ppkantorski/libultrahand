@@ -5189,14 +5189,31 @@ namespace tsl {
             #endif
                 u32 ringA = 0, curIy = ~0u;
                 for (u32 y = yBeg; y < yEnd; ++y) {
-                    // Outside the clip: transparent
+                    // Outside the clip: no glass or wallpaper, only the UI (transparent where it
+                    // is), so what is drawn there over the overlay's own transparent rows (a
+                    // notification) is shown whole
                     if (y < clipY0 || y >= clipY1) {
                         const u32 rb = ((y >> 7) * 28u) * 2048u + ((y >> 3) & 15u) * 128u + ((y & 6u) << 3) + ((y & 1u) << 2);
+                        const u32 yPartO = blockLinearYPart(y, offsetWidthVar);
                         const uint32x4_t z = vdupq_n_u32(0u);
                         for (u32 x = 0; x < kW; x += 8) {
                             const u32 base = rb + (x >> 4) * 2048u + ((x & 8u) << 3);
-                            vst1q_u32(outL + base, z);
-                            vst1q_u32(outL + base + 8, z);
+                            const uint16x8_t u = vld1q_u16(uiL + blockLinearOffset(x, yPartO));
+                            if (vmaxvq_u16(u) == 0u) {
+                                vst1q_u32(outL + base, z);
+                                vst1q_u32(outL + base + 8, z);
+                                continue;
+                            }
+                            const uint8x8_t r8 = vmovn_u16(vmulq_u16(vandq_u16(u, vMaskL), v17L));
+                            const uint8x8_t g8 = vmovn_u16(vmulq_u16(vandq_u16(vshrq_n_u16(u, 4), vMaskL), v17L));
+                            const uint8x8_t b8 = vmovn_u16(vmulq_u16(vandq_u16(vshrq_n_u16(u, 8), vMaskL), v17L));
+                            const uint8x8_t a8 = vmovn_u16(vmulq_u16(vshrq_n_u16(u, 12), v17L));
+                            const uint8x8x2_t rg = vzip_u8(r8, g8);
+                            const uint8x8x2_t ba = vzip_u8(b8, a8);
+                            const uint16x4x2_t lo = vzip_u16(vreinterpret_u16_u8(rg.val[0]), vreinterpret_u16_u8(ba.val[0]));
+                            const uint16x4x2_t hi = vzip_u16(vreinterpret_u16_u8(rg.val[1]), vreinterpret_u16_u8(ba.val[1]));
+                            vst1q_u16(reinterpret_cast<u16*>(outL + base),     vcombine_u16(lo.val[0], lo.val[1]));
+                            vst1q_u16(reinterpret_cast<u16*>(outL + base + 8), vcombine_u16(hi.val[0], hi.val[1]));
                         }
                         continue;
                     }
@@ -5332,8 +5349,9 @@ namespace tsl {
                         vst1q_u16(reinterpret_cast<u16*>(outL + base),     vcombine_u16(lo.val[0], lo.val[1]));   // px x..x+3
                         vst1q_u16(reinterpret_cast<u16*>(outL + base + 8), vcombine_u16(hi.val[0], hi.val[1]));   // px x+4..x+7
                     }
-                    // Rounded corners: scale the edge pixels by their coverage (premultiplied, so all
-                    // four channels).
+                    // Rounded corners: scale the glass or wallpaper under the edge pixels by their
+                    // coverage (premultiplied, so all four channels). Not the UI: the overlay cuts its
+                    // own corners in it, and what it draws over them (a notification) stays whole.
                     const u8* cov = nullptr;
                     u32 cn = 0;
                     if (s_fcCutTop && y - clipY0 < s_fcCutTopN) {
@@ -5349,8 +5367,21 @@ namespace tsl {
                         const u32 w = c + (c >> 7);   // 0..256
                         for (const u32 x : { i, kW - 1u - i }) {
                             u32& px = outL[rowBase + (x >> 4) * 2048u + ((x & 8u) << 3) + ((x & 4u) << 1) + (x & 3u)];
-                            px = ((((px & 0x00FF00FFu) * w + 0x00800080u) >> 8) & 0x00FF00FFu) |
-                                 ((((px >> 8) & 0x00FF00FFu) * w + 0x00800080u) & 0xFF00FF00u);
+                            const u32 uv = uiL[blockLinearOffset(x, yPart)];
+                            if (!uv) {   // UI transparent: the backdrop alone
+                                px = ((((px & 0x00FF00FFu) * w + 0x00800080u) >> 8) & 0x00FF00FFu) |
+                                     ((((px >> 8) & 0x00FF00FFu) * w + 0x00800080u) & 0xFF00FF00u);
+                                continue;
+                            }
+                            // px = UI + backdrop: keep the UI, scale the rest
+                            u32 res = 0;
+                            for (u32 sh = 0; sh < 32u; sh += 8u) {
+                                const u32 uc = ((uv >> (sh >> 1)) & 0xFu) * 17u;
+                                const u32 oc = (px >> sh) & 0xFFu;
+                                const u32 bc = oc > uc ? oc - uc : 0u;
+                                res |= (uc + ((bc * w + 128u) >> 8)) << sh;
+                            }
+                            px = res;
                         }
                     }
                 }
@@ -5674,6 +5705,56 @@ namespace tsl {
             }
         #endif
             bool fullColorUi() const { return this->m_fullColor; }   // UI drawn into m_uiBuf (full colour layer)
+
+            // Notification icons at 8 bits on the full-colour layer (heaps over 8 MB with glass).
+            // An icon is drawn into the UI as RGBA4444 as usual; this frame, its pixels are put in
+            // at 8 bits over the UI where it still shows them: the icon pixel opaque, the UI's too,
+            // and each channel within one 4-bit step of the icon's (a blend of an opaque pixel may
+            // round a step down). Anything drawn over it, or a fade, keeps the UI's pixel. px:
+            // RGBA8888 straight, w x h, unchanged until the frame ends. (As the Switch 2 backend
+            // does with uhBackendFrameImage.)
+            void addNotifIcon(s32 x, s32 y, u32 w, u32 h, const u8* px) {
+                if (!this->m_fullColor || !px || this->m_niN >= kNotifIconMax)
+                    return;
+            #if IS_STATUS_MONITOR_DIRECTIVE
+                if (s_fullColorAnySize)   // (a monitoring mode's layer of another size: its layout differs)
+                    return;
+            #endif
+                this->m_niImg[this->m_niN++] = { px, x, y, w, h };
+            }
+
+            __attribute__((optimize("O3"))) inline void composeNotifIcons(u32* const out, u64 bands) {
+                static constexpr s32 kW = 448, kH = 720;
+                const u16* const ui = static_cast<const u16*>(this->m_uiBuf);
+                for (u32 i = 0; i < this->m_niN; ++i) {
+                    const NotifIcon& im = this->m_niImg[i];
+                    const s32 y0 = std::max(im.y, 0), y1 = std::min(im.y + s32(im.h), kH);
+                    const s32 x0 = std::max(im.x, 0), x1 = std::min(im.x + s32(im.w), kW);
+                    for (s32 y = y0; y < y1; ++y) {
+                        if (!(bands >> (u32(y) >> 4) & 1u))
+                            continue;   // band kept from before: it has the icon already
+                        const u32 uy = u32(y);
+                        const u32 rowBase = ((uy >> 7) * 28u) * 2048u + ((uy >> 3) & 15u) * 128u +
+                                            ((uy & 6u) << 3) + ((uy & 1u) << 2);
+                        const u32 yPart = blockLinearYPart(uy, offsetWidthVar);
+                        const u8* src = im.px + ((size_t(y - im.y) * im.w + size_t(x0 - im.x)) << 2);
+                        for (s32 x = x0; x < x1; ++x, src += 4) {
+                            if (src[3] != 255u) continue;
+                            const u32 ux = u32(x);
+                            const u16 u = ui[blockLinearOffset(ux, yPart)];
+                            if ((u >> 12) != 0xFu) continue;
+                            bool same = true;
+                            for (u32 c = 0; c < 3 && same; ++c) {
+                                const s32 un = (u >> (c * 4u)) & 0xFu, sn = src[c] >> 4;
+                                same = un >= sn - 1 && un <= sn;
+                            }
+                            if (!same) continue;
+                            out[rowBase + (ux >> 4) * 2048u + ((ux & 8u) << 3) + ((ux & 4u) << 1) + (ux & 3u)] =
+                                src[0] | u32(src[1]) << 8 | u32(src[2]) << 16 | 0xFF000000u;
+                        }
+                    }
+                }
+            }
         #if TSL_FC_IMAGES
             // Full-colour images (overlays built with USING_FULL_COLOR_IMAGE_DIRECTIVE=1). On the
             // RGBA8888 layer (fullColorUi(): heap > 8 MB with glass) an RGBA8888 image keeps its 8 bits
@@ -8045,6 +8126,11 @@ namespace tsl {
             FcImage m_fcImg[kFcImageMax];
             u32     m_fcImgN = 0;
         #endif
+            // Notification icons at 8 bits this frame (see addNotifIcon)
+            struct NotifIcon { const u8* px; s32 x, y; u32 w, h; };
+            static constexpr u32 kNotifIconMax = 8;
+            NotifIcon m_niImg[kNotifIconMax];
+            u32       m_niN = 0;
             bool   m_cgOn = false;        // glass drawn this frame
             bool   m_cgDirty = false;     // glass changed since last frame
         #if USING_LIVE_LOGGING_DIRECTIVE
@@ -8774,6 +8860,7 @@ namespace tsl {
                 #if TSL_FC_IMAGES
                     this->m_fcImgN = 0;
                 #endif
+                    this->m_niN = 0;
                     this->m_cgOn = false;
                     this->m_cgDirty = false;
                     this->m_cgBands = 0;
@@ -8864,10 +8951,19 @@ namespace tsl {
                 #else
                     const u64 sig = hashUi ? this->uiSignature() : 0ull;
                 #endif
-                    const u64 bgKey = this->m_bgWall
+                    u64 bgKey = this->m_bgWall
                         ? (1ull | (u64)this->m_wOp8 << 8 | (u64)this->m_wBgA8 << 16 |
                            (u64)ult::wallpaperGeneration.load(std::memory_order_acquire) << 32)
                         : 0ull;
+                    // Wallpaper sliders in live preview: their values are applied as the frame is
+                    // composed (the buffer and its generation don't change), so they're part of the
+                    // key too. Without them, a still wallpaper's bands would be kept as they were.
+                    if (this->m_bgWall && ult::wallpaperAdjustLive.load(std::memory_order_acquire)) {
+                        u64 h = 0xCBF29CE484222325ull;
+                        for (u32 i = 0; i < ult::WA_COUNT; ++i)
+                            h = (h ^ static_cast<u8>(ult::wallpaperAdjust[i].load(std::memory_order_relaxed))) * 0x100000001B3ull;
+                        bgKey ^= h;
+                    }
                     const bool same = !glassNew0 && this->m_fcSigValid &&
                                       this->m_fcHave && sig == this->m_fcLastSig && bgKey == this->m_fcLastBgKey &&
                                       this->m_cgOn == this->m_fcLastGlass;
@@ -8938,6 +9034,7 @@ namespace tsl {
                     #if TSL_FC_IMAGES
                         if (out && this->m_fcImgN) this->composeFcImages(static_cast<u32*>(out), bands);
                     #endif
+                        if (out && this->m_niN) this->composeNotifIcons(static_cast<u32*>(out), bands);
                     #if USING_LIVE_LOGGING_DIRECTIVE
                         const u64 tComp = tick();
                         const u64 runC1 = ult::glassLog ? threadRunTicks() : 0;
@@ -16773,7 +16870,8 @@ namespace tsl {
             }
             
             virtual void layout(u16 parentX, u16 parentY, u16 parentWidth, u16 parentHeight) override {
-                this->setBoundaries(this->getX() - 16 , this->getY(), this->getWidth()+20+4, tsl::style::TrackBarDefaultHeight );
+                this->setBoundaries(this->getX() - 16 , this->getY(), this->getWidth()+20+4,
+                                    tsl::style::TrackBarDefaultHeight - (this->m_showLabel ? 0 : 2 * kNoLabelTrim));
             }
             
             virtual void drawFocusBackground(gfx::Renderer *renderer) {
@@ -17019,13 +17117,16 @@ namespace tsl {
             static constexpr s32 kIconRoom = 37;
             s32 barX() { return this->getX() + 59 + (this->m_icon.empty() ? 0 : kIconRoom); }
             s32 barWidth() { return this->getWidth() - 95 - (this->m_icon.empty() ? 0 : kIconRoom); }
-            s32 barCenterY() { return this->getY() + 53 - (this->m_showLabel ? 0 : 11); }
+            // Without the label the row is also kNoLabelTrim px shorter at the top and the bottom
+            // (bar and icon move up with it, so they stay in its middle)
+            static constexpr s32 kNoLabelTrim = 4;
+            s32 barCenterY() { return this->getY() + 53 - (this->m_showLabel ? 0 : 11 + kNoLabelTrim); }
 
             // The icon where tsl::elm::TrackBar draws it (left, 30 px, in the label's colour). The
             // volume icon at the lowest value: muted (its left half and a cross), as in sys-tune.
             void drawIcon(gfx::Renderer* renderer) {
                 const Color color = (!this->m_focused || !ult::useSelectionText) ? defaultTextColor : selectedTextColor;
-                const s32 iconX = this->getX() + 42, iconBase = this->getY() + 54;
+                const s32 iconX = this->getX() + 42, iconBase = this->getY() + 54 - (this->m_showLabel ? 0 : kNoLabelTrim);
                 static constexpr const char* kVolumeIcon = "\uE13C";
                 if (this->m_value > this->m_minValue || this->m_icon != kVolumeIcon) {
                     renderer->drawString(this->m_icon, false, iconX, iconBase, 30, color);
@@ -17481,6 +17582,16 @@ namespace tsl {
             u8                    flags        = 0;
             mutable s16           height       = 0;     // getEffectiveHeight(), 0 until measured
             std::unique_ptr<u8[]> iconBuf;
+            // The icon at 8 bits as well, at the box's size: Switch 1 while the layer is full
+            // colour (Renderer::addNotifIcon), Switch 2 always (uhBackendFrameImage)
+            std::unique_ptr<u8[]> icon8888;
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // Switch 2: from a file larger than the box, the file as it is (iconHi, iconHiSide
+            // square), drawn at the screen's resolution. key: a new one for each icon loaded.
+            std::unique_ptr<u8[]> iconHi;
+            u16                   iconHiSide   = 0;
+            u32                   iconKey      = 0;
+        #endif
         };
 
         Slot               slots_[MAX_VISIBLE];
@@ -17613,6 +17724,9 @@ namespace tsl {
         // Scroll memory: tells pages of the same type apart (e.g. by mode or section). Declared even
         // with USING_PAGE_SCROLL_MEMORY 0, so overrides build either way.
         virtual size_t pageKey() const { return 0; }
+        // false: the header logo is not a button on this page (taps on it give no highlight,
+        // haptics, sound or simulated input).
+        virtual bool logoActive() const { return true; }
         Gui() {
             #if !IS_LAUNCHER_DIRECTIVE
             {
@@ -19100,7 +19214,8 @@ namespace tsl {
                                          (touchPos.x >= nextPageLeftEdge && touchPos.x < nextPageRightEdge && touchPos.y > footerY) &&
                                          (initialTouchPos.x >= nextPageLeftEdge && initialTouchPos.x < nextPageRightEdge && initialTouchPos.y > footerY);
             const bool menuTouched = (touchPos.x > ult::layerEdge+11U && touchPos.x <= menuRightEdge && touchPos.y > 10U && touchPos.y <= 83U) &&
-                                     (initialTouchPos.x > ult::layerEdge+11U && initialTouchPos.x <= menuRightEdge && initialTouchPos.y > 10U && initialTouchPos.y <= 83U);
+                                     (initialTouchPos.x > ult::layerEdge+11U && initialTouchPos.x <= menuRightEdge && initialTouchPos.y > 10U && initialTouchPos.y <= 83U) &&
+                                     currentGui && currentGui->logoActive();   // a page whose logo is no button ignores the tap
 
             bool shouldTriggerRumble = false;
             auto checkTouched = [&](bool touched, std::atomic<bool>& state) {
@@ -19509,12 +19624,46 @@ namespace tsl {
         
         static auto currentUnderscanPixels = std::make_pair(0, 0);
 
+        // The system tick in a .notify file's name ("<app>-<tick>.notify", as pushNotificationJson
+        // writes it): when it was written, shared by every process and unaffected by clock changes
+        static bool notifyTick(const char* fname, u64& tick) {
+            const char* dash = strrchr(fname, '-');
+            if (!dash || dash[1] < '0' || dash[1] > '9') return false;
+            char* end;
+            tick = strtoull(dash + 1, &end, 10);
+            return strcmp(end, ".notify") == 0;
+        }
+
+        // How far the SD card's file times are from time()'s clock: FAT keeps no time zone, so a
+        // file's time can come back a zone (a multiple of 15 minutes) off. Measured once, the first
+        // time it's needed: a probe file is written and its time compared with time(), rounded to
+        // 15 minutes (the write takes a moment). 0 when the probe can't be written.
+        static time_t fsTimeOffset() {
+            static time_t s_offset = 0;
+            static bool s_measured = false;
+            if (s_measured) return s_offset;
+            s_measured = true;
+            const std::string probe = ult::FLAGS_PATH + ".fs_clock";
+            if (FILE* f = fopen(probe.c_str(), "w")) {
+                fclose(f);
+                struct stat st;
+                const time_t now = time(nullptr);
+                if (stat(probe.c_str(), &st) == 0) {
+                    const time_t d = st.st_mtime - now;
+                    s_offset = (d >= 0 ? d + 450 : d - 450) / 900 * 900;
+                }
+                remove(probe.c_str());
+            }
+            return s_offset;
+        }
+
         // Notifications are live unless "live": false (or 0): one written longer than its grace
         // (3 s, or "live": <ms>) before the poller started, as one that waited while no libultrahand
         // overlay ran, is dropped unseen. One written while it runs always shows, however long it
         // queues. Its time is the system tick in its name ("<app>-<tick>.notify", as
         // pushNotificationJson writes it): shared by every process, unaffected by clock changes; a
-        // tick past now is from before this boot. Without one, the file's time (seconds).
+        // tick past now is from before this boot. Without one, the file's time on time()'s clock
+        // (seconds; see fsTimeOffset).
         [[gnu::noinline]] static bool notificationIsStale(const cJSON* liveObj, const char* fname, u64 watchTick,
                                                           time_t watchTime, bool haveTime, time_t mtimeSec) {
             u64 graceMs = 3000;
@@ -19526,14 +19675,9 @@ namespace tsl {
                 return false;
             }
 
-            const char* dash = strrchr(fname, '-');
-            if (dash && dash[1] >= '0' && dash[1] <= '9') {
-                char* end;
-                const u64 tick = strtoull(dash + 1, &end, 10);
-                if (strcmp(end, ".notify") == 0)
-                    return tick > armGetSystemTick() ||
-                           (tick < watchTick && armTicksToNs(watchTick - tick) > graceMs * 1'000'000ULL);
-            }
+            if (u64 tick; notifyTick(fname, tick))
+                return tick > armGetSystemTick() ||
+                       (tick < watchTick && armTicksToNs(watchTick - tick) > graceMs * 1'000'000ULL);
             return haveTime && mtimeSec < watchTime &&
                    static_cast<u64>(watchTime - mtimeSec) * 1000ULL > graceMs + 999;   // seconds: 1 s slack
         }
@@ -19545,6 +19689,15 @@ namespace tsl {
             tsl::Overlay::get()->close();
             eventFire(&shData->comboEvent);
             launchComboHasTriggered.store(true, std::memory_order_release);
+        }
+
+        // Wakes sys-tune, if it runs: the system changes the game's volume right after a HOME or
+        // Capture press, and sys-tune then watches it closely. Connects and closes at once: never
+        // waits on sys-tune (fails at once when the port isn't there or is full).
+        static void wakeSysTune() {
+            Handle port = INVALID_HANDLE;
+            if (R_SUCCEEDED(svcConnectToNamedPort(&port, "tunehome")))
+                svcCloseHandle(port);
         }
 
         // An overlay to launch: Ultrahand's "open" request (a package's command) or an overlay's
@@ -19943,6 +20096,8 @@ namespace tsl {
                                     struct timespec mtime = {0, 0};
                                     const bool haveTime = stat(fullPath.c_str(), &fileStat) == 0;
                                     if (haveTime) mtime = fileStat.st_mtim;
+                                    // When it was written: the file's time on time()'s clock (fsTimeOffset)
+                                    const time_t fileTime = haveTime ? mtime.tv_sec - fsTimeOffset() : 0;
 
                                     std::unique_ptr<ult::json_t, ult::JsonDeleter> r(
                                         ult::readJsonFromFile(fullPath), ult::JsonDeleter());
@@ -19956,7 +20111,7 @@ namespace tsl {
 
                                     // Waited unseen past its grace (live, the default): dropped
                                     if (notificationIsStale(cJSON_GetObjectItemCaseSensitive(cr, "live"), fname,
-                                                            notifWatchTick, notifWatchTime, haveTime, mtime.tv_sec)) {
+                                                            notifWatchTick, notifWatchTime, haveTime, fileTime)) {
                                         remove(fullPath.c_str());
                                         continue;
                                     }
@@ -19980,12 +20135,12 @@ namespace tsl {
                                     const cJSON* splitTypeObj = cJSON_GetObjectItemCaseSensitive(cr, "split_type");
                                     const cJSON* silentObj    = cJSON_GetObjectItemCaseSensitive(cr, "silent");
 
-                                    // Shown time: when the file was written (like a phone's post time), so
-                                    // one that waited while the overlay was closed keeps its own time. Both
-                                    // are POSIX UTC (libnx fsdev), formatted the same way. Without a time, or
-                                    // with one ahead of the clock, show() stamps the current time.
-                                    if (haveTime && mtime.tv_sec <= time(nullptr))
-                                        ult::formatTimestamp(mtime.tv_sec, nd.timestamp, sizeof(nd.timestamp));
+                                    // Shown time: when the file was written (like a phone's post time), so one
+                                    // that waited keeps its own time: its time on time()'s clock, in the local
+                                    // zone (formatTimestamp, as the widget). Without one, or ahead of the
+                                    // clock, show() stamps now.
+                                    if (haveTime && fileTime <= time(nullptr))
+                                        ult::formatTimestamp(fileTime, nd.timestamp, sizeof(nd.timestamp));
                                     nd.showTime = !(cJSON_IsString(showTimeObj) && showTimeObj->valuestring && strcmp(showTimeObj->valuestring, ult::FALSE_STR.c_str()) == 0);
                                     // "silent": "true" (or true): shown without the notification sound
                                     nd.silent   = cJSON_IsTrue(silentObj) ||
@@ -20773,14 +20928,7 @@ namespace tsl {
                                     fclose(f);
                                 }
                             }
-                            {
-                                // Wake sys-tune (if running): the system changes the game's volume
-                                // right after a HOME press. Connect and close at once: it never waits
-                                // on sys-tune (fails at once when the port isn't there or is full).
-                                Handle port = INVALID_HANDLE;
-                                if (R_SUCCEEDED(svcConnectToNamedPort(&port, "tunehome")))
-                                    svcCloseHandle(port);
-                            }
+                            wakeSysTune();
                             // If the overlay stays open across this HOME transition
                             // (disableHiding game sessions), am will re-arm the newly
                             // focused applet's input (qlaunch on game→HOME, the game on
@@ -20827,6 +20975,7 @@ namespace tsl {
 
 
                         case WaiterObject_CaptureButton:
+                            wakeSysTune();   // (a screenshot: the system fades the game's volume down and back up)
                             if (screenshotsAreDisabled) {
                                 eventClear(&captureButtonPressEvent);
                                 break;

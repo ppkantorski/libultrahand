@@ -48,6 +48,7 @@
 #include <switch.h>
 #include <arm_neon.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstddef>
@@ -55,6 +56,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <utility>
 
 #include "ounce_backend.h"
 #include "vi2_surface.hpp"
@@ -195,6 +197,84 @@ namespace {
     u32   g_frameSeq = 0;                // bumped for each changed frame or layer move
     u32   g_submitCount = 0;             // frames Tesla handed over (the 10 s statistics)
     UEvent g_frameTaken;                 // signalled once the host thread has copied a frame out
+
+    // Full-colour images in the frame: notification icons (uhBackendFrameImage) and images an
+    // overlay keeps (uhBackendImageCreate: sys-tune's album art). The frame has them as RGBA4444,
+    // as drawn. Where the frame still shows an image's pixel (fully opaque, each channel within
+    // one 4-bit step of the image's: Tesla's blend of an opaque pixel may round a step down):
+    //   - an icon's 8-bit colour goes into the frame as it is copied out (prepareBlit);
+    //   - an image's larger version (hi) is drawn over the scaled surface at the surface's
+    //     resolution (drawImages), resized once to the image's size there.
+    // Anything drawn over it, or a fade, keeps the frame's pixel. The pixels are kept once per
+    // image (ImgEntry, by key); the frames list where each is (FrameImage). Two lists that swap
+    // at each frame handed over: the one Tesla fills while it draws, and the last frame's.
+    // Under g_stateLock.
+    constexpr u32 kMaxFrameImages = 8;
+    constexpr u32 kMaxImageSide   = 512;    // an image's size in the frame (w, h)
+    constexpr u32 kMaxIconHiSide  = 128;    // an icon's larger version
+    constexpr u32 kMaxHiSide      = 1024;   // a kept image's larger version
+    constexpr u32 kKeptKeyBit     = 0x80000000u;   // keys of kept images (icons' never have it)
+    struct ImgEntry {
+        u32    key = 0;            // 0: free
+        bool   kept = false;       // made by uhBackendImageCreate: until uhBackendImageRelease
+        u32    w = 0, h = 0;
+        u32*   px = nullptr;  size_t pxCap = 0;    // icons: RGBA8888 straight, w x h (R low, as g_pm)
+        u16*   ref = nullptr; size_t refCap = 0;   // kept images: RGBA4444 as drawn, w x h
+        u32*   hi = nullptr;  size_t hiCap = 0;  u32 hiN = 0;   // the larger version, hiN x hiN
+    };
+    constexpr u32 kMaxEntries = 2 * kMaxFrameImages + 4;
+    ImgEntry g_ent[kMaxEntries];
+    u32      g_keptSeq = 0;
+    struct FrameImage {
+        s32 x = 0, y = 0;
+        u32 w = 0, h = 0;
+        u32 key = 0;
+    };
+    FrameImage g_imgBuild[kMaxFrameImages];   // the frame being drawn
+    u32        g_imgBuildN = 0;
+    FrameImage g_img[kMaxFrameImages];        // the last frame handed over
+    u32        g_imgN = 0;
+
+    // Rounded outlines drawn at the surface's resolution (uhBackendFrameOutline: the Switch 2
+    // notifications' 1 px border, which scaled up 1.5x from the frame came out uneven: 1 px
+    // here, 2 half-lit there). In frame pixels (fractions allowed), the colour straight
+    // RGBA8888. Two lists that swap at each frame handed over, as the images'.
+    constexpr u32 kMaxOutlines = 8;
+    struct FrameOutline {
+        float x = 0, y = 0, w = 0, h = 0, r = 0, t = 0;
+        u32   rgba = 0;
+        bool operator==(const FrameOutline& o) const {
+            return x == o.x && y == o.y && w == o.w && h == o.h && r == o.r && t == o.t && rgba == o.rgba;
+        }
+    };
+    FrameOutline g_olBuild[kMaxOutlines];
+    u32          g_olBuildN = 0;
+    FrameOutline g_ol[kMaxOutlines];
+    u32          g_olN = 0;
+
+    ImgEntry* findEntry(u32 key) {
+        if (!key) return nullptr;
+        for (ImgEntry& e : g_ent)
+            if (e.key == key) return &e;
+        return nullptr;
+    }
+    void dropEntry(ImgEntry& e) {
+        std::free(e.px); std::free(e.ref); std::free(e.hi);
+        e = ImgEntry{};
+    }
+    bool listed(u32 key) {
+        for (u32 i = 0; i < g_imgN; ++i)      if (g_img[i].key == key)      return true;
+        for (u32 i = 0; i < g_imgBuildN; ++i) if (g_imgBuild[i].key == key) return true;
+        return false;
+    }
+    // A slot for a new entry: a free one, else an icon's that no frame lists
+    ImgEntry* newEntry() {
+        for (ImgEntry& e : g_ent)
+            if (!e.key) return &e;
+        for (ImgEntry& e : g_ent)
+            if (!e.kept && !listed(e.key)) { dropEntry(e); return &e; }
+        return nullptr;
+    }
     // A rectangle [x0, x1) x [y0, y1); empty if x0 >= x1.
     struct Box {
         u32 x0, x1, y0, y1;
@@ -526,11 +606,106 @@ namespace {
     u32       s_pmW = 0, s_pmH = 0;      // the frame g_pm holds, and how it is laid out
     bool      s_pmTurned = false;
 
+    // The images as the host thread draws them over the surface (drawImages): taken from g_img
+    // as each frame is copied out (only those with a larger version). mask: the box's frame
+    // pixels that still show the image (see ImgEntry); tgt: the larger version resized to the
+    // box's size on the surface, for the layout tgtGen was made for. Host thread only.
+    struct HostImage {
+        s32    x = 0, y = 0;
+        u32    w = 0, h = 0;
+        u32    key = 0;
+        u8*    mask = nullptr; size_t maskCap = 0;
+        u32*   tgt = nullptr; size_t tgtCap = 0;  u32 tw = 0, th = 0, tgtKey = 0, tgtGen = 0;
+    };
+    HostImage s_himg[kMaxFrameImages];
+    u32       s_himgN = 0;
+    FrameOutline s_hol[kMaxOutlines];   // the outlines, as the host thread draws them
+    u32          s_holN = 0;
+    // The current layout's mapping (prepareBlit): screen position = frame position x k + l;
+    // screen pixels per surface pixel s (1280x720 screen, as there)
+    struct SurfaceMap { float lx, ly, kx, ky, sx, sy; int rot; };
+    SurfaceMap s_map{};
+
+    // RGBA8888 (straight) resized: an area average where it shrinks, bilinear where it grows,
+    // each axis on its own; blended premultiplied. (As tesla.cpp's, for the notification icons.)
+    void resampleRGBA8888(const u32* src, u32 sw, u32 sh, u32* dst, u32 dw, u32 dh) {
+        if (!sw || !sh || !dw || !dh) return;
+        struct Tap { u32 i; float w; };
+        constexpr u32 kMaxTaps = 20;
+        const auto taps = [](u32 n, u32 m, u32 j, Tap* t) -> u32 {
+            const float scale = static_cast<float>(n) / static_cast<float>(m);
+            u32 c = 0;
+            if (scale > 1.0f) {
+                const float a = static_cast<float>(j) * scale, b = a + scale;
+                for (u32 i = static_cast<u32>(a); i < n && static_cast<float>(i) < b && c < kMaxTaps; ++i) {
+                    const float w = std::min(b, static_cast<float>(i + 1)) - std::max(a, static_cast<float>(i));
+                    if (w > 0.0f) t[c++] = { i, w / scale };
+                }
+            } else {
+                float p = (static_cast<float>(j) + 0.5f) * scale - 0.5f;
+                if (p < 0.0f) p = 0.0f;
+                u32 i0 = static_cast<u32>(p);
+                if (i0 > n - 1) i0 = n - 1;
+                const u32 i1 = i0 + 1 < n ? i0 + 1 : i0;
+                const float f = p - static_cast<float>(i0);
+                t[c++] = { i0, 1.0f - f };
+                if (i1 != i0) t[c++] = { i1, f };
+            }
+            return c;
+        };
+        float* mid = static_cast<float*>(std::malloc(static_cast<size_t>(dw) * sh * 4 * sizeof(float)));
+        if (!mid) return;
+        Tap t[kMaxTaps];
+        for (u32 x = 0; x < dw; ++x) {
+            const u32 n = taps(sw, dw, x, t);
+            for (u32 y = 0; y < sh; ++y) {
+                float acc[4] = {};
+                for (u32 k = 0; k < n; ++k) {
+                    const u32 p = src[static_cast<size_t>(y) * sw + t[k].i];
+                    const float a = static_cast<float>(p >> 24) * t[k].w;
+                    acc[0] += static_cast<float>(p & 0xFFu) * a;
+                    acc[1] += static_cast<float>((p >> 8) & 0xFFu) * a;
+                    acc[2] += static_cast<float>((p >> 16) & 0xFFu) * a;
+                    acc[3] += a;
+                }
+                std::memcpy(mid + (static_cast<size_t>(y) * dw + x) * 4, acc, sizeof(acc));
+            }
+        }
+        for (u32 y = 0; y < dh; ++y) {
+            const u32 n = taps(sh, dh, y, t);
+            for (u32 x = 0; x < dw; ++x) {
+                float acc[4] = {};
+                for (u32 k = 0; k < n; ++k) {
+                    const float* m = mid + (static_cast<size_t>(t[k].i) * dw + x) * 4;
+                    for (u32 c = 0; c < 4; ++c) acc[c] += m[c] * t[k].w;
+                }
+                u32 out = 0;
+                const float a = acc[3];
+                for (u32 c = 0; c < 3; ++c) {
+                    const float v = a > 0.0f ? acc[c] / a : 0.0f;
+                    out |= static_cast<u32>(std::clamp(v + 0.5f, 0.0f, 255.0f)) << (8u * c);
+                }
+                out |= static_cast<u32>(std::clamp(a + 0.5f, 0.0f, 255.0f)) << 24;
+                dst[static_cast<size_t>(y) * dw + x] = out;
+            }
+        }
+        std::free(mid);
+    }
+
+    // Grows a buffer of T to n (kept when large enough). False: no memory.
+    template<typename T> bool reserveBuf(T*& p, size_t& cap, size_t n) {
+        if (n <= cap) return true;
+        std::free(p);
+        p = static_cast<T*>(std::malloc(n * sizeof(T)));
+        cap = p ? n : 0;
+        return p != nullptr;
+    }
+
     // Copies what changed of the newest frame out (the lock is held for that copy only, so
     // Ultrahand can hand over its next frame while this one is scaled) and lets Ultrahand
     // draw the next. Then sets up the filter for this layout. Returns the rectangle the frame
     // covers, and in *changed the frame pixels that changed since the last call.
-    BlitRect prepareBlit(u32 surfW, u32 surfH, int rot, BoxList* changed) {
+    BlitRect prepareBlitFrame(u32 surfW, u32 surfH, int rot, BoxList* changed) {
         constexpr float kScreenW = static_cast<float>(Vi2Surface::kWidth);    // 1280
         constexpr float kScreenH = static_cast<float>(Vi2Surface::kHeight);   // 720
         if (!s_lutReady)
@@ -608,6 +783,88 @@ namespace {
                 }
             }
         }
+        // Where the frame still shows an image's pixel (see ImgEntry): px for icons (8888), ref
+        // for kept images (the RGBA4444 drawn)
+        const auto shows = [&](const ImgEntry& e, s32 x, s32 y, u32 lx, u32 ly) -> bool {
+            if (x < 0 || y < 0 || x >= static_cast<s32>(fw) || y >= static_cast<s32>(fh)) return false;
+            const u16 f = g_pixels[static_cast<size_t>(y) * fw + x];
+            if ((f >> 12) != 0xFu) return false;
+            for (u32 c = 0; c < 3; ++c) {
+                const s32 fn = (f >> (4u * c)) & 0xFu;
+                s32 sn;
+                if (e.px) {
+                    const u32 sp = e.px[static_cast<size_t>(ly) * e.w + lx];
+                    if ((sp >> 24) != 0xFFu) return false;
+                    sn = static_cast<s32>((sp >> (8u * c)) & 0xFFu) >> 4;
+                } else {
+                    const u16 rp = e.ref[static_cast<size_t>(ly) * e.w + lx];
+                    if ((rp >> 12) != 0xFu) return false;
+                    sn = (rp >> (4u * c)) & 0xFu;
+                }
+                if (fn < sn - 1 || fn > sn) return false;
+            }
+            return true;
+        };
+        // Icons: their 8-bit colour over what was just copied out
+        for (u32 ii = 0; ii < g_imgN && fw && fh; ++ii) {
+            const FrameImage& im = g_img[ii];
+            const ImgEntry* e = findEntry(im.key);
+            if (!e || !e->px || e->w != im.w || e->h != im.h) continue;
+            const s32 ix1 = im.x + static_cast<s32>(im.w), iy1 = im.y + static_cast<s32>(im.h);
+            for (u32 bi = 0; bi < dl.n; ++bi) {
+                const Box d = dl.b[bi];
+                if (d.empty()) continue;
+                const s32 x0 = std::max<s32>(static_cast<s32>(d.x0), std::max<s32>(im.x, 0));
+                const s32 x1 = std::min<s32>(static_cast<s32>(d.x1), std::min<s32>(ix1, static_cast<s32>(fw)));
+                const s32 y0 = std::max<s32>(static_cast<s32>(d.y0), std::max<s32>(im.y, 0));
+                const s32 y1 = std::min<s32>(static_cast<s32>(d.y1), std::min<s32>(iy1, static_cast<s32>(fh)));
+                for (s32 y = y0; y < y1; ++y) {
+                    for (s32 x = x0; x < x1; ++x) {
+                        const u32 lx = static_cast<u32>(x - im.x), ly = static_cast<u32>(y - im.y);
+                        if (!shows(*e, x, y, lx, ly)) continue;
+                        const u32 sp = e->px[static_cast<size_t>(ly) * e->w + lx];
+                        if (!turned) g_pm[static_cast<size_t>(y) * fw + x] = sp;
+                        else         g_pm[static_cast<size_t>(x) * fh + y] = sp;
+                    }
+                }
+            }
+        }
+        // The images with a larger version, for drawImages: where the frame shows them
+        s_holN = g_olN;
+        for (u32 i = 0; i < g_olN; ++i) s_hol[i] = g_ol[i];
+        s_himgN = 0;
+        for (u32 ii = 0; ii < g_imgN && fw && fh; ++ii) {
+            const FrameImage& im = g_img[ii];
+            const ImgEntry* e = findEntry(im.key);
+            if (!e || !e->hi || !e->hiN || (!e->px && !e->ref) || e->w != im.w || e->h != im.h) continue;
+            HostImage& hm = s_himg[s_himgN];
+            // The mask again where the frame changed (an album art is ~140k pixels: not every
+            // frame), or whole for another image or place
+            const bool same = hm.mask && hm.key == im.key && hm.x == im.x && hm.y == im.y &&
+                              hm.w == im.w && hm.h == im.h;
+            if (!same && !reserveBuf(hm.mask, hm.maskCap, static_cast<size_t>(im.w) * im.h)) continue;
+            if (hm.key != im.key) hm.tgtKey = 0;   // (another image in this slot: resized again)
+            hm.key = im.key;
+            hm.x = im.x; hm.y = im.y; hm.w = im.w; hm.h = im.h;
+            const auto maskRect = [&](s32 x0, s32 y0, s32 x1, s32 y1) {
+                x0 = std::max<s32>(x0, im.x); y0 = std::max<s32>(y0, im.y);
+                x1 = std::min<s32>(x1, im.x + static_cast<s32>(im.w)); y1 = std::min<s32>(y1, im.y + static_cast<s32>(im.h));
+                for (s32 y = y0; y < y1; ++y)
+                    for (s32 x = x0; x < x1; ++x) {
+                        const u32 lx = static_cast<u32>(x - im.x), ly = static_cast<u32>(y - im.y);
+                        hm.mask[static_cast<size_t>(ly) * im.w + lx] = shows(*e, x, y, lx, ly) ? 1 : 0;
+                    }
+            };
+            if (!same) {
+                maskRect(im.x, im.y, im.x + static_cast<s32>(im.w), im.y + static_cast<s32>(im.h));
+            } else {
+                for (u32 bi = 0; bi < dl.n; ++bi)
+                    if (!dl.b[bi].empty())
+                        maskRect(static_cast<s32>(dl.b[bi].x0), static_cast<s32>(dl.b[bi].y0),
+                                 static_cast<s32>(dl.b[bi].x1), static_cast<s32>(dl.b[bi].y1));
+            }
+            ++s_himgN;
+        }
         mutexUnlock(&g_stateLock);
         ueventSignal(&g_frameTaken);   // Tesla may submit its next frame now
         *changed = dl;
@@ -639,6 +896,7 @@ namespace {
         const auto fx = [&](float s) { return (s - lx) / kx - 0.5f; };
         const auto fy = [&](float s) { return (s - ly) / ky - 0.5f; };
         const float rx = sx / kx, ry = sy / ky;
+        s_map = SurfaceMap{ lx, ly, kx, ky, sx, sy, rot };
 
         u32 cxFirst = surfW, cxEnd = 0, cyFirst = surfH, cyEnd = 0;
         for (u32 cx = 0; cx < surfW; ++cx) {
@@ -847,6 +1105,176 @@ namespace {
     }
 
     // The whole of s_rect. (One thread: a kaiHEN plugin gets no other core to share it with.)
+    // prepareBlitFrame, then the images' larger versions resized to their size on the surface
+    // for this layout (once per image and layout; under the lock, from their entries)
+    BlitRect prepareBlit(u32 surfW, u32 surfH, int rot, BoxList* changed) {
+        const BlitRect r = prepareBlitFrame(surfW, surfH, rot, changed);
+        if (!s_himgN || !s_layoutValid || r.x0 >= r.x1)
+            return r;
+        for (u32 ii = 0; ii < s_himgN; ++ii) {
+            HostImage& hm = s_himg[ii];
+            // Its size on the surface: frame pixels x screen pixels per frame pixel / screen
+            // pixels per surface pixel, along the frame's x (screen x) and y (screen y)
+            const u32 tw = std::max<u32>(1u, static_cast<u32>(static_cast<float>(hm.w) * s_map.kx / s_map.sx + 0.5f));
+            const u32 th = std::max<u32>(1u, static_cast<u32>(static_cast<float>(hm.h) * s_map.ky / s_map.sy + 0.5f));
+            if (hm.tgtKey == hm.key && hm.tgtGen == s_layoutGen && hm.tw == tw && hm.th == th)
+                continue;
+            hm.tgtKey = 0;
+            if (tw > 2u * kMaxHiSide || th > 2u * kMaxHiSide ||
+                !reserveBuf(hm.tgt, hm.tgtCap, static_cast<size_t>(tw) * th))
+                continue;
+            mutexLock(&g_stateLock);
+            if (const ImgEntry* e = findEntry(hm.key); e && e->hi && e->hiN) {
+                resampleRGBA8888(e->hi, e->hiN, e->hiN, hm.tgt, tw, th);
+                hm.tw = tw; hm.th = th; hm.tgtKey = hm.key; hm.tgtGen = s_layoutGen;
+            }
+            mutexUnlock(&g_stateLock);
+        }
+        return r;
+    }
+
+    // The outlines over the surface (see FrameOutline), inside r: each surface pixel covered by
+    // the ring between the rounded rectangle's edge and t frame pixels in from it, by its
+    // signed distance there (anti-aliased over one surface pixel), blended over what is there.
+    void drawOutlines(uint32_t* dst, uint32_t strideP, const BlitRect& r) {
+        if (!s_holN) return;
+        constexpr float kScreenW = static_cast<float>(Vi2Surface::kWidth);
+        constexpr float kScreenH = static_cast<float>(Vi2Surface::kHeight);
+        const SurfaceMap& m = s_map;
+        const bool turned = m.rot != 0;
+        // Surface pixels per frame pixel along the frame's x and y, and their mean (the ring's
+        // edges are smoothed over one surface pixel)
+        const float px = m.kx / m.sx, py = m.ky / m.sy, pmean = 0.5f * (px + py);
+        static float s_cA[2048], s_rA[2048];   // the frame position of each column / row
+        for (u32 oi = 0; oi < s_holN; ++oi) {
+            const FrameOutline& o = s_hol[oi];
+            const u32 ca = o.rgba >> 24;
+            if (!ca || o.w <= 0 || o.h <= 0 || o.t <= 0) continue;
+            // The box (1 frame pixel around it) on the screen, then on the surface
+            const float fx0 = o.x - 1.0f, fx1 = o.x + o.w + 1.0f, fy0 = o.y - 1.0f, fy1 = o.y + o.h + 1.0f;
+            const float sx0 = fx0 * m.kx + m.lx, sx1 = fx1 * m.kx + m.lx;
+            const float sy0 = fy0 * m.ky + m.ly, sy1 = fy1 * m.ky + m.ly;
+            float cx0, cx1, cy0, cy1;
+            if (m.rot == 0)       { cx0 = sx0 / m.sx;              cx1 = sx1 / m.sx;              cy0 = sy0 / m.sy; cy1 = sy1 / m.sy; }
+            else if (m.rot == 90) { cx0 = sy0 / m.sy;              cx1 = sy1 / m.sy;              cy0 = (kScreenW - sx1) / m.sx; cy1 = (kScreenW - sx0) / m.sx; }
+            else                  { cx0 = (kScreenH - sy1) / m.sy; cx1 = (kScreenH - sy0) / m.sy; cy0 = sx0 / m.sx; cy1 = sx1 / m.sx; }
+            const s32 bx0 = std::max<s32>(static_cast<s32>(r.x0), static_cast<s32>(__builtin_floorf(cx0)));
+            const s32 bx1 = std::min<s32>(std::min<s32>(static_cast<s32>(r.x1), static_cast<s32>(__builtin_ceilf(cx1))), 2048);
+            const s32 by0 = std::max<s32>(static_cast<s32>(r.y0), static_cast<s32>(__builtin_floorf(cy0)));
+            const s32 by1 = std::min<s32>(std::min<s32>(static_cast<s32>(r.y1), static_cast<s32>(__builtin_ceilf(cy1))), 2048);
+            if (bx0 >= bx1 || by0 >= by1) continue;
+            for (s32 cx = bx0; cx < bx1; ++cx) {
+                const float pc = static_cast<float>(cx) + 0.5f;
+                if (!turned)          s_cA[cx] = (pc * m.sx - m.lx) / m.kx;               // frame x
+                else if (m.rot == 90) s_cA[cx] = (pc * m.sy - m.ly) / m.ky;               // frame y
+                else                  s_cA[cx] = (kScreenH - pc * m.sy - m.ly) / m.ky;
+            }
+            for (s32 cy = by0; cy < by1; ++cy) {
+                const float pr = static_cast<float>(cy) + 0.5f;
+                if (!turned)          s_rA[cy] = (pr * m.sy - m.ly) / m.ky;               // frame y
+                else if (m.rot == 90) s_rA[cy] = (kScreenW - pr * m.sx - m.lx) / m.kx;    // frame x
+                else                  s_rA[cy] = (pr * m.sx - m.lx) / m.kx;
+            }
+            const float hw = 0.5f * o.w, hh = 0.5f * o.h, ccx = o.x + hw, ccy = o.y + hh;
+            const float rad = std::min(o.r, std::min(hw, hh));
+            const float cr = static_cast<float>(o.rgba & 0xFFu), cg = static_cast<float>((o.rgba >> 8) & 0xFFu);
+            const float cb = static_cast<float>((o.rgba >> 16) & 0xFFu), cam = static_cast<float>(s_alphaOut[ca]) / 255.0f;   // (as the frame's alpha shows)
+            for (s32 cy = by0; cy < by1; ++cy) {
+                uint32_t* row = dst + static_cast<size_t>(cy) * strideP;
+                for (s32 cx = bx0; cx < bx1; ++cx) {
+                    const float u = turned ? s_rA[cy] : s_cA[cx], v = turned ? s_cA[cx] : s_rA[cy];
+                    // Signed distance to the rounded rectangle, frame pixels (negative inside)
+                    const float qx = __builtin_fabsf(u - ccx) - (hw - rad), qy = __builtin_fabsf(v - ccy) - (hh - rad);
+                    const float ox = std::max(qx, 0.0f), oy = std::max(qy, 0.0f);
+                    const float d = __builtin_sqrtf(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - rad;
+                    if (d > 1.0f || d < -o.t - 1.0f) continue;
+                    // In the ring [-t, 0], smoothed over one surface pixel at each edge
+                    const float cov = std::clamp(std::min(-d, d + o.t) * pmean + 0.5f, 0.0f, 1.0f);
+                    const float a = cov * cam;
+                    if (a <= 0.0f) continue;
+                    // Over the pixel there (straight RGBA8888), premultiplied
+                    const u32 p = row[cx];
+                    const float pa = static_cast<float>(p >> 24) / 255.0f;
+                    const float oa = a + pa * (1.0f - a);
+                    if (oa <= 0.0f) continue;
+                    const auto ch = [&](float c, u32 sh) {
+                        const float pcv = static_cast<float>((p >> sh) & 0xFFu);
+                        const float v8 = (c * a + pcv * pa * (1.0f - a)) / oa;
+                        return static_cast<u32>(std::clamp(v8 + 0.5f, 0.0f, 255.0f));
+                    };
+                    row[cx] = ch(cr, 0) | (ch(cg, 8) << 8) | (ch(cb, 16) << 16) |
+                              (static_cast<u32>(std::clamp(oa * 255.0f + 0.5f, 0.0f, 255.0f)) << 24);
+                }
+            }
+        }
+    }
+
+    // The images' larger versions over the surface (see ImgEntry), inside r (what was just
+    // drawn there): each surface pixel whose frame position falls on a frame pixel that still
+    // shows the image takes the larger version's pixel there (opaque ones only), resized once
+    // to the box's size on the surface.
+    void drawImages(uint32_t* dst, uint32_t strideP, const BlitRect& r) {
+        if ((!s_himgN && !s_holN) || !s_layoutValid || r.x0 >= r.x1 || r.y0 >= r.y1)
+            return;
+        constexpr float kScreenW = static_cast<float>(Vi2Surface::kWidth);    // 1280
+        constexpr float kScreenH = static_cast<float>(Vi2Surface::kHeight);   // 720
+        const SurfaceMap& m = s_map;
+        const bool turned = m.rot != 0;
+        const u32 aOut = s_alphaOut[255];
+        drawOutlines(dst, strideP, r);
+        // Per surface column and row: the image pixel (frame, in the box) and the resized
+        // pixel it falls on, -1 outside (columns step along the frame's x docked, y turned)
+        static s32 s_cF[2048], s_cT[2048], s_rF[2048], s_rT[2048];
+        for (u32 ii = 0; ii < s_himgN; ++ii) {
+            const HostImage& hm = s_himg[ii];
+            if (hm.tgtKey != hm.key || !hm.tgt) continue;
+            // The box on the screen, then on the surface
+            const float sx0 = static_cast<float>(hm.x) * m.kx + m.lx, sx1 = sx0 + static_cast<float>(hm.w) * m.kx;
+            const float sy0 = static_cast<float>(hm.y) * m.ky + m.ly, sy1 = sy0 + static_cast<float>(hm.h) * m.ky;
+            float cx0, cx1, cy0, cy1;
+            if (m.rot == 0)       { cx0 = sx0 / m.sx;              cx1 = sx1 / m.sx;              cy0 = sy0 / m.sy; cy1 = sy1 / m.sy; }
+            else if (m.rot == 90) { cx0 = sy0 / m.sy;              cx1 = sy1 / m.sy;              cy0 = (kScreenW - sx1) / m.sx; cy1 = (kScreenW - sx0) / m.sx; }
+            else                  { cx0 = (kScreenH - sy1) / m.sy; cx1 = (kScreenH - sy0) / m.sy; cy0 = sx0 / m.sx; cy1 = sx1 / m.sx; }
+            const s32 bx0 = std::max<s32>(static_cast<s32>(r.x0), static_cast<s32>(__builtin_floorf(cx0)));
+            const s32 bx1 = std::min<s32>(std::min<s32>(static_cast<s32>(r.x1), static_cast<s32>(__builtin_ceilf(cx1))), 2048);
+            const s32 by0 = std::max<s32>(static_cast<s32>(r.y0), static_cast<s32>(__builtin_floorf(cy0)));
+            const s32 by1 = std::min<s32>(std::min<s32>(static_cast<s32>(r.y1), static_cast<s32>(__builtin_ceilf(cy1))), 2048);
+            if (bx0 >= bx1 || by0 >= by1) continue;
+            // A position along one of the frame's axes: its pixel in the box and in the resized image
+            const auto place = [](float a, u32 len, u32 tlen, s32* f, s32* t) {
+                if (a < 0.0f || a >= static_cast<float>(len)) { *f = *t = -1; return; }
+                *f = static_cast<s32>(a);
+                *t = std::min<s32>(static_cast<s32>(a / static_cast<float>(len) * static_cast<float>(tlen)), static_cast<s32>(tlen) - 1);
+            };
+            for (s32 cx = bx0; cx < bx1; ++cx) {
+                const float pc = static_cast<float>(cx) + 0.5f;
+                if (!turned)          place((pc * m.sx - m.lx) / m.kx - static_cast<float>(hm.x), hm.w, hm.tw, &s_cF[cx], &s_cT[cx]);
+                else if (m.rot == 90) place((pc * m.sy - m.ly) / m.ky - static_cast<float>(hm.y), hm.h, hm.th, &s_cF[cx], &s_cT[cx]);
+                else                  place((kScreenH - pc * m.sy - m.ly) / m.ky - static_cast<float>(hm.y), hm.h, hm.th, &s_cF[cx], &s_cT[cx]);
+            }
+            for (s32 cy = by0; cy < by1; ++cy) {
+                const float pr = static_cast<float>(cy) + 0.5f;
+                if (!turned)          place((pr * m.sy - m.ly) / m.ky - static_cast<float>(hm.y), hm.h, hm.th, &s_rF[cy], &s_rT[cy]);
+                else if (m.rot == 90) place((kScreenW - pr * m.sx - m.lx) / m.kx - static_cast<float>(hm.x), hm.w, hm.tw, &s_rF[cy], &s_rT[cy]);
+                else                  place((pr * m.sx - m.lx) / m.kx - static_cast<float>(hm.x), hm.w, hm.tw, &s_rF[cy], &s_rT[cy]);
+            }
+            for (s32 cy = by0; cy < by1; ++cy) {
+                if (s_rF[cy] < 0) continue;
+                uint32_t* row = dst + static_cast<size_t>(cy) * strideP;
+                for (s32 cx = bx0; cx < bx1; ++cx) {
+                    if (s_cF[cx] < 0) continue;
+                    // (u: along the frame's x; v: along its y)
+                    const s32 fu = turned ? s_rF[cy] : s_cF[cx], fv = turned ? s_cF[cx] : s_rF[cy];
+                    if (!hm.mask[static_cast<size_t>(fv) * hm.w + static_cast<u32>(fu)]) continue;
+                    const s32 tu = turned ? s_rT[cy] : s_cT[cx], tv = turned ? s_cT[cx] : s_rT[cy];
+                    const u32 p = hm.tgt[static_cast<size_t>(tv) * hm.tw + static_cast<u32>(tu)];
+                    if ((p >> 24) != 0xFFu) continue;   // (the frame's pixel where it isn't opaque)
+                    row[cx] = (p & 0x00FFFFFFu) | (aOut << 24);
+                }
+            }
+        }
+    }
+
     void drawBlit(uint32_t* dst, uint32_t strideP) {
         drawRows(dst, strideP, s_rect, s_aMin, s_aEnd, s_lines[0]);
     }
@@ -1815,6 +2243,7 @@ namespace {
                         u32 firstScaled = 0;   // drawn[0, firstScaled): copied from the other buffer
                         if (fullDraw) {
                             drawBlit(fb, stridePx);
+                            drawImages(fb, stridePx, r);
                             drawn[nDrawn++] = r;
                         } else {
                             // The other buffer holds the frame presented just before this one, drawn
@@ -1847,6 +2276,7 @@ namespace {
                                 u32 a0 = 0, a1 = 0;
                                 if (changedRect(scale.b[i], &drawn[nDrawn], &a0, &a1)) {
                                     drawRows(fb, stridePx, drawn[nDrawn], a0, a1, s_lines[0]);
+                                    drawImages(fb, stridePx, drawn[nDrawn]);
                                     ++nDrawn;
                                 }
                             }
@@ -2141,6 +2571,54 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
     }
     if (d.y0 != h)
         boxListAdd(changed, d);
+    // The full-colour images: this frame's become the current ones. Where they differ from
+    // the last frame's (another image, or moved) their pixels are copied out again, even if
+    // the frame's RGBA4444 pixels there did not change.
+    {
+        const auto sameImage = [](const FrameImage& a, const FrameImage& b) {
+            return a.key == b.key && a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
+        };
+        const auto rectOf = [w, h](const FrameImage& im) {
+            const s32 x0 = std::max<s32>(im.x, 0), y0 = std::max<s32>(im.y, 0);
+            const s32 x1 = std::min<s32>(im.x + static_cast<s32>(im.w), static_cast<s32>(w));
+            const s32 y1 = std::min<s32>(im.y + static_cast<s32>(im.h), static_cast<s32>(h));
+            return (x0 < x1 && y0 < y1) ? Box{ static_cast<u32>(x0), static_cast<u32>(x1),
+                                               static_cast<u32>(y0), static_cast<u32>(y1) }
+                                        : Box{ 1, 0, 1, 0 };
+        };
+        for (u32 i = 0; i < kMaxFrameImages; ++i) {
+            const bool inNew = i < g_imgBuildN, inOld = i < g_imgN;
+            if (inNew && inOld && sameImage(g_imgBuild[i], g_img[i])) continue;
+            if (inNew) boxListAdd(changed, rectOf(g_imgBuild[i]));
+            if (inOld) boxListAdd(changed, rectOf(g_img[i]));
+        }
+        for (u32 i = 0; i < kMaxFrameImages; ++i)
+            std::swap(g_img[i], g_imgBuild[i]);
+        g_imgN = g_imgBuildN;
+        g_imgBuildN = 0;
+        for (ImgEntry& e : g_ent)   // icons no frame shows any more: their memory back
+            if (e.key && !e.kept && !listed(e.key)) dropEntry(e);
+        // The outlines likewise: where they changed, drawn again
+        const auto olRect = [w, h](const FrameOutline& o) {
+            const s32 x0 = std::max<s32>(static_cast<s32>(__builtin_floorf(o.x)) - 2, 0);
+            const s32 y0 = std::max<s32>(static_cast<s32>(__builtin_floorf(o.y)) - 2, 0);
+            const s32 x1 = std::min<s32>(static_cast<s32>(__builtin_ceilf(o.x + o.w)) + 2, static_cast<s32>(w));
+            const s32 y1 = std::min<s32>(static_cast<s32>(__builtin_ceilf(o.y + o.h)) + 2, static_cast<s32>(h));
+            return (x0 < x1 && y0 < y1) ? Box{ static_cast<u32>(x0), static_cast<u32>(x1),
+                                               static_cast<u32>(y0), static_cast<u32>(y1) }
+                                        : Box{ 1, 0, 1, 0 };
+        };
+        for (u32 i = 0; i < kMaxOutlines; ++i) {
+            const bool inNew = i < g_olBuildN, inOld = i < g_olN;
+            if (inNew && inOld && g_olBuild[i] == g_ol[i]) continue;
+            if (inNew) boxListAdd(changed, olRect(g_olBuild[i]));
+            if (inOld) boxListAdd(changed, olRect(g_ol[i]));
+        }
+        for (u32 i = 0; i < kMaxOutlines; ++i)
+            std::swap(g_ol[i], g_olBuild[i]);
+        g_olN = g_olBuildN;
+        g_olBuildN = 0;
+    }
     if (whole) {
         changed.clear();
         boxListAdd(changed, Box{ 0, w, 0, h });
@@ -2157,6 +2635,88 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
         ++g_frameSeq;   // (an unchanged frame is only taken: see the host loop)
     g_submitUnseen = true;
     ++g_submitCount;
+    mutexUnlock(&g_stateLock);
+}
+
+// (under g_stateLock) This frame shows image key at x, y
+static void listFrameImage(s32 x, s32 y, const ImgEntry& e) {
+    if (g_imgBuildN >= kMaxFrameImages) return;
+    FrameImage& im = g_imgBuild[g_imgBuildN++];
+    im.x = x; im.y = y; im.w = e.w; im.h = e.h; im.key = e.key;
+}
+
+void uhBackendFrameImage(int16_t x, int16_t y, uint16_t w, uint16_t h, const uint8_t* rgba8888,
+                         const uint8_t* hires, uint16_t hiresSide, uint32_t key) {
+    if (!rgba8888 || !w || !h || w > kMaxImageSide || h > kMaxImageSide || !key || (key & kKeptKeyBit))
+        return;
+    if (!hires || hiresSide > kMaxIconHiSide)
+        hiresSide = 0;
+    const size_t n = static_cast<size_t>(w) * h, hn = static_cast<size_t>(hiresSide) * hiresSide;
+    mutexLock(&g_stateLock);
+    ImgEntry* e = findEntry(key);
+    if (!e && (e = newEntry())) {   // the pixels once per icon
+        const bool ok = reserveBuf(e->px, e->pxCap, n) && (!hn || reserveBuf(e->hi, e->hiCap, hn));
+        if (ok) {
+            std::memcpy(e->px, rgba8888, n * sizeof(u32));   // (R, G, B, A bytes: R low)
+            if (hn) std::memcpy(e->hi, hires, hn * sizeof(u32));
+            e->key = key; e->kept = false; e->w = w; e->h = h; e->hiN = hiresSide;
+        } else {
+            dropEntry(*e);
+            e = nullptr;
+        }
+    }
+    if (e && e->w == w && e->h == h)
+        listFrameImage(x, y, *e);
+    mutexUnlock(&g_stateLock);
+}
+
+uint32_t uhBackendImageCreate(uint16_t w, uint16_t h, uint16_t hiresSide, uint16_t** ref4444, uint8_t** hires8888) {
+    if (ref4444) *ref4444 = nullptr;
+    if (hires8888) *hires8888 = nullptr;
+    if (!ref4444 || !hires8888 || !w || !h || w > kMaxImageSide || h > kMaxImageSide ||
+        !hiresSide || hiresSide > kMaxHiSide)
+        return 0;
+    mutexLock(&g_stateLock);
+    u32 key = 0;
+    if (ImgEntry* e = newEntry()) {
+        e->ref = static_cast<u16*>(std::malloc(static_cast<size_t>(w) * h * sizeof(u16)));
+        e->hi  = static_cast<u32*>(std::malloc(static_cast<size_t>(hiresSide) * hiresSide * sizeof(u32)));
+        if (e->ref && e->hi) {
+            e->refCap = static_cast<size_t>(w) * h;
+            e->hiCap  = static_cast<size_t>(hiresSide) * hiresSide;
+            e->w = w; e->h = h; e->hiN = hiresSide; e->kept = true;
+            g_keptSeq = (g_keptSeq + 1u) & ~kKeptKeyBit;
+            if (!g_keptSeq) g_keptSeq = 1;
+            e->key = key = kKeptKeyBit | g_keptSeq;
+            *ref4444   = e->ref;
+            *hires8888 = reinterpret_cast<uint8_t*>(e->hi);
+        } else {
+            dropEntry(*e);
+        }
+    }
+    mutexUnlock(&g_stateLock);
+    return key;
+}
+
+void uhBackendFrameOutline(float x, float y, float w, float h, float radius, float width, uint32_t rgba8888) {
+    mutexLock(&g_stateLock);
+    if (g_olBuildN < kMaxOutlines)
+        g_olBuild[g_olBuildN++] = FrameOutline{ x, y, w, h, radius, width, rgba8888 };
+    mutexUnlock(&g_stateLock);
+}
+
+void uhBackendImageRelease(uint32_t key) {
+    if (!(key & kKeptKeyBit)) return;
+    mutexLock(&g_stateLock);
+    if (ImgEntry* e = findEntry(key))
+        dropEntry(*e);
+    mutexUnlock(&g_stateLock);
+}
+
+void uhBackendFrameImageRef(int16_t x, int16_t y, uint32_t key) {
+    mutexLock(&g_stateLock);
+    if (const ImgEntry* e = findEntry(key); e && e->kept)
+        listFrameImage(x, y, *e);
     mutexUnlock(&g_stateLock);
 }
 

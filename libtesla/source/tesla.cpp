@@ -1337,6 +1337,73 @@ std::vector<std::string> wrapText(
 
 static const std::string s_emptyStr;
 
+// Notification icons: any square .rgba of this many px a side (see the icon's loading)
+constexpr u32 kNotifIconMinSide = 8;
+constexpr u32 kNotifIconMaxSide = 128;
+
+// RGBA8888 (straight) resized: an area average where it shrinks, bilinear where it grows, each
+// axis on its own; blended premultiplied, so transparent pixels don't darken the edges.
+static void resampleRGBA8888(const u8* src, u32 sw, u32 sh, u8* dst, u32 dw, u32 dh) {
+    if (!sw || !sh || !dw || !dh) return;
+    struct Tap { u32 i; float w; };
+    // The taps of output position j (of m) from n inputs; at most kMaxTaps
+    constexpr u32 kMaxTaps = 20;
+    const auto taps = [](u32 n, u32 m, u32 j, Tap* t) -> u32 {
+        const float scale = static_cast<float>(n) / static_cast<float>(m);
+        u32 c = 0;
+        if (scale > 1.0f) {
+            const float a = static_cast<float>(j) * scale, b = a + scale;
+            for (u32 i = static_cast<u32>(a); i < n && static_cast<float>(i) < b && c < kMaxTaps; ++i) {
+                const float w = std::min(b, static_cast<float>(i + 1)) - std::max(a, static_cast<float>(i));
+                if (w > 0.0f) t[c++] = { i, w / scale };
+            }
+        } else {
+            float p = (static_cast<float>(j) + 0.5f) * scale - 0.5f;
+            if (p < 0.0f) p = 0.0f;
+            u32 i0 = static_cast<u32>(p);
+            if (i0 > n - 1) i0 = n - 1;
+            const u32 i1 = i0 + 1 < n ? i0 + 1 : i0;
+            const float f = p - static_cast<float>(i0);
+            t[c++] = { i0, 1.0f - f };
+            if (i1 != i0) t[c++] = { i1, f };
+        }
+        return c;
+    };
+    std::unique_ptr<float[]> mid(new (std::nothrow) float[static_cast<size_t>(dw) * sh * 4]);
+    if (!mid) return;
+    Tap t[kMaxTaps];
+    for (u32 x = 0; x < dw; ++x) {                      // across: sw -> dw, premultiplied
+        const u32 n = taps(sw, dw, x, t);
+        for (u32 y = 0; y < sh; ++y) {
+            float acc[4] = {};
+            for (u32 k = 0; k < n; ++k) {
+                const u8* p = src + (static_cast<size_t>(y) * sw + t[k].i) * 4;
+                const float a = p[3] * t[k].w;
+                acc[0] += p[0] * a; acc[1] += p[1] * a; acc[2] += p[2] * a; acc[3] += a;
+            }
+            float* m = mid.get() + (static_cast<size_t>(y) * dw + x) * 4;
+            m[0] = acc[0]; m[1] = acc[1]; m[2] = acc[2]; m[3] = acc[3];
+        }
+    }
+    for (u32 y = 0; y < dh; ++y) {                      // down: sh -> dh
+        const u32 n = taps(sh, dh, y, t);
+        for (u32 x = 0; x < dw; ++x) {
+            float acc[4] = {};
+            for (u32 k = 0; k < n; ++k) {
+                const float* m = mid.get() + (static_cast<size_t>(t[k].i) * dw + x) * 4;
+                acc[0] += m[0] * t[k].w; acc[1] += m[1] * t[k].w; acc[2] += m[2] * t[k].w; acc[3] += m[3] * t[k].w;
+            }
+            u8* d = dst + (static_cast<size_t>(y) * dw + x) * 4;
+            const float a = acc[3];
+            for (u32 c = 0; c < 3; ++c) {
+                const float v = a > 0.0f ? acc[c] / a : 0.0f;
+                d[c] = static_cast<u8>(std::clamp(v + 0.5f, 0.0f, 255.0f));
+            }
+            d[3] = static_cast<u8>(std::clamp(a + 0.5f, 0.0f, 255.0f));
+        }
+    }
+}
+
 bool NotificationPrompt::hasActiveFile(std::string_view fname) const {
     if (fname.empty()) return false;
     if (isStale()) return false;
@@ -1425,10 +1492,56 @@ void NotificationPrompt::update() {
                 if (dash != std::string::npos) base.erase(dash);
                 const std::string iconPath = ult::NOTIFICATIONS_ICONS_PATH + base + ".rgba";
                 slot.iconBuf = std::make_unique<u8[]>(NOTIF_ICON_BYTES);
-                if (ult::loadRGBA8888toRGBA4444(iconPath, slot.iconBuf.get(),
-                                                NOTIF_ICON_DIM * NOTIF_ICON_DIM * 4)) {
+                // Any square size: a .rgba file has no header, so its side is the square root of
+                // its size / 4 (50 x 50: 10000 bytes). 8 to kNotifIconMaxSide px; anything else is
+                // not an icon. Fitted to the NOTIF_ICON_DIM box (the layout is the same for every
+                // size); the frame draws it as RGBA4444, made as loadRGBA8888toRGBA4444 makes it.
+                constexpr size_t kDim8888 = static_cast<size_t>(NOTIF_ICON_DIM) * NOTIF_ICON_DIM * 4;
+                std::unique_ptr<u8[]> file;
+                u32 side = 0;
+                if (FILE* f = fopen(iconPath.c_str(), "rb")) {
+                    long size = -1;
+                    if (fseek(f, 0, SEEK_END) == 0) size = ftell(f);
+                    if (size > 0 && fseek(f, 0, SEEK_SET) == 0) {
+                        u32 n = 0;
+                        while ((n + 1) * (n + 1) * 4u <= static_cast<u32>(size)) ++n;
+                        if (n >= kNotifIconMinSide && n <= kNotifIconMaxSide && n * n * 4u == static_cast<u32>(size)) {
+                            file.reset(new (std::nothrow) u8[static_cast<size_t>(size)]);
+                            if (file && fread(file.get(), 1, static_cast<size_t>(size), f) == static_cast<size_t>(size))
+                                side = n;
+                        }
+                    }
+                    fclose(f);
+                }
+                std::unique_ptr<u8[]> boxed;   // at the box's size
+                if (side == static_cast<u32>(NOTIF_ICON_DIM)) {
+                    boxed = std::move(file);
+                } else if (side) {
+                    boxed.reset(new (std::nothrow) u8[kDim8888]);
+                    if (boxed)
+                        resampleRGBA8888(file.get(), side, side, boxed.get(), NOTIF_ICON_DIM, NOTIF_ICON_DIM);
+                }
+                if (boxed) {
+                    const u8* s8 = boxed.get();
+                    u8* d = slot.iconBuf.get();
+                    for (size_t i = 0; i < kDim8888; i += 2)
+                        *d++ = static_cast<u8>((s8[i] & 0xF0u) | (s8[i + 1] >> 4));
                     slot.flags        |= SLOT_ICON_LOADED;
                     slot.data.hasIcon  = true;
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    // Switch 2: kept at 8 bits for the backend (see uhBackendFrameImage); a larger
+                    // file as it is, drawn at the screen's resolution
+                    static u32 s_iconKey = 0;
+                    slot.icon8888   = std::move(boxed);
+                    slot.iconHiSide = (file && side > static_cast<u32>(NOTIF_ICON_DIM)) ? static_cast<u16>(side) : 0;
+                    slot.iconHi     = slot.iconHiSide ? std::move(file) : nullptr;
+                    slot.iconKey    = ++s_iconKey ? s_iconKey : ++s_iconKey;   // (never 0)
+                #else
+                    // Switch 1: kept at 8 bits while the layer is full colour (expanded memory
+                    // with glass): put in over the UI as the frame ends (Renderer::addNotifIcon)
+                    if (tsl::gfx::Renderer::get().fullColorUi())
+                        slot.icon8888 = std::move(boxed);
+                #endif
                 } else {
                     slot.iconBuf.reset();
                 }
@@ -1632,6 +1745,11 @@ void NotificationPrompt::placeInSlot_NoLock(int idx, NotifEntry&& e,
     slot.yTarget           = ty;
     slot.yCurrent          = ty;
     slot.iconBuf.reset();
+    slot.icon8888.reset();
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    slot.iconHi.reset();
+    slot.iconHiSide = 0;
+#endif
     const bool placedInBounds = (ty + static_cast<float>(NOTIF_HEIGHT) <= static_cast<float>(tsl::cfg::FramebufferHeight));
     slot.flags = SLOT_ACTIVE
                | (isShowNow                          ? SLOT_SHOW_NOW      : 0)
@@ -1688,6 +1806,7 @@ void NotificationPrompt::applyEllipsis(Lines& lines, u8 maxLines,
 }
 
 // t-px outline of a rounded box (the edge of drawRoundedRect's shape), corners anti-aliased
+#if !defined(ULTRAHAND_OUNCE_BACKEND)   // (the backend draws it there: see drawSlot)
 static void drawRoundedOutline(gfx::Renderer* renderer, s32 x, s32 y, s32 w, s32 h, s32 r, s32 t, Color color) {
     renderer->drawRect(x + r, y, w - 2 * r, t, color);
     renderer->drawRect(x + r, y + h - t, w - 2 * r, t, color);
@@ -1716,6 +1835,7 @@ static void drawRoundedOutline(gfx::Renderer* renderer, s32 x, s32 y, s32 w, s32
         }
     }
 }
+#endif
 
 void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
                                    s32 baseY, float fadeAlpha, bool promptOnly) {
@@ -1807,11 +1927,26 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
             drawH = 0;
         if (iconVertPad + baseY + drawH > static_cast<s32>(tsl::cfg::FramebufferHeight))
             drawH = static_cast<s32>(tsl::cfg::FramebufferHeight) - iconVertPad - baseY;
-        if (drawH > 0)
+        if (drawH > 0) {
             renderer->drawBitmapRGBA4444(
                 static_cast<u32>(dstX), static_cast<u32>(iconVertPad + baseY),
                 static_cast<u32>(NOTIF_ICON_DIM), static_cast<u32>(drawH),
                 slot.iconBuf.get(), fadeAlpha);
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // Fully shown: its 8 bits on screen (see uhBackendFrameImage). While it fades, the
+            // frame's RGBA4444 alone.
+            if (slot.icon8888 && fadeAlpha >= 1.0f)
+                uhBackendFrameImage(static_cast<int16_t>(dstX), static_cast<int16_t>(iconVertPad + baseY),
+                                    static_cast<uint16_t>(NOTIF_ICON_DIM), static_cast<uint16_t>(NOTIF_ICON_DIM),
+                                    slot.icon8888.get(), slot.iconHi.get(), slot.iconHiSide, slot.iconKey);
+        #else
+            // Switch 1, full-colour layer: its 8 bits over the UI as the frame ends (fully shown
+            // only; while it fades, the UI's RGBA4444 alone)
+            if (slot.icon8888 && fadeAlpha >= 1.0f)
+                renderer->addNotifIcon(dstX, iconVertPad + baseY, static_cast<u32>(NOTIF_ICON_DIM),
+                                       static_cast<u32>(drawH), slot.icon8888.get());
+        #endif
+        }
     }
 
     // ── Text ─────────────────────────────────────────────────────────────────
@@ -1919,7 +2054,18 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
 
     // ── Border ───────────────────────────────────────────────────────────────
     if (inset) {
+#if defined(ULTRAHAND_OUNCE_BACKEND)
+        // Drawn by the backend at the screen's resolution: a 1 px line drawn here and scaled up
+        // 1.5x came out uneven (and the rounded corners' anti-aliasing blotchy)
+        if (fadedBorderColor.a) {
+            const u32 rgba = u32(fadedBorderColor.r) * 17u | (u32(fadedBorderColor.g) * 17u << 8) |
+                             (u32(fadedBorderColor.b) * 17u << 16) | (u32(fadedBorderColor.a) * 17u << 24);
+            uhBackendFrameOutline(float(g.boxX), float(boxY), float(g.boxW), float(boxH),
+                                  float(S2_RADIUS), float(S2_BORDER), rgba);
+        }
+#else
         drawRoundedOutline(renderer, g.boxX, boxY, g.boxW, boxH, S2_RADIUS, S2_BORDER, fadedBorderColor);
+#endif
     } else {
         const s32 edgeX = ult::useRightAlignment ? x : x + NOTIF_WIDTH - 1;
         renderer->drawRect(edgeX, baseY, 1, effectiveHeight, fadedEdgeColor);

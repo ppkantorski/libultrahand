@@ -502,6 +502,18 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
         downloadPercentage.store(100, std::memory_order_release);
     }
 
+    // Never written over (see isProtectedWriteTarget)
+    if (isProtectedWriteTarget(destination)) {
+        #if USING_LOGGING_DIRECTIVE
+        if (!disableLogging)
+            logMessage("Protected path, download not saved: " + destination);
+        #endif
+        deleteFileOrDirectory(tempFilePath);
+        if (!noPercentagePolling)
+            downloadPercentage.store(-1, std::memory_order_release);
+        return false;
+    }
+
     // CHECK FOR PROTECTED FILES AND ADD .ultra EXTENSION IF NEEDED
     if (PROTECTED_FILES.find(destination) != PROTECTED_FILES.end()) {
         destination += ".ultra";
@@ -794,6 +806,16 @@ bool unzipFile(const std::string& zipFilePath, const std::string& toDestination)
             extractedFilePath.erase(std::remove_if(it, extractedFilePath.end(), [](char c) {
                 return c == ':' || c == '*' || c == '?' || c == '\"' || c == '<' || c == '>' || c == '|';
             }), extractedFilePath.end());
+        }
+
+        // Never written over, or written outside the destination ("../" in the archive)
+        if (isProtectedWriteTarget(extractedFilePath)) {
+            #if USING_LOGGING_DIRECTIVE
+            if (!disableLogging)
+                logMessage("Protected path, not extracted: " + extractedFilePath);
+            #endif
+            result = unzGoToNextFile(zipFile);
+            continue;
         }
 
         // CHECK FOR PROTECTED FILES AND ADD .ultra EXTENSION IF NEEDED

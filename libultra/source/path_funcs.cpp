@@ -200,6 +200,106 @@ namespace ult {
         }
     }
     
+    // Protected paths -------------------------------------------------------------------
+    // The last line of defence for every delete, move and copy, whatever asked for it (a
+    // package command, a list file, a wildcard, mirror, unzip): the command-level checks
+    // (Ultrahand's isDangerousCombination) do not see list files or mirror targets.
+
+    // The path in lower case (FAT ignores case: "sdmc:/NINTENDO/" is "sdmc:/Nintendo/"), with
+    // a leading "/" taken as the SD card's ("/" alone is its root), repeated slashes and a
+    // trailing slash removed. hasDotSegment: a "." or ".." segment (it could step out of a
+    // checked folder: "sdmc:/switch/../Nintendo/save/").
+    static std::string protectedCheckPath(const std::string& path, bool& hasDotSegment) {
+        hasDotSegment = false;
+        std::string p;
+        p.reserve(path.size() + 5);
+        if (!path.empty() && path[0] == '/')
+            p = "sdmc:";
+        bool prevSlash = false;
+        for (const char c : path) {
+            if (c == '/') {
+                if (prevSlash) continue;
+                prevSlash = true;
+            } else {
+                prevSlash = false;
+            }
+            p += (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        }
+        while (!p.empty() && p.back() == '/')
+            p.pop_back();
+        size_t segStart = p.find(":/");
+        segStart = (segStart == std::string::npos) ? 0 : segStart + 2;
+        while (segStart <= p.size()) {
+            size_t segEnd = p.find('/', segStart);
+            if (segEnd == std::string::npos) segEnd = p.size();
+            const size_t len = segEnd - segStart;
+            if ((len == 1 && p[segStart] == '.') || (len == 2 && p[segStart] == '.' && p[segStart + 1] == '.')) {
+                hasDotSegment = true;
+                break;
+            }
+            segStart = segEnd + 1;
+        }
+        return p;
+    }
+
+    // rel is dir itself or inside it
+    static bool protectedUnder(const std::string& rel, const char* dir) {
+        const size_t n = std::strlen(dir);
+        return rel.compare(0, n, dir) == 0 && (rel.size() == n || rel[n] == '/');
+    }
+
+    bool isProtectedPath(const std::string& path) {
+        bool hasDotSegment = false;
+        const std::string p = protectedCheckPath(path, hasDotSegment);
+        if (hasDotSegment || p.empty() || p == "sdmc:")
+            return true;                                   // the SD card's root
+        if (p.compare(0, 6, "sdmc:/") != 0)
+            return false;                                  // not on the SD card
+        const std::string rel = p.substr(6);
+
+        // The top-level folders themselves (what is inside them is up to the rules below)
+        static constexpr const char* kRoots[] = {
+            "nintendo", "emummc", "atmosphere", "bootloader", "switch", "config",
+        #if defined(__SWITCH2__)
+            "kaihen",
+        #endif
+        };
+        for (const char* root : kRoots) {
+            if (rel == root)
+                return true;
+        }
+        // The console's content and saves on the SD card
+        if (protectedUnder(rel, "nintendo/contents") || protectedUnder(rel, "nintendo/save"))
+            return true;
+        // emuMMC (the emulated NAND, and its partition or file images): only its album
+        if (protectedUnder(rel, "emummc"))
+            return rel.find("/nintendo/album/") == std::string::npos;
+        // The files the custom firmware boots from
+        if (rel == "atmosphere/package3" || rel == "atmosphere/stratosphere.romfs")
+            return true;
+    #if defined(__SWITCH2__)
+        // kaiHEN's own binaries and release (its plugins and mods may be managed)
+        if (protectedUnder(rel, "kaihen/bin") || rel == "kaihen/system.json")
+            return true;
+    #endif
+        return false;
+    }
+
+    bool isProtectedWriteTarget(const std::string& path) {
+        bool hasDotSegment = false;
+        const std::string p = protectedCheckPath(path, hasDotSegment);
+        if (hasDotSegment)
+            return true;
+    #if defined(__SWITCH2__)
+        if (p.compare(0, 6, "sdmc:/") == 0) {
+            const std::string rel = p.substr(6);
+            if (protectedUnder(rel, "kaihen/bin") || rel == "kaihen/system.json")
+                return true;
+        }
+    #endif
+        return false;
+    }
+
     /**
      * @brief Deletes a file or directory without using an explicit stack.
      *
@@ -212,6 +312,13 @@ namespace ult {
      */
     void deleteFileOrDirectory(const std::string& pathToDelete, const std::string& logSource) {
         if (pathToDelete.empty()) return;
+        if (isProtectedPath(pathToDelete)) {
+            #if USING_LOGGING_DIRECTIVE
+            if (!disableLogging)
+                logMessage("Protected path, not deleted: " + pathToDelete);
+            #endif
+            return;
+        }
         
         std::vector<std::string> successfulDeletions;
         const bool needsLogging = !logSource.empty();
@@ -692,6 +799,15 @@ namespace ult {
      */
     void moveFileOrDirectory(const std::string& sourcePath, const std::string& destinationPath,
         const std::string& logSource, const std::string& logDestination) {
+        if (sourcePath.empty() || destinationPath.empty())
+            return;
+        if (isProtectedPath(sourcePath) || isProtectedWriteTarget(destinationPath)) {
+            #if USING_LOGGING_DIRECTIVE
+            if (!disableLogging)
+                logMessage("Protected path, not moved: " + sourcePath + " -> " + destinationPath);
+            #endif
+            return;
+        }
         if (sourcePath.back() == '/' && destinationPath.back() == '/') {
             moveDirectory(sourcePath, destinationPath, logSource, logDestination);
         } else {
@@ -751,6 +867,14 @@ namespace ult {
                         const long long totalSize, const std::string& logSource, const std::string& logDestination) {
         static constexpr size_t maxRetries = 10;
         const size_t bufferSize = COPY_BUFFER_SIZE;
+        
+        if (isProtectedWriteTarget(toFile)) {
+            #if USING_LOGGING_DIRECTIVE
+            if (!disableLogging)
+                logMessage("Protected path, not copied over: " + toFile);
+            #endif
+            return;
+        }
         
         // Create destination directory once
         createDirectory(getParentDirFromPath(toFile));
