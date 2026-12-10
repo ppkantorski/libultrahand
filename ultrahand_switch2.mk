@@ -1,4 +1,6 @@
 #---------------------------------------------------------------------------------
+# Ultrahand Library Switch 2 Settings
+#
 # Switch 2 build settings for a libultrahand overlay. Include it after ARCH,
 # CFLAGS, CXXFLAGS, ASFLAGS, LDFLAGS and LIBS are set (just before LIBDIRS in a
 # standard overlay Makefile):

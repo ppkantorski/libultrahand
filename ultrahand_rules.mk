@@ -1,4 +1,6 @@
 #---------------------------------------------------------------------------------
+# Ultrahand Library Build Rules (Switch 1 / Switch 2)
+#
 # devkitPro's rules for the console being built for. Include it in place of
 # $(DEVKITPRO)/libnx/switch_rules, at the top of the Makefile:
 #

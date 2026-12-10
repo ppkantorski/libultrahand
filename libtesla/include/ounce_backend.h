@@ -1,7 +1,21 @@
-// SPDX-License-Identifier: MIT
-// Switch 2 (ULTRAHAND_OUNCE_BACKEND): the bridge between tesla.hpp and the VI2
-// backend (vi2_backend.cpp), which owns the display surface, HID and the open
-// combo, and shows Tesla's 448x720 RGBA4444 frames.
+/********************************************************************************
+ * File: ounce_backend.h
+ * Author: ppkantorski
+ * Description:
+ *   Switch 2 (ULTRAHAND_OUNCE_BACKEND): the bridge between tesla.hpp and the VI2
+ *   backend (vi2_backend.cpp), which owns the display surface, HID and the open
+ *   combo, and shows Tesla's 448x720 RGBA4444 frames.
+ *
+ *   For the latest updates and contributions, visit the project's GitHub repository.
+ *   (GitHub Repository: https://github.com/ppkantorski/Ultrahand-Overlay)
+ *
+ *   Note: Please be aware that this notice cannot be altered or removed. It is a part
+ *   of the project's documentation and must remain intact.
+ *
+ *  Licensed under the MIT License
+ *  Copyright (c) 2026 ppkantorski
+ ********************************************************************************/
+
 #pragma once
 
 #include <stdbool.h>
