@@ -1111,6 +1111,7 @@ namespace ult {
     #endif
 
     std::string INCOMPATIBLE_WARNING;
+    std::string SWITCH2_INCOMPATIBLE;
     std::string OVERLAY_DOES_NOT_EXIST;
     std::string SYSTEM_RAM;
     std::string FREE;

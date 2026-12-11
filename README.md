@@ -54,7 +54,7 @@ An enhanced fork of [**libtesla**](https://github.com/WerWolv/libtesla) (origina
 ### Notifications
 - Multi-slot toast notification system (up to 8 concurrent; 4 on 4MB heap)
 - JSON-based API notifications written to `/config/ultrahand/notifications/` by any app
-- Optional notification icons (50×50 RGBA), titles, timestamps, duration, alignment, and font size
+- Optional notification icons (any square RGBA8888 from 8 to 128 px, shown in a 50×50 box; in full 8-bit colour when the full-colour layer is on, and at screen resolution on Switch 2), titles, timestamps, duration, alignment, and font size
 - Per-app notification filtering via flag files; API toggle hotkey for live enable/disable
 - `tsl::notification->show` and `tsl::notification->showNow` for queued and immediate display
 - Optional Switch 2 style notifications with their own outline color (`notification_border_color`)
@@ -235,13 +235,15 @@ LDFLAGS  += -flto=6 -fuse-linker-plugin
 
 ### Ultrahand Signature
 
-All libultrahand overlays should append the `ULTR` four-byte signature to the final `.ovl` binary. This is how Ultrahand identifies libultrahand-compiled overlays in the overlay menu:
+All libultrahand overlays should append the Ultrahand signature to the final `.ovl` binary. This is how Ultrahand identifies libultrahand-compiled overlays in the overlay menu. `ultrahand.mk` sets it in `ULTRA_SIGNATURE`: `ULTR` for a Switch 1 build, `ULTR2` for a Switch 2 build (`make SWITCH2=1`):
 
 ```makefile
 $(OUTPUT).ovl: $(OUTPUT).elf $(OUTPUT).nacp
 	@elf2nro $< $@ $(NROFLAGS)
-	@printf 'ULTR' >> $@
+	@printf '$(ULTRA_SIGNATURE)' >> $@
 ```
+
+On Switch 2, Ultrahand and nx-ovlloader only launch overlays that end in `ULTR2`. Overlays with the Switch 1 `ULTR` signature, or with none, are listed as unsupported ("Incompatible on Switch 2") and can't be forced to launch.
 
 ### Switch 2 (kaiHEN)
 
@@ -272,7 +274,9 @@ Differences on Switch 2:
 - **Memory.** `heap_size.bin` there is nx-ovlloader's whole heap (26-44 MB, 32 MB by default; Ultrahand's Overlay Memory slider sets it), which the loader, the overlay file and the display buffers share. `ult::getCurrentHeapSize()` reports what is free once the display buffers are taken (about 12 MB at 32 MB), rounded down to 2 MB; `ULTRAHAND_OUNCE_MIN_HEAP_MB` raises that floor for an overlay that knows it fits.
 - **Frosted glass** is off (`frosted_glass` is ignored); there is no screen capture yet.
 - **The lock screen** shows black behind the overlay: the system layer it is drawn on cannot be shown alongside the overlay's.
-- **Display settings** (`[ultrahand]` in `config.ini`, all optional): `ounce_handheld_square` (default `1`), `ounce_alpha_gamma` (default `2.1`; `1` = off), `ounce_resolution`, `ounce_rotation` and `ounce_touch_space` (default `auto`). The backend logs to `/kaihen/vi2.log`.
+- **System modules are kaiHEN plugins** (`/kaihen/plugins/<name>.nso`), named by file name. Ultrahand's package commands take that name on Switch 2: `module start|stop|force-stop|restart|force-restart <name>`, and `module_exists` / `module_is_active <name>` (as commands and in `;visibility_condition=` / `;toggle_state_condition=`). They work through HEN (`libultra/include/module_funcs.hpp`); `stop` asks the plugin to close (kaiHEN's exit request, in place of `toolbox.json`'s shutdown command) and ends it after 5 seconds. `ipc_exists` and `ipc-exec` reach only the services plugins publish through HEN: no name is ever looked up in sm, since a lookup sm holds stops HEN for every program. `ovll` (Ultrahand's own process) is never stopped.
+- **Display settings** (`[ultrahand]` in `config.ini`, all optional): `ounce_handheld_square` (default `1`), `ounce_alpha_gamma` (default `2.1`; `1` = off), `ounce_chat_hold_ms` (default `500`, 200-3000; `0` = off: holding the C button that long opens or closes the overlay, as the open combo; a shorter press is left to the system), `ounce_hid_probe` (default `0`; `1` logs changes in HID shared memory to find inputs libounce does not know, a diagnostic), `ounce_resolution`, `ounce_rotation` and `ounce_touch_space` (default `auto`). The backend logs to `/kaihen/vi2.log`.
+- **HiDPI** (`hidpi` in `[ultrahand]` of `config.ini`, default off; Ultrahand's Settings → Feature Settings → HiDPI). Overlays with the default 448×720 layout are drawn at 672×1080 (1.5×): layouts, widths and touch stay in 448×720 units, and each drawing call maps to the larger frame (text from glyphs rasterised at 1.5× the size, 1-px lines 2 px wide, bitmaps resampled once and cached, the wallpaper widened). It applies when an overlay starts, with at least 10 MB free then. An overlay that writes the framebuffer itself (`getCurrentFramebuffer()`) can check `tsl::gfx::Renderer::hidpi()` and write the physical size (`physWidth()` × `physHeight()`), or opt out with `CFLAGS += -DULTRAHAND_NO_HIDPI=1`. For an image made at the drawing resolution, `Renderer::physLength(len)` gives its size and `drawBitmapRGBA4444Native(x, y, w, h, data)` draws it 1:1 (sys-tune's album art does).
 
 ---
 

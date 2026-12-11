@@ -602,6 +602,7 @@ namespace ult {
     #endif
 
     extern std::string INCOMPATIBLE_WARNING;
+    extern std::string SWITCH2_INCOMPATIBLE;
     extern std::string OVERLAY_DOES_NOT_EXIST;
     extern std::string SYSTEM_RAM;
     extern std::string FREE;

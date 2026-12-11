@@ -32,6 +32,7 @@ typedef struct UltrahandBackendInput {
     int32_t  rstick_x;
     int32_t  rstick_y;
     uint8_t  toggle_requested;
+    uint8_t  toggle_from_chat; // the toggle came from a C button hold
     uint8_t  hide_pressed;  // HOME or power went down since the last read (Tesla hides, as on Switch 1)
     uint8_t  home_pressed;  // of those, HOME (a game session that keeps the overlay shown gives input back)
     uint8_t  power_pressed; // of those, power (a game session may pause before sleep)

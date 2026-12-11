@@ -19,6 +19,14 @@ ifeq ($(ULTRA_DIR),$(ULTRA_ABS))
 endif
 
 
+# Signature appended to the .ovl: ULTR2 for Switch 2 builds (SWITCH2=1), ULTR for Switch 1.
+# Use it in the .ovl rule: @printf '$(ULTRA_SIGNATURE)' >> $@
+ifeq ($(SWITCH2),1)
+ULTRA_SIGNATURE := ULTR2
+else
+ULTRA_SIGNATURE := ULTR
+endif
+
 # Now add folder paths relative to TOPDIR (or absolute if fallback)
 SOURCES += \
   $(ULTRA_DIR)/common \

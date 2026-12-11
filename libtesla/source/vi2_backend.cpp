@@ -368,6 +368,7 @@ namespace {
     constexpr u64 kHoldRouteMaxMs  = 1000;
     constexpr u64 kInputClaimMs    = 250;   // the game's input taken again while the overlay holds it  // screen0 kept after HOME while shown, at most (see the host loop)
     bool  g_togglePending = false;
+    bool  g_toggleFromChat = false;      // the pending toggle came from a C button hold
     bool  g_hidePending = false;         // HOME or power pressed, for Tesla (uhBackendGetInput)
     bool  g_homePending = false;         // of those, HOME
     bool  g_powerPending = false;        // of those, power
@@ -383,7 +384,7 @@ namespace {
     }
 
     void publishInput(u64 buttons, s32 lx, s32 ly, s32 rx, s32 ry, bool togglePressed,
-                      bool touching, u32 tx, u32 ty) {
+                      bool toggleFromChat, bool touching, u32 tx, u32 ty) {
         mutexLock(&g_stateLock);
         if (touching && !g_input.touch_count) {   // a new touch: where and when it began
             g_input.touch_start_x    = static_cast<uint16_t>(tx);
@@ -404,6 +405,7 @@ namespace {
         // while it is shown, they go through, as on Switch 1.
         if (togglePressed) {
             g_togglePending = true;
+            g_toggleFromChat = toggleFromChat;
             if (!g_visible)
                 g_waitRelease = true;
         } else if (buttons == 0 && !touching) {
@@ -1675,16 +1677,10 @@ namespace {
                 if (g_blockedAruids[i] != 0)
                     (void)hidsysSetAruidInput(true, g_blockedAruids[i]);
             }
+            // Only what the claim took (the application and the Home Menu among them). Giving
+            // input to the application and Home Menu regardless gave the Home Menu input the
+            // system had taken from it (quick settings open): a press reached both.
             g_blockedAruidCount = 0;
-            if (R_SUCCEEDED(pmdmntInitialize())) {
-                u64 pid = 0;
-                if (R_SUCCEEDED(pmdmntGetApplicationProcessId(&pid)) && pid != 0)
-                    (void)hidsysSetAruidInput(true, pid);
-                pid = 0;
-                if (R_SUCCEEDED(pmdmntGetProcessId(&pid, 0x0400000000001000ULL)) && pid != 0)
-                    (void)hidsysSetAruidInput(true, pid);
-                pmdmntExit();
-            }
             (void)hidsysSetAruidInput(true, 0);
             return;
         }
@@ -2034,6 +2030,11 @@ namespace {
         bool firstAppCheck       = true;
         bool wasDisplaying       = false;
         bool inputBlocked        = false;
+        // HOME or power pressed (they hide the overlay): input goes back as soon as it is hidden,
+        // not when every button is up, so the system's own routing after them (quick settings
+        // on a HOME hold, the power menu) is not undone by a late release. Cleared when no
+        // button or touch is down.
+        bool systemButtonHide    = false;
         u64  blockedAppPid       = 0;       // the application when input was last taken from it
         u64  nextInputClaimMs    = 0;
         int  rotation            = 0;
@@ -2149,6 +2150,7 @@ namespace {
                         g_hidePending  = true;
                         g_powerPending = true;
                         mutexUnlock(&g_stateLock);
+                        systemButtonHide = true;
                     }
                     prevPowerDown = down;
                 }
@@ -2186,6 +2188,7 @@ namespace {
                         g_hidePending = true;   // Tesla hides the overlay at once, as on Switch 1
                         g_homePending = true;
                         mutexUnlock(&g_stateLock);
+                        systemButtonHide = true;
                     }
                     if (down && prevHomeDown && !homeHoldUndone && tMs - homeDownMs >= 500) {
                         homeHoldUndone = true;
@@ -2341,12 +2344,13 @@ namespace {
                 // Right+ZR, are not: Right+ZR fired in games)
                 const u64 userCombo = tsl::cfg::launchCombo;
                 const bool comboNow = userCombo && (btns & userCombo) == userCombo;
-                const bool toggleEdge = (comboNow && !prevCombo) || chatHoldEdge;
+                const bool comboEdge = comboNow && !prevCombo;
+                const bool toggleEdge = comboEdge || chatHoldEdge;
                 prevCombo = comboNow;
                 u32 tx = 0, ty = 0;
                 const bool touching = pollTouch(&tx, &ty);
                 inputActive = btns != 0 || touching;
-                publishInput(btns, lx, ly, rx, ry, toggleEdge, touching, tx, ty);
+                publishInput(btns, lx, ly, rx, ry, toggleEdge, chatHoldEdge && !comboEdge, touching, tx, ty);
                 if (btns && !loggedInput) {
                     loggedInput = true;
                     logf("[vi2] first input: buttons=0x%llx, open combo=0x%llx\n",
@@ -2419,7 +2423,8 @@ namespace {
                 const bool anyHeld = g_input.buttons != 0 || g_input.touch_count != 0;
                 const bool claimed = g_inputClaimed;
                 mutexUnlock(&g_stateLock);
-                const bool block = (ovlVisible && claimed) || (inputBlocked && anyHeld);
+                if (!anyHeld) systemButtonHide = false;
+                const bool block = (ovlVisible && claimed) || (inputBlocked && anyHeld && !systemButtonHide);
                 if (block != inputBlocked) {
                     setBackgroundInputBlocked(block);
                     inputBlocked = block;
@@ -3126,7 +3131,9 @@ void uhBackendGetInput(UltrahandBackendInput* out) {
     if (g_waitRelease)
         out->touch_count = 0;
     out->toggle_requested = g_togglePending ? 1u : 0u;
+    out->toggle_from_chat = (g_togglePending && g_toggleFromChat) ? 1u : 0u;
     g_togglePending = false;
+    g_toggleFromChat = false;
     out->hide_pressed = g_hidePending ? 1u : 0u;
     out->home_pressed  = g_homePending ? 1u : 0u;
     out->power_pressed = g_powerPending ? 1u : 0u;

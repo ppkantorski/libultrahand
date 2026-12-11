@@ -238,6 +238,7 @@ LANG(SLEEP_MODE,                  "Sleep Mode")
 #endif
 
 LANG(INCOMPATIBLE_WARNING,        "Incompatible on AMS v1.10+")
+LANG(SWITCH2_INCOMPATIBLE,        "Incompatible on Switch 2")
 LANG(OVERLAY_DOES_NOT_EXIST,      "Overlay does not exist!")
 LANG(SYSTEM_RAM,                  "System RAM")
 LANG(FREE,                        "free")

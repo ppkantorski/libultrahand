@@ -2044,10 +2044,19 @@ namespace ult::glass {
             if (launchAgeS) *launchAgeS = -1;
             u64 tid = 0;
             {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // Switch 2: pm:info is refused (0x615); pm:dmnt, which this process has, answers
+                // the same question (as the VI2 backend's focus check)
+                const bool pmUp = serviceIsActive(pmdmntGetServiceSession());
+                if (!pmUp && R_FAILED(pmdmntInitialize())) return -1;
+                const Result rc = pmdmntGetProgramId(&tid, pid);
+                if (!pmUp) pmdmntExit();
+            #else
                 const bool infoUp = serviceIsActive(pminfoGetServiceSession());
                 if (!infoUp && R_FAILED(pminfoInitialize())) return -1;
                 const Result rc = pminfoGetProgramId(&tid, pid);
                 if (!infoUp) pminfoExit();
+            #endif
                 if (rc == 0x20f) return 0;              // sys-tune: treated as HOME
                 if (R_FAILED(rc)) return -1;
             }

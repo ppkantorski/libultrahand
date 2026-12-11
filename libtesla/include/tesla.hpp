@@ -443,6 +443,35 @@ bool detectLNY2FromBuffers(const uint8_t* frontBuf, size_t frontReadSize,
 bool usingLNY2(const std::string& filePath);
 
 /**
+ * @brief Checks if an overlay is a Switch 2 build (ends with the "ULTR2" signature).
+ *
+ * @param filePath The path to the overlay file.
+ * @return true if the last 5 bytes of the file are "ULTR2", false otherwise.
+ * Defined in tesla.cpp.
+ */
+bool usingULTR2(const std::string& filePath);
+
+/**
+ * @brief Checks if an overlay can be launched.
+ *
+ * Switch 2 requires the ULTR2 signature. Switch 1 (AMS v1.10+) requires LNY2.
+ */
+inline bool overlaySupported(const std::string& filePath) {
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    return usingULTR2(filePath);
+#else
+    return usingLNY2(filePath);
+#endif
+}
+
+// Force support is not available on Switch 2 (Switch 1 overlays cannot run there).
+#ifdef ULTRAHAND_OUNCE_BACKEND
+inline constexpr bool forceSupportAllowed = false;
+#else
+inline constexpr bool forceSupportAllowed = true;
+#endif
+
+/**
  * @brief Checks if the current AMS version is at least the specified version.
  *
  * @param major Minimum major version required
@@ -459,7 +488,12 @@ inline bool amsVersionAtLeast(uint8_t major, uint8_t minor, uint8_t patch) {
     return ((packed_version >> 40) & 0xFFFFFF) >= static_cast<u32>((major << 16) | (minor << 8) | patch);
 }
 
+// Set at startup on AMS v1.10+. Always set on Switch 2, where every overlay is checked for ULTR2.
+#ifdef ULTRAHAND_OUNCE_BACKEND
+inline bool requiresLNY2 = true;
+#else
 inline bool requiresLNY2 = false;
+#endif
 
 
 // Page scroll memory: a page rebuilt by a swap comes back where it was scrolled (on by default;
@@ -1904,7 +1938,8 @@ namespace tsl {
         
             static constexpr size_t MAX_CACHE_SIZE              = 600;
             static constexpr size_t CLEANUP_THRESHOLD           = 500;
-            static constexpr size_t MAX_NOTIFICATION_CACHE_SIZE = 200;
+            // HiDPI keeps two glyphs per character (1x to measure, 1.5x to draw)
+            static constexpr size_t MAX_NOTIFICATION_CACHE_SIZE = TSL_HIDPI ? 400 : 200;
         
             inline static stbtt_fontinfo* s_stdFont     = nullptr;
             inline static stbtt_fontinfo* s_localFont   = nullptr;
@@ -2658,7 +2693,8 @@ namespace tsl {
             // Helper threads for the multi-threaded drawing: made for each call and joined before it
             // returns, on 4 stacks reserved once (first use), so a draw allocates nothing. 8 KB each:
             // the deepest job (full-colour compose rows + glassRow4x) needs ~1.1 KB, and libnx keeps
-            // the thread's reent + TLS (~1-2 KB) at the top. Priority 0x3B, any of the process's cores.
+            // the thread's reent + TLS (~1-2 KB) at the top. Priority 0x3B, any of the process's cores
+            // (none with a single core: the parts then run on the calling thread).
             static constexpr size_t kHelperStackSize = 0x2000;
             static inline u8* s_helperStacks = nullptr;
             static inline u64 s_helperCores = 0;
@@ -2679,11 +2715,16 @@ namespace tsl {
                 Part part[4];
                 bool started[4] = {};
                 if (n > 4u) n = 4u;
-                if (!s_helperStacks && !s_helperBusy) {
-                    s_helperStacks = static_cast<u8*>(aligned_alloc(0x1000, 4 * kHelperStackSize));
-                    svcGetInfo(&s_helperCores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+                if (!s_helperCores) {
+                    if (R_FAILED(svcGetInfo(&s_helperCores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || !s_helperCores)
+                        s_helperCores = 0xF;   // unknown: threads, as before
                 }
-                const bool threads = s_helperStacks && !s_helperBusy;
+                // A single core (a kaiHEN plugin on Switch 2): threads would only take turns with
+                // this one, so the parts run here
+                const bool multiCore = (s_helperCores & (s_helperCores - 1)) != 0;
+                if (multiCore && !s_helperStacks && !s_helperBusy)
+                    s_helperStacks = static_cast<u8*>(aligned_alloc(0x1000, 4 * kHelperStackSize));
+                const bool threads = multiCore && s_helperStacks && !s_helperBusy;
                 if (threads) s_helperBusy = true;
                 for (u32 i = 0; threads && i < n; ++i) {
                     part[i] = { job, ctx, i };
@@ -5182,31 +5223,81 @@ namespace tsl {
                     const ult::WallAdj* const adj = wa.on ? &wa : nullptr;
             
                 #if TSL_HIDPI
-                    // HiDPI: each 672x1080 row from its nearest wallpaper row, widened to 672 px
-                    // (nearest pixel) in a row buffer and drawn by the same NEON rows. The widened
-                    // row is reused for the next frame row when it maps to the same source row.
+                    // HiDPI: the 448x720 wallpaper is upscaled 1.5x to 672x1080 with a linear filter.
+                    // Every 2 source pixels map to 3 output pixels weighted 3/4+1/4, 1/2+1/2 and
+                    // 1/4+3/4 (close to bilinear's 5/6+1/6), horizontally and then vertically.
+                    // The weights come from per-nibble averaging, so the mixing is a few NEON bit
+                    // operations per 8 pixels.
                     if (s_hidpi) {
                         static constexpr u32 PW = 672u, PH = 1080u;
                         static u32  s_pY[PH];
                         static u32  s_pX[PW / 8u];
-                        static u16  s_sx[PW];
                         static bool s_pReady = false;
                         if (__builtin_expect(!s_pReady, 0)) {
                             const u32 owv = offsetWidthVar;
                             for (u32 yi = 0u; yi < PH; ++yi) s_pY[yi] = blockLinearYPart(yi, owv);
                             for (u32 g = 0u; g < PW / 8u; ++g) s_pX[g] = blockLinearOffset(g * 8u, 0u);
-                            for (u32 xi = 0u; xi < PW; ++xi) s_sx[xi] = static_cast<u16>((2u * xi + 1u) / 3u);
                             s_pReady = true;
                         }
+                        // Per-nibble RGBA4444 averages: dn rounds down, up rounds up, q is ~3/4 a + 1/4 b
+                        struct Mix4444 {
+                            static ALWAYS_INLINE uint16x8_t odd(uint16x8_t a, uint16x8_t b) {
+                                return vshrq_n_u16(vandq_u16(veorq_u16(a, b), vdupq_n_u16(0xEEEEu)), 1);
+                            }
+                            static ALWAYS_INLINE uint16x8_t dn(uint16x8_t a, uint16x8_t b) { return vaddq_u16(vandq_u16(a, b), odd(a, b)); }
+                            static ALWAYS_INLINE uint16x8_t up(uint16x8_t a, uint16x8_t b) { return vsubq_u16(vorrq_u16(a, b), odd(a, b)); }
+                            static ALWAYS_INLINE uint16x8_t q(uint16x8_t a, uint16x8_t b)  { return up(a, dn(a, b)); }
+                        };
+                        // Row buffers are static: the helper threads only have 8 KB stacks.
+                        // One set per draw part (dispatchRowChunks splits rows across ult::numThreads).
+                        static constexpr u32 kParts = 4u;
+                        alignas(16) static u16 s_wide[kParts][4][PW];   // widened source rows
+                        alignas(16) static u16 s_row[kParts][PW];       // output row
+                        const u32 chunkRows = (PH + ult::numThreads - 1u) / ult::numThreads;
                         dispatchRowChunks(PH, [=](u32 r0, u32 r1) {
-                            alignas(16) u16 row[PW];
-                            u32 last = ~0u;
+                            const u32 part = std::min(r0 / chunkRows, kParts - 1u);
+                            // Widened source rows, cached by row (each output row reads two of 2k-1..2k+2)
+                            u16 (&wide)[4][PW] = s_wide[part];
+                            s32 tag[4] = { -1, -1, -1, -1 };
+                            const auto widened = [&](s32 sy) -> const u16* {
+                                sy = sy < 0 ? 0 : (sy > static_cast<s32>(kH) - 1 ? static_cast<s32>(kH) - 1 : sy);
+                                const u32 slot = static_cast<u32>(sy) & 3u;
+                                u16* const out = wide[slot];
+                                if (tag[slot] == sy) return out;
+                                tag[slot] = sy;
+                                const u16* const in = reinterpret_cast<const u16*>(src_base) + static_cast<u32>(sy) * kW;
+                                // 16 source pixels in, 24 out: a = even pixels, b = odd pixels,
+                                // l / r = the left / right neighbours of each pair (edges clamped)
+                                uint16x8_t prevB = vdupq_n_u16(in[0]);
+                                for (u32 x = 0u; x < kW; x += 16u) {
+                                    const uint16x8x2_t ab = vld2q_u16(in + x);
+                                    const uint16x8_t a = ab.val[0], b = ab.val[1];
+                                    const uint16x8_t l = vextq_u16(prevB, b, 7);
+                                    const u16 next = (x + 16u < kW) ? in[x + 16u] : in[kW - 1u];
+                                    const uint16x8_t r = vextq_u16(a, vdupq_n_u16(next), 1);
+                                    uint16x8x3_t o;
+                                    o.val[0] = Mix4444::q(a, l);
+                                    o.val[1] = Mix4444::dn(a, b);
+                                    o.val[2] = Mix4444::q(b, r);
+                                    vst3q_u16(out + (x / 2u) * 3u, o);
+                                    prevB = b;
+                                }
+                                return out;
+                            };
+                            u16 (&row)[PW] = s_row[part];
                             for (u32 Y = r0; Y < r1; ++Y) {
-                                const u32 sy = (2u * Y + 1u) / 3u;
-                                if (sy != last) {
-                                    const u16* const srow = reinterpret_cast<const u16*>(src_base) + sy * kW;
-                                    for (u32 xi = 0u; xi < PW; ++xi) row[xi] = srow[s_sx[xi]];
-                                    last = sy;
+                                const s32 k = static_cast<s32>(Y / 3u);
+                                const u32 phase = Y % 3u;
+                                // phase 0: 3/4 row 2k + 1/4 row 2k-1, phase 1: rows 2k and 2k+1 averaged,
+                                // phase 2: 3/4 row 2k+1 + 1/4 row 2k+2
+                                const u16* const a = widened(phase == 2u ? 2 * k + 1 : 2 * k);
+                                const u16* const b = widened(phase == 0u ? 2 * k - 1 : (phase == 1u ? 2 * k + 1 : 2 * k + 2));
+                                if (phase == 1u) {
+                                    for (u32 x = 0u; x < PW; x += 8u)
+                                        vst1q_u16(row + x, Mix4444::dn(vld1q_u16(a + x), vld1q_u16(b + x)));
+                                } else {
+                                    for (u32 x = 0u; x < PW; x += 8u)
+                                        vst1q_u16(row + x, Mix4444::q(vld1q_u16(a + x), vld1q_u16(b + x)));
                                 }
                                 drawWallpaperRows<true, PW>(0u, 1u, framebuffer, reinterpret_cast<const u8*>(row),
                                                             s_pY + Y, s_pX, globalAlphaLimit, 0u, 0u, 0u, bg_a, adj);
@@ -18198,6 +18289,8 @@ namespace tsl {
             u64                   slideStartNs = 0;
             u8                    flags        = 0;
             mutable s16           height       = 0;     // getEffectiveHeight(), 0 until measured
+            mutable Lines         lines;                // drawSlot's wrapped text, while linesOk
+            mutable bool          linesOk      = false;
             std::unique_ptr<u8[]> iconBuf;
             // The icon at 8 bits as well, at the box's size: Switch 1 while the layer is full
             // colour (Renderer::addNotifIcon), Switch 2 always (uhBackendFrameImage)
@@ -20317,6 +20410,18 @@ namespace tsl {
                 svcCloseHandle(port);
         }
 
+        // The HOME press's time, for sysmodules to compare with their own title-change time
+        // (sys-tune: HOME pressed while a game was loading). Shared by both pollers.
+        static void writeHomeEventFlag() {
+            FILE* f = fopen("/config/ultrahand/flags/HOME_EVENT.flag", "w");
+            if (f) {
+                char tick[17];   // (snprintf + fputs: no FILE printf engine)
+                snprintf(tick, sizeof(tick), "%016llX", (unsigned long long)svcGetSystemTick());
+                fputs(tick, f);
+                fclose(f);
+            }
+        }
+
         // An overlay to launch: Ultrahand's "open" request (a package's command) or an overlay's
         // own launch combo held now. Shared by both pollers (Switch 1's and the VI2 backend's).
         // 1: launching (the poller returns); 2: skipped (the poller starts its next pass at
@@ -20385,14 +20490,18 @@ namespace tsl {
                                     return 2;
                                 }
                     
-                                // Check HOS21 support before doing anything
-                                if (requiresLNY2 && !usingLNY2(overlayPath)) {
+                                // Check support before doing anything (Switch 1: LNY2 on HOS 21+, Switch 2: ULTR2)
+                                if (requiresLNY2 && !overlaySupported(overlayPath)) {
                                     // Skip launch if not supported
-                                    const auto forceSupportStatus = ult::parseValueFromIniSection(
-                                        ult::OVERLAYS_INI_FILEPATH, overlayFileName, "force_support");
+                                    const auto forceSupportStatus = forceSupportAllowed ? ult::parseValueFromIniSection(
+                                        ult::OVERLAYS_INI_FILEPATH, overlayFileName, "force_support") : std::string();
                                     if (forceSupportStatus != ult::TRUE_STR) {
                                         if (tsl::notification) {
+                                        #ifdef ULTRAHAND_OUNCE_BACKEND
+                                            tsl::notification->showNow(ult::NOTIFY_HEADER+ult::SWITCH2_INCOMPATIBLE, 22);
+                                        #else
                                             tsl::notification->showNow(ult::NOTIFY_HEADER+ult::INCOMPATIBLE_WARNING, 22);
+                                        #endif
                                         }
                                         return 2;
                                     }
@@ -20906,6 +21015,11 @@ namespace tsl {
             {
             SharedThreadData *shData = static_cast<SharedThreadData*>(args);
             ult::launchingOverlay.store(false, std::memory_order_release);
+            // Switch 1's foreground fix (the title-ID one-shot, the launch window, the re-assert
+            // burst) is the VI2 backend's here: while the overlay holds input it takes the game's
+            // again every 250 ms, and all of it when the application changes (kInputClaimMs). So
+            // a --foregroundFix 1 from the previous overlay has nothing to do.
+            ult::resetForegroundCheck.store(false, std::memory_order_release);
             if (ult::useSoundEffects) {
                 if (!ult::Audio::initialize())
                     uhBackendLog("[ultrahand] audio: could not start audout\n");
@@ -20986,6 +21100,9 @@ namespace tsl {
                 // HOME instead asks the player to give its input back (homeButtonPressedInGame),
                 // and power tells it the console is going to sleep (powerButtonPressedInGame),
                 // as on Switch 1.
+                // HOME's time for sys-tune, as the Switch 1 poller writes it (shown or not)
+                if (bi.home_pressed)
+                    writeHomeEventFlag();
                 if (bi.hide_pressed) {
                     if (shData->overlayOpen && !disableHiding) {
                         tsl::Overlay::get()->hide();
@@ -21002,10 +21119,23 @@ namespace tsl {
                 // keeps it for itself: disableHiding, its handleInput gets the combo); hidden, it opens.
                 if (bi.toggle_requested) {
                     markFeedbackSource(false);
+                #if IS_LAUNCHER_DIRECTIVE
+                    // Store the default combo on first use (same as the Switch 1 poller)
+                    if (ult::updateMenuCombos) {
+                        ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, ult::KEY_COMBO_STR, ult::ULTRAHAND_COMBO_STR);
+                        ult::setIniFileValue(ult::TESLA_CONFIG_INI_PATH, ult::TESLA_STR, ult::KEY_COMBO_STR, ult::ULTRAHAND_COMBO_STR);
+                        ult::updateMenuCombos = false;
+                    }
+                #endif
                     if (shData->overlayOpen) {
                         if (!disableHiding) {
                             tsl::Overlay::get()->hide();
                             shData->overlayOpen = false;
+                        } else if (bi.toggle_from_chat) {
+                            // The overlay handles the combo itself (disableHiding). A C hold has no
+                            // buttons of its own, so pass the combo through to handleInput.
+                            std::lock_guard<std::mutex> lock(shData->dataMutex);
+                            shData->keysDownPending |= tsl::cfg::launchCombo;
                         }
                     } else {
                         reopenRequested.store(true, std::memory_order_release);
@@ -21534,17 +21664,7 @@ namespace tsl {
                             ult::glass::screenChanged(shData->overlayOpen);   // (still open here: it stays up)
                         #endif
                             ult::wallpaperAdjustSpread.store(false, std::memory_order_release);   // a game may come to the front
-                            {
-                                // Write current tick so sysmodules can compare against their
-                                // own tid-change tick to detect HOME pressed during loading.
-                                FILE* f = fopen("/config/ultrahand/flags/HOME_EVENT.flag", "w");
-                                if (f) {
-                                    char tick[17];   // (snprintf + fputs: no FILE printf engine)
-                                    snprintf(tick, sizeof(tick), "%016llX", (unsigned long long)svcGetSystemTick());
-                                    fputs(tick, f);
-                                    fclose(f);
-                                }
-                            }
+                            writeHomeEventFlag();
                             wakeSysTune();
                             // If the overlay stays open across this HOME transition
                             // (disableHiding game sessions), am will re-arm the newly
@@ -21991,6 +22111,14 @@ namespace tsl {
 
     
     __attribute__((noinline)) inline void setNextOverlay(const std::string& ovlPath, std::string origArgs) {
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // Switch 2: refuse anything that is not a Switch 2 build (the loader falls back to the menu)
+        if (!usingULTR2(ovlPath)) {
+            if (tsl::notification)
+                tsl::notification->showNow(ult::NOTIFY_HEADER+ult::SWITCH2_INCOMPATIBLE, 22);
+            return;
+        }
+    #endif
         std::lock_guard lk(setNextOverlayMutex);
         char buffer[1024];
         char* p       = buffer;
@@ -22045,6 +22173,11 @@ namespace tsl {
             memcpy(p, " --skipCombo", 12); p += 12;
         }
     
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // Switch 2 tracks no title in the poller (see backgroundEventPoller): the title passed
+        // on is the one running now
+        ult::lastTitleID = ult::getTitleIdAsString();
+    #endif
         if ((p + 17) < bufferEnd) {
             memcpy(p, " --foregroundFix ", 17); p += 17;
             if (p < bufferEnd) {

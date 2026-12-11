@@ -91,6 +91,21 @@ bool usingLNY2(const std::string& filePath) {
     return result;
 }
 
+// ---------------------------------------------------------------------------
+// usingULTR2 — checks for the Switch 2 signature (last 5 bytes are "ULTR2").
+// ---------------------------------------------------------------------------
+bool usingULTR2(const std::string& filePath) {
+    FILE* file = fopen(filePath.c_str(), "rb");
+    if (!file)
+        return false;
+    char tail[5];
+    const bool result = fseek(file, -5, SEEK_END) == 0 &&
+                        fread(tail, 1, sizeof(tail), file) == sizeof(tail) &&
+                        memcmp(tail, "ULTR2", 5) == 0;
+    fclose(file);
+    return result;
+}
+
 namespace tsl {
 
 // ---------------------------------------------------------------------------
@@ -1483,6 +1498,7 @@ void NotificationPrompt::update() {
         if (slot.data.iconPending) {
             slot.data.iconPending = false;
             slot.height = 0;   // the icon column may go away: measure again
+            slot.linesOk = false;
             const std::string& fname = slot.data.fileName;
             if (!fname.empty()) {
                 std::string base = fname;
@@ -1734,6 +1750,7 @@ void NotificationPrompt::placeInSlot_NoLock(int idx, NotifEntry&& e,
     Slot& slot             = slots_[idx];
     slot.data              = std::move(e);
     slot.height            = 0;
+    slot.linesOk           = false;
     slot.data.state        = skipFadeIn ? PromptState::Visible : PromptState::FadingIn;
     slot.data.stateStartNs = now;
     slot.data.expireNs     = (slot.data.durationMs == 0) ? UINT64_MAX
@@ -1866,29 +1883,38 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
 
     // ── Line-wrap (single pass shared by height calculation and rendering) ───
     // Lines are wrapped and ellipsised here so effectiveHeight reflects the
-    // actual rendered line count, not the pre-ellipsis maximum.
-    Lines lines;
+    // actual rendered line count, not the pre-ellipsis maximum. Wrapping is the
+    // costly part and the text doesn't change while shown, so it is kept in the
+    // slot (reset with its height when the text or icon column changes).
+    const bool linesKept = slot.linesOk;
+    Lines& lines = slot.lines;
     s32   effectiveHeight = NOTIF_HEIGHT;
 
     if (hasTitleIconLayout) {
         // Wrap a small margin short of the timestamp's right edge; the
         // alignment box (titleInnerWf) itself is left untouched.
         const float titleWrapWf = titleInnerWf - NOTIF_WRAP_MARGIN;
-        lines = getWrappedLines(slot.data.text, titleWrapWf, fontSize, 5, slot.data.splitType);
-        applyEllipsis(lines, 4, titleWrapWf, fontSize, renderer);
+        if (!linesKept) {
+            lines = getWrappedLines(slot.data.text, titleWrapWf, fontSize, 5, slot.data.splitType);
+            applyEllipsis(lines, 4, titleWrapWf, fontSize, renderer);
+        }
         if (lines.count > 1) {
             const auto fm = tsl::gfx::FontManager::getFontMetricsForCharacter('A', fontSize);
             effectiveHeight += extraLinesHeight(static_cast<s32>(lines.count - 1), fm.lineHeight);
         }
     } else if (!slot.data.text.empty() && g.textAreaW > 0) {
         const float bodyWrapWf = static_cast<float>(g.textAreaW - 4 - NOTIF_WRAP_MARGIN);
-        lines = getWrappedLines(slot.data.text, bodyWrapWf, fontSize, 9, slot.data.splitType);
-        applyEllipsis(lines, 8, bodyWrapWf, fontSize, renderer);
+        if (!linesKept) {
+            lines = getWrappedLines(slot.data.text, bodyWrapWf, fontSize, 9, slot.data.splitType);
+            applyEllipsis(lines, 8, bodyWrapWf, fontSize, renderer);
+        }
         if (lines.count > 1) {
             const auto fm = tsl::gfx::FontManager::getFontMetricsForCharacter('A', fontSize);
             effectiveHeight += extraLinesHeight(static_cast<s32>(lines.count - 1), fm.lineHeight);
         }
     }
+
+    if (!linesKept) slot.linesOk = tsl::gfx::FontManager::isInitialized();
 
     if (baseY + effectiveHeight > static_cast<s32>(tsl::cfg::FramebufferHeight)) return;
 
