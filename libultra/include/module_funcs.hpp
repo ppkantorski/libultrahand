@@ -35,8 +35,21 @@ namespace ult::module {
     //     name a package gives is ever looked up in sm.
     // A name that is not a valid plugin name (empty, too long, or with / \ :) is refused.
 
-    // The plugin's file is on the SD card (whether it runs or not)
+    // Auto start: HEN starts every /kaihen/plugins/<name>.nso at boot (its scan reads only the
+    // files directly in that folder). A plugin kept in /kaihen/plugins/.offload/ instead is
+    // not started at boot, and can still be started (start brings its file in for HEN, which
+    // reads it only from /kaihen/plugins, and puts it back after). Restart does the same.
+
+    // The plugin's file is on the SD card, in /kaihen/plugins or its .offload (running or not)
     bool exists(const std::string& name);
+
+    // Its file is only in /kaihen/plugins/.offload: HEN does not start it at boot
+    bool isOffloaded(const std::string& name);
+
+    // Moves its file to /kaihen/plugins (true) or to .offload (false). Nothing runs or stops.
+    // True when the file is where it was asked to be. Refused for "ovll" (without the loader
+    // in /kaihen/plugins, no overlay would start after a reboot).
+    bool setAutoStart(const std::string& name, bool autoStart);
 
     // HEN runs it (Running, or started at boot and not yet identified). Closing is not active.
     bool isActive(const std::string& name);
@@ -57,6 +70,13 @@ namespace ult::module {
     // Sends a command with no input or output to that plugin's service, on a fresh session
     // closed after it. The dispatch's result; a failure when no such service is published.
     Result serviceExec(const std::string& name, u32 command);
+
+    // The plugin's version, read from its file (no IPC): the version field of its header, the
+    // module name block at the start of its read-only data ({0, length, name}), which a
+    // plugin can follow, 4-aligned, with {"NXVR", u32 length, version text}; else a
+    // "<lineName> v<version>" line in that data (lineName: the plugin's name when empty;
+    // nx-ovlloader's is "nx-ovlloader"). As written ("v2.0.4" stays so); "" when there is none.
+    std::string version(const std::string& name, const std::string& lineName = "");
 }
 
 #endif

@@ -1143,17 +1143,36 @@ namespace {
         }
     }
 
-    // A core other than the caller's and than avoid (0-3, as the process allows), else the
-    // caller's.
-    Result createOnOtherCore(Thread* t, ThreadFunc fn, size_t stack, int prio, s32* outCore, s32 avoid = -1) {
-        const s32 cur = static_cast<s32>(svcGetCurrentProcessorNumber());
-        const s32 candidates[4] = { (cur + 1) & 3, (cur + 2) & 3, (cur + 3) & 3, -2 };
-        Result rc = 1;
-        for (const s32 core : candidates) {
-            if (core == avoid) continue;
-            rc = threadCreate(t, fn, nullptr, nullptr, stack, prio, core);
-            if (R_SUCCEEDED(rc)) { if (outCore) *outCore = core; break; }
+    // The cores this process may run threads on (its signed policy's core range, as the kernel
+    // gives it), from svcGetInfo; 0-3 if that can't be read. Logged once. (A kaiHEN plugin gets
+    // core 63 only, from the signed policy kaiHEN reuses: measured, two threads take turns.)
+    u64 processCoreMask() {
+        static u64 s_mask = 0;
+        if (!s_mask) {
+            u64 mask = 0;
+            if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || !mask)
+                mask = 0xF;
+            s_mask = mask;
+            logf("[vi2] process core mask 0x%llx (this thread on core %d)\n",
+                 static_cast<unsigned long long>(mask), static_cast<int>(svcGetCurrentProcessorNumber()));
         }
+        return s_mask;
+    }
+
+    // A core other than the caller's and than avoid, of those the process may use (any of up to
+    // 64, not only Switch 1's 0-3), nearest after the caller's first; else the caller's (-2).
+    Result createOnOtherCore(Thread* t, ThreadFunc fn, size_t stack, int prio, s32* outCore, s32 avoid = -1) {
+        const u64 mask = processCoreMask();
+        const s32 cur = static_cast<s32>(svcGetCurrentProcessorNumber());
+        Result rc = 1;
+        for (s32 i = 1; i < 64; ++i) {
+            const s32 core = (cur + i) & 63;
+            if (core == avoid || core == cur || !((mask >> core) & 1)) continue;
+            rc = threadCreate(t, fn, nullptr, nullptr, stack, prio, core);
+            if (R_SUCCEEDED(rc)) { if (outCore) *outCore = core; return rc; }
+        }
+        rc = threadCreate(t, fn, nullptr, nullptr, stack, prio, -2);
+        if (R_SUCCEEDED(rc) && outCore) *outCore = -2;
         return rc;
     }
 

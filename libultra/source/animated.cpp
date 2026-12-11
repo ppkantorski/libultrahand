@@ -36,9 +36,20 @@ namespace ult::anim {
     namespace {
 
         // ── Format and playback state ──────────────────────────────────────────
-        constexpr u32 kW = 448, kH = 720, kBW = kW / 4, kBH = kH / 4, kBlocks = kBW * kBH;
+        // The picture size comes from the file: 448x720, or 672x1080 on a HiDPI frame
+        // (Switch 2, ult::wallpaperHiDPI). Set by setSize() in startFromPath, while stopped.
         constexpr u32 kBlockBytes = 10;
-        constexpr u32 kKeyBytes = 1 + kBlocks * kBlockBytes;      // a KEY record's payload
+        u32 kW = 448, kH = 720, kBW = kW / 4, kBH = kH / 4, kBlocks = kBW * kBH;
+        u32 kKeyBytes = 1 + kBlocks * kBlockBytes;                 // a KEY record's payload
+        u32 kMaskBytes = kBW / 8;                                  // packBand: one bit per block of a band
+        u32 kBandMax = kMaskBytes + kBW * 48;                      // a band at its largest
+
+        void setSize(u32 w, u32 h) {
+            kW = w; kH = h; kBW = w / 4; kBH = h / 4; kBlocks = kBW * kBH;
+            kKeyBytes = 1 + kBlocks * kBlockBytes;
+            kMaskBytes = (kBW + 7) / 8;
+            kBandMax = kMaskBytes + kBW * 48;
+        }
         constexpr u32 kWrap = 0xFFFFFFFFu;                         // ring marker: continue at 0
 
         // Block rows a decode wrote (lo..hi): only those need copying between the buffers
@@ -339,13 +350,13 @@ namespace ult::anim {
                     if (p[0] == 2) {
                         // Changed blocks as a bitmap
                         const u8* const bm = p + 3;
-                        constexpr u32 kBmBytes = (kBlocks + 7) / 8;          // 2520 = 315 x 8
+                        const u32 kBmBytes = (kBlocks + 7) / 8;              // 2520 = 315 x 8 (5670 at 672x1080)
                         const u8* q = bm + kBmBytes;
                         if (q > end) return false;
 
                         for (u32 i = 0; i < kBmBytes; i += 8) {             // 64 blocks per step
-                            u64 m;
-                            memcpy(&m, bm + i, 8);
+                            u64 m = 0;                                       // (the last step may be short)
+                            memcpy(&m, bm + i, kBmBytes - i < 8 ? kBmBytes - i : 8);
                             while (m) {
                                 const u32 b = i * 8 + static_cast<u32>(__builtin_ctzll(m));
                                 m &= m - 1;
@@ -396,8 +407,7 @@ namespace ult::anim {
         // way. Per band of 112 blocks (4 rows): a 14-byte mask (bit set = packed), then each block
         // packed (4 colours + the 2-bit indices: 16 B full colour, 12 B RGBA4444) or as it is
         // (48 / 32 B; a shift can leave more colours in a block). The picture comes back exactly.
-        constexpr u32 kMaskBytes = kBW / 8;
-        constexpr u32 kBandMax = kMaskBytes + kBW * 48;           // a band at its largest
+        // (kMaskBytes, kBandMax: with the size, above)
 
         // Copies one 4-pixel row (12 or 8 bytes)
         inline void copyRow(u8* dst, const u8* src, bool full) {
@@ -607,6 +617,11 @@ namespace ult::anim {
         bool startDecoder(bool full) {
             if (limitedMemory || !(expandedMemory || furtherExpandedMemory)) return false;
             const size_t bytes = wallpaperData.size();
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // A 672x1080 clip's back buffer is another 1.4 MB: only with room to spare (it is a
+            // speed-up; frame() decodes without it). 4 MB stays free for the frame's caches.
+            if (kW != 448 && ounceFreeHeapBytes() < bytes + (4u << 20)) return false;
+        #endif
             s_back = static_cast<u8*>(aligned_alloc(64, (bytes + 63) & ~size_t(63)));
             if (!s_back) return false;
             s_backSize = bytes;
@@ -864,7 +879,10 @@ namespace ult::anim {
         memcpy(&s_maxRec, hdr + 16, 4);
         memcpy(&s_first, hdr + 20, 4);
 
-        if (w != kW || h != kH || !num || !den || !s_frames || s_maxRec < kKeyBytes || s_maxRec > (1u << 20)) {
+        // 448x720, or 672x1080 when the frame is (HiDPI; without it such a clip isn't played)
+        const bool sizeOk = (w == 448 && h == 720) || (wallpaperHiDPI && w == kHiWallW && h == kHiWallH);
+        if (sizeOk) setSize(w, h);
+        if (!sizeOk || !num || !den || !s_frames || s_maxRec < kKeyBytes || s_maxRec > (1u << 20)) {
             closeAll();
             return false;
         }

@@ -1307,6 +1307,8 @@ namespace ult {
         m_size = m_cap = 0;
     }
     bool fullColorWallpaper = false;
+    bool wallpaperHiDPI = false;
+
     std::atomic<u32> wallpaperGeneration{0};
     std::atomic<bool> inPlot(false);
     
@@ -1493,6 +1495,73 @@ namespace ult {
         wallpaperAlpha.store(static_cast<s8>(a), std::memory_order_relaxed);
     }
 
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    // ---- 672x1080 wallpapers (Switch 2 HiDPI frame) ----
+    // The size of a file (-1: none)
+    static long wallpaperFileBytes(const std::string& path) {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) return -1;
+        const long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+        fclose(f);
+        return n;
+    }
+
+    // A 672x1080 RGBA8888 file into wallpaperData as 448x720 RGBA4444 (no HiDPI frame, or no
+    // memory for the larger picture). Every 3x3 pixels become 2x2, each the area average of
+    // what it covers (weights 4, 2, 2, 1 of 9); the adjustments go in as with loadWallpaperFile.
+    static void loadHidpiWallpaperScaled(const std::string& filePath) {
+        constexpr u32 SW = kHiWallW, DW = 448, DH = 720;
+        constexpr size_t kIn = size_t(SW) * 4 * 3, kOut = size_t(DW) * 4 * 2;   // 3 rows in, 2 out
+        s8 t[WA_COUNT];
+        wallpaperAdjustTarget(t);
+        setWallpaperBaked(t);
+        const WallAdj* const adj = wallpaperBakedAdj.on ? &wallpaperBakedAdj : nullptr;
+        FILE* f = fopen(filePath.c_str(), "rb");
+        u8* const buf = static_cast<u8*>(malloc(kIn + kOut));
+        bool ok = f && buf && wallpaperData.resize(size_t(DW) * DH * 2);
+        if (f) setvbuf(f, nullptr, _IOFBF, 32768);
+        u8* dst = ok ? wallpaperData.data() : nullptr;
+        const uint8x8_t mask = vdup_n_u8(0xF0);
+        for (u32 y = 0; ok && y < DH; y += 2) {
+            if (fread(buf, 1, kIn, f) != kIn) { ok = false; break; }
+            const u8* const r0 = buf;
+            const u8* const r1 = buf + SW * 4;
+            const u8* const r2 = buf + SW * 8;
+            u8* const d0 = buf + kIn;
+            u8* const d1 = d0 + DW * 4;
+            for (u32 x = 0; x < DW; x += 2) {
+                const u32 sx = (x / 2) * 12, d = x * 4;   // 3 source px (12 bytes) per 2 out
+                for (u32 c = 0; c < 4; ++c) {
+                    const u32 p00 = r0[sx + c], p01 = r0[sx + 4 + c], p02 = r0[sx + 8 + c];
+                    const u32 p10 = r1[sx + c], p11 = r1[sx + 4 + c], p12 = r1[sx + 8 + c];
+                    const u32 p20 = r2[sx + c], p21 = r2[sx + 4 + c], p22 = r2[sx + 8 + c];
+                    d0[d + c]     = static_cast<u8>((4 * p00 + 2 * p01 + 2 * p10 + p11 + 4) / 9);
+                    d0[d + 4 + c] = static_cast<u8>((2 * p01 + 4 * p02 + p11 + 2 * p12 + 4) / 9);
+                    d1[d + c]     = static_cast<u8>((2 * p10 + p11 + 4 * p20 + 2 * p21 + 4) / 9);
+                    d1[d + 4 + c] = static_cast<u8>((p11 + 2 * p12 + 2 * p21 + 4 * p22 + 4) / 9);
+                }
+            }
+            // The two rows to RGBA4444 (as loadRGBA8888toRGBA4444), 8 px at a time
+            for (u32 i = 0; i < kOut; i += 32) {
+                uint8x8x4_t v = vld4_u8(d0 + i);
+                uint8x8x3_t c{{ v.val[0], v.val[1], v.val[2] }};
+                if (adj) wallAdj8(*adj, c);
+                const uint8x8_t lo = vorr_u8(vand_u8(c.val[0], mask), vshr_n_u8(c.val[1], 4));
+                const uint8x8_t hi = vorr_u8(vand_u8(c.val[2], mask), vshr_n_u8(v.val[3], 4));
+                vst2_u8(dst, uint8x8x2_t{{ lo, hi }});
+                dst += 16;
+            }
+        }
+        if (f) fclose(f);
+        free(buf);
+        if (!ok) {
+            wallpaperData.release();
+            setWallpaperBaked(kNoWallAdjust);
+        }
+        wallpaperGeneration.fetch_add(1, std::memory_order_acq_rel);
+    }
+#endif
+
     // Glass memory and wallpaper take turns in one block (glass::sharedAlloc): with glass off
     // and a wallpaper about to load, the glass memory goes first (it is taken back when glass
     // is switched on again).
@@ -1513,7 +1582,22 @@ namespace ult {
         if (readAdjust) setAdjustFromIni(ini);
         // An overlay's own wallpaper.uaw (UI override folder) comes first.
         if (!WALLPAPER_ANIM_OVERRIDE.empty() && anim::startFromPath(WALLPAPER_ANIM_OVERRIDE, resume)) return;
-        if (isFile(WALLPAPER_PATH)) loadWallpaperFile(WALLPAPER_PATH);
+        if (isFile(WALLPAPER_PATH)) {
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // The file's size says which it is: a 672x1080 wallpaper is drawn pixel for pixel on a
+            // HiDPI frame, and otherwise scaled to 448x720 as it is read (also when there is no
+            // memory for the larger one). A 448x720 one is upscaled as it is drawn.
+            if (wallpaperFileBytes(WALLPAPER_PATH) == long(kHiWallW) * kHiWallH * 4) {
+                if (wallpaperHiDPI) {
+                    loadWallpaperFile(WALLPAPER_PATH, kHiWallW, kHiWallH);
+                    if (!wallpaperData.empty()) return;
+                }
+                loadHidpiWallpaperScaled(WALLPAPER_PATH);
+                return;
+            }
+        #endif
+            loadWallpaperFile(WALLPAPER_PATH);
+        }
         else if (const std::string* animPath = iniValue(ini, "wallpaper", "animated")) anim::startFromPath(*animPath, resume);
     }
 
@@ -1597,11 +1681,13 @@ namespace ult {
         s8 t[WA_COUNT];
         wallpaperAdjustTarget(t);
         if (memcmp(t, wallpaperBaked, sizeof(t)) == 0) return;
-        const bool fourBit = !fullColorWallpaper && wallpaperData.size() == size_t(448) * 720 * 2;
+        // (4-bit: 448x720, or 672x1080 on a HiDPI frame)
+        const bool fourBit = !fullColorWallpaper && (wallpaperData.size() == size_t(448) * 720 * 2 ||
+                                                     wallpaperData.size() == size_t(kHiWallW) * kHiWallH * 2);
         if (!fourBit && wallpaperData.size() != kFullWallBytes) { setWallpaperBaked(kNoWallAdjust); return; }   // nothing drawn
         if (!anyAdjust(wallpaperBaked)) {                 // plain picture: bake in place
             setWallpaperBaked(t);
-            if (fourBit) wallAdjBuffer4444(wallpaperBakedAdj, wallpaperData.data(), size_t(448) * 720);
+            if (fourBit) wallAdjBuffer4444(wallpaperBakedAdj, wallpaperData.data(), wallpaperData.size() / 2);
             else         wallAdjBuffer(wallpaperBakedAdj, wallpaperData.data(), kFullWallBytes / 3);
             return;
         }
@@ -1985,7 +2071,18 @@ namespace ult {
     }
 
     bool setWallpaperFromPng(const std::string& pngPath) {
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // Switch 2: a 672x1080 PNG too (shown 1:1 with HiDPI, see loadCurrentWallpaper)
+        const bool hiPng = pngHeaderOk(pngPath, kHiWallW, kHiWallH);
+        if (!hiPng && !pngHeaderOk(pngPath, 448, 720)) return false;   // nothing touched
+        if (hiPng) {                                              // file first; the load picks the size
+            if (!convertPngToRgba(pngPath, WALLPAPER_PATH, kHiWallW, kHiWallH)) return false;
+            reloadWallpaper();
+            return true;
+        }
+    #else
         if (!pngHeaderOk(pngPath, 448, 720)) return false;       // nothing touched
+    #endif
         if (glassReplacesWallpaper() || limitedMemory) {          // not shown: file only
             if (!convertPngToRgba(pngPath, WALLPAPER_PATH)) return false;
             reloadWallpaper();
@@ -2526,6 +2623,18 @@ namespace ult {
     const std::string loaderInfo = envGetLoaderInfo();
 #endif
     std::string loaderTitle = extractTitle(loaderInfo);
+
+    std::string loaderVersion() {
+    #if defined(__SWITCH2__)
+        // Read once found (the SD card may not be mounted yet on an early call: asked again)
+        static std::string s_version;
+        if (s_version.empty())
+            s_version = cleanVersionLabel(ult::module::version("ovll", "nx-ovlloader"));
+        if (!s_version.empty())
+            return s_version;
+    #endif
+        return cleanVersionLabel(loaderInfo);
+    }
 
     bool expandedMemory = false;
     bool furtherExpandedMemory = false;

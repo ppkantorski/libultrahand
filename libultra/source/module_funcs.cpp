@@ -21,6 +21,10 @@
 
 #include <kaihen.h>
 #include <cstring>
+#include <cstdio>
+#include <vector>
+#include <algorithm>
+#include <memory>
 #include "path_funcs.hpp"
 #include "debug_funcs.hpp"
 #include "global_vars.hpp"
@@ -109,6 +113,29 @@ namespace ult::module {
                    s.outcome == HenPluginOutcome_TooManyServices;
         }
 
+        std::string pluginPath(const std::string& name)  { return "sdmc:/kaihen/plugins/" + name + ".nso"; }
+        std::string offloadPath(const std::string& name) { return "sdmc:/kaihen/plugins/.offload/" + name + ".nso"; }
+        const std::string kOffloadDir = "sdmc:/kaihen/plugins/.offload/";
+
+        // An offloaded plugin's file in /kaihen/plugins for as long as this lives (HEN reads it
+        // only from there), then back in .offload. Nothing for a plugin that is not offloaded.
+        class FileOnLoan {
+        public:
+            explicit FileOnLoan(const std::string& name) : m_name(name) {
+                if (!isFile(pluginPath(name)) && isFile(offloadPath(name)))
+                    m_moved = std::rename(offloadPath(name).c_str(), pluginPath(name).c_str()) == 0;
+            }
+            ~FileOnLoan() {
+                if (m_moved && std::rename(pluginPath(m_name).c_str(), offloadPath(m_name).c_str()) != 0)
+                    log("module: " + m_name + " could not go back to .offload (it now starts at boot)");
+            }
+            FileOnLoan(const FileOnLoan&) = delete;
+            FileOnLoan& operator=(const FileOnLoan&) = delete;
+        private:
+            std::string m_name;
+            bool m_moved = false;
+        };
+
         // Stop / Restart, then the forced one if the plugin still ran after HEN's 5 seconds
         bool stopOrRestart(const std::string& text, bool force, bool restart) {
             HenPluginName name;
@@ -119,6 +146,8 @@ namespace ult::module {
             }
             Hen hen;
             if (!hen.ok()) return false;
+            std::unique_ptr<FileOnLoan> loan;   // (a restart starts it from its file)
+            if (restart) loan = std::make_unique<FileOnLoan>(text);
             const HenPluginAction gentle = restart ? HenPluginAction_Restart : HenPluginAction_Stop;
             const HenPluginAction forced = restart ? HenPluginAction_ForceRestart : HenPluginAction_ForceStop;
             HenPluginActionStatus status = {};
@@ -152,7 +181,31 @@ namespace ult::module {
 
     bool exists(const std::string& text) {
         HenPluginName name;
-        return makeName(text, name) && isFile("sdmc:/kaihen/plugins/" + text + ".nso");
+        return makeName(text, name) && (isFile(pluginPath(text)) || isFile(offloadPath(text)));
+    }
+
+    bool isOffloaded(const std::string& text) {
+        HenPluginName name;
+        return makeName(text, name) && !isFile(pluginPath(text)) && isFile(offloadPath(text));
+    }
+
+    bool setAutoStart(const std::string& text, bool autoStart) {
+        HenPluginName name;
+        if (!makeName(text, name)) return false;
+        if (!autoStart && isSelf(text)) {
+            log("module: " + text + " is the overlay loader, kept in /kaihen/plugins");
+            return false;
+        }
+        const std::string from = autoStart ? offloadPath(text) : pluginPath(text);
+        const std::string to   = autoStart ? pluginPath(text) : offloadPath(text);
+        if (isFile(to) && !isFile(from)) return true;   // already there
+        if (!isFile(from) || isFile(to)) return false;  // (none, or one in each: left as they are)
+        if (!autoStart) createDirectory(kOffloadDir);
+        if (std::rename(from.c_str(), to.c_str()) != 0) {
+            log("module: " + text + " could not be moved to " + to);
+            return false;
+        }
+        return true;
     }
 
     bool isActive(const std::string& text) {
@@ -170,6 +223,7 @@ namespace ult::module {
         if (!makeName(text, name)) return false;
         Hen hen;
         if (!hen.ok()) return false;
+        FileOnLoan loan(text);   // (an offloaded plugin: HEN reads its file from /kaihen/plugins)
         HenPluginActionStatus status = {};
         const Result rc = runAction(hen, name, HenPluginAction_Start, &status);
         if (R_FAILED(rc) || !started(status)) {
@@ -188,6 +242,122 @@ namespace ult::module {
         if (!makeName(text, name)) return false;
         Hen hen;
         return hen.ok() && published(hen, name);
+    }
+
+    namespace {
+        // LZ4 block format (how elf2nso packs a segment). False on anything malformed.
+        bool lz4Decompress(const u8* src, size_t srcSize, u8* dst, size_t dstSize) {
+            size_t ip = 0, op = 0;
+            const auto length = [&](size_t& n) {
+                u8 b;
+                do {
+                    if (ip >= srcSize) return false;
+                    b = src[ip++];
+                    n += b;
+                } while (b == 255);
+                return true;
+            };
+            while (ip < srcSize) {
+                const u8 token = src[ip++];
+                size_t lit = token >> 4;
+                if (lit == 15 && !length(lit)) return false;
+                if (lit > srcSize - ip || lit > dstSize - op) return false;
+                std::memcpy(dst + op, src + ip, lit);
+                ip += lit;
+                op += lit;
+                if (ip >= srcSize) break;   // the last sequence has literals only
+                if (srcSize - ip < 2) return false;
+                const size_t offset = src[ip] | (static_cast<size_t>(src[ip + 1]) << 8);
+                ip += 2;
+                if (offset == 0 || offset > op) return false;
+                size_t len = token & 15;
+                if (len == 15 && !length(len)) return false;
+                len += 4;
+                if (len > dstSize - op) return false;
+                for (size_t i = 0; i < len; ++i, ++op)   // (may overlap: byte by byte)
+                    dst[op] = dst[op - offset];
+            }
+            return op == dstSize;
+        }
+
+        bool isVersionChar(u8 c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   c == '.' || c == '+' || c == '-' || c == '_';
+        }
+
+        // The NSO's read-only segment, unpacked (empty on any failure)
+        std::vector<u8> readOnlySegment(const std::string& path) {
+            std::vector<u8> ro;
+            FILE* fp = std::fopen(path.c_str(), "rb");
+            if (!fp) return ro;
+            u8 header[0x100];
+            do {
+                if (std::fread(header, 1, sizeof(header), fp) != sizeof(header) ||
+                    std::memcmp(header, "NSO0", 4) != 0)
+                    break;
+                const auto u32At = [&](size_t off) {
+                    u32 v;
+                    std::memcpy(&v, header + off, sizeof(v));
+                    return v;
+                };
+                const u32 flags      = u32At(0x0C);
+                const u32 roFileOff  = u32At(0x20);
+                const u32 roSize     = u32At(0x28);   // unpacked
+                const u32 roFileSize = u32At(0x64);   // as stored
+                const bool packed    = (flags & 2) != 0;
+                constexpr u32 kMaxSegment = 4u << 20;
+                if (!roSize || roSize > kMaxSegment || !roFileSize || roFileSize > kMaxSegment) break;
+                if (!packed && roFileSize != roSize) break;
+                std::vector<u8> stored(roFileSize);
+                if (std::fseek(fp, roFileOff, SEEK_SET) != 0 ||
+                    std::fread(stored.data(), 1, roFileSize, fp) != roFileSize)
+                    break;
+                if (!packed) {
+                    ro = std::move(stored);
+                    break;
+                }
+                ro.resize(roSize);
+                if (!lz4Decompress(stored.data(), stored.size(), ro.data(), ro.size()))
+                    ro.clear();
+            } while (false);
+            std::fclose(fp);
+            return ro;
+        }
+    }
+
+    std::string version(const std::string& text, const std::string& lineName) {
+        HenPluginName name;
+        if (!makeName(text, name)) return {};
+        const std::vector<u8> ro = readOnlySegment(isFile(pluginPath(text)) ? pluginPath(text) : offloadPath(text));
+        if (ro.empty()) return {};
+
+        // The header's version field: "NXVR", its length and text, 4-aligned in the first 512
+        // bytes (after the name, which the linker may write ahead of the plugin's own)
+        const size_t headEnd = std::min<size_t>(ro.size(), 512);
+        for (size_t off = 0; off + 8 <= headEnd; off += 4) {
+            if (std::memcmp(ro.data() + off, "NXVR", 4) != 0) continue;
+            u32 length = 0;
+            std::memcpy(&length, ro.data() + off + 4, 4);
+            if (length == 0 || length > 32 || off + 8 + length > ro.size()) continue;
+            const u8* v = ro.data() + off + 8;
+            if (std::all_of(v, v + length, isVersionChar))
+                return std::string(reinterpret_cast<const char*>(v), length);
+        }
+
+        // Else "<lineName> v<version>" (or "<lineName> <version>") anywhere in the segment
+        const std::string needle = (lineName.empty() ? text : lineName) + " ";
+        const u8* begin = ro.data();
+        const u8* end   = begin + ro.size();
+        for (const u8* at = begin; (at = std::search(at, end, needle.begin(), needle.end())) != end; ++at) {
+            if (at != begin && isVersionChar(at[-1])) continue;   // (the tail of a longer name)
+            const u8* v = at + needle.size();
+            const u8* d = (v < end && (*v == 'v' || *v == 'V')) ? v + 1 : v;
+            if (d >= end || *d < '0' || *d > '9') continue;
+            const u8* e = d;
+            while (e < end && isVersionChar(*e) && e - v < 32) ++e;
+            return std::string(reinterpret_cast<const char*>(v), e - v);
+        }
+        return {};
     }
 
     Result serviceExec(const std::string& text, u32 command) {

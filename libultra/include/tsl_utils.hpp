@@ -719,6 +719,12 @@ namespace ult {
     };
     extern WallpaperBuffer wallpaperData;
     extern bool fullColorWallpaper;               // full-colour output: wallpaper kept as 8-bit pre-multiplied RGB
+    // Switch 2 HiDPI (672x1080 frame): set by the renderer (Renderer::init) when its frame is
+    // 672x1080. A wallpaper may be 448x720 or 672x1080 (read from the file: .rgba size, PNG
+    // header, .uaw header). A 672x1080 one is drawn pixel for pixel when this is set; a still
+    // one is otherwise scaled to 448x720 as it is loaded.
+    extern bool wallpaperHiDPI;
+    inline constexpr u32 kHiWallW = 672, kHiWallH = 1080;
     extern std::atomic<u32> wallpaperGeneration;  // bumped on every wallpaper (re)load / free
     extern std::atomic<bool> inPlot;
     
@@ -758,6 +764,7 @@ namespace ult {
     // wallpaper format too. False, with outPath untouched, on any error.
     bool convertPngToRgba(const std::string& pngPath, const std::string& outPath, u32 width = 448, u32 height = 720, u8* wallDst = nullptr);
     // Sets a PNG as the wallpaper in one pass (file + memory); false keeps the current one.
+    // Switch 2: a 672x1080 PNG is taken too (written as a 672x1080 .rgba).
     bool setWallpaperFromPng(const std::string& pngPath);
     #endif
 
@@ -892,6 +899,11 @@ namespace ult {
 
     extern const std::string loaderInfo;
     extern std::string loaderTitle;
+
+    // nx-ovlloader's version, clean ("2.0.4"). Switch 2: from the version field in its
+    // plugin's header (/kaihen/plugins/ovll.nso, see ult::module::version), else from its
+    // loader info, as on Switch 1.
+    std::string loaderVersion();
     extern bool expandedMemory;
     extern bool furtherExpandedMemory;
     extern bool limitedMemory;

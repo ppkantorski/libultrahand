@@ -5145,8 +5145,15 @@ namespace tsl {
                 }
             
                 ult::inPlot.store(true, std::memory_order_release);
-            
-                if (ult::wallpaperData.size() == 448u * 720u * 2u &&     // RGBA4444 layout only
+
+                // RGBA4444 layout only: 448x720, or 672x1080 on a HiDPI frame (drawn 1:1)
+                const size_t wallBytes = ult::wallpaperData.size();
+            #if TSL_HIDPI
+                const bool wallNative = s_hidpi && wallBytes == size_t(ult::kHiWallW) * ult::kHiWallH * 2u;
+            #else
+                constexpr bool wallNative = false;
+            #endif
+                if ((wallBytes == 448u * 720u * 2u || wallNative) &&
                     !ult::refreshWallpaper.load(std::memory_order_acquire) &&
                     ult::correctFrameSize) {
 
@@ -5238,6 +5245,15 @@ namespace tsl {
                             for (u32 yi = 0u; yi < PH; ++yi) s_pY[yi] = blockLinearYPart(yi, owv);
                             for (u32 g = 0u; g < PW / 8u; ++g) s_pX[g] = blockLinearOffset(g * 8u, 0u);
                             s_pReady = true;
+                        }
+                        // A 672x1080 wallpaper: pixel for pixel, no upscale
+                        if (wallNative) {
+                            dispatchRowChunks(PH, [=](u32 r0, u32 r1) {
+                                drawWallpaperRows<true, PW>(r0, r1, framebuffer, src_base, s_pY, s_pX,
+                                                            globalAlphaLimit, 0u, 0u, 0u, bg_a, adj);
+                            });
+                            ult::inPlot.store(false, std::memory_order_release);
+                            return;
                         }
                         // Per-nibble RGBA4444 averages: dn rounds down, up rounds up, q is ~3/4 a + 1/4 b
                         struct Mix4444 {
@@ -8991,6 +9007,12 @@ namespace tsl {
                     const u64 freeNow = ult::ounceFreeHeapBytes();
                     s_hidpi = wanted && freeNow >= kHidpiMinFree &&
                               ult::DefaultFramebufferWidth == 448 && ult::DefaultFramebufferHeight == 720;
+                #ifndef ULTRAHAND_NO_HIDPI_WALLPAPER
+                    // Wallpapers: a 672x1080 one is kept at that size on a HiDPI frame (else a
+                    // still one is scaled to 448x720). An overlay that draws the wallpaper itself
+                    // and only at 448x720 builds with ULTRAHAND_NO_HIDPI_WALLPAPER.
+                    ult::wallpaperHiDPI = s_hidpi;
+                #endif
                     char line[128];
                     std::snprintf(line, sizeof(line), "[ultrahand] hidpi: %s (setting %s, memory free %llu KiB)\n",
                                   s_hidpi ? "on, 672x1080 frame" : "off", wanted ? "on" : "off",
@@ -21128,6 +21150,17 @@ namespace tsl {
                     }
                 #endif
                     if (shData->overlayOpen) {
+                    #if IS_STATUS_MONITOR_DIRECTIVE
+                        // Status Monitor's modes (Mini, Micro, Full, ...) are not hidden by the combo: their
+                        // handleInput acts on it (as the Switch 1 poller leaves them). A C hold has no
+                        // buttons of its own, so it is passed to handleInput as the combo.
+                        if (isValidOverlayMode() && !disableHiding) {
+                            if (bi.toggle_from_chat) {
+                                std::lock_guard<std::mutex> lock(shData->dataMutex);
+                                shData->keysDownPending |= tsl::cfg::launchCombo;
+                            }
+                        } else
+                    #endif
                         if (!disableHiding) {
                             tsl::Overlay::get()->hide();
                             shData->overlayOpen = false;
