@@ -217,13 +217,11 @@ LDFLAGS := -specs=$(DEVKITPRO)/libnx/switch.specs \
 
 ### Link-Time Optimization
 
-LTO is highly recommended and should use parallel LTRANS jobs for faster builds. The simplest approach is to auto-detect the available CPU count:
+LTO is highly recommended and should use parallel LTRANS jobs for faster builds. `ultrahand_rules.mk` detects the CPU count as `ULTRA_NPROC` (and runs make with that many jobs unless `-j` is given):
 
 ```makefile
-NPROC := $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
-
-CXXFLAGS += -flto=$(NPROC)
-LDFLAGS  += -flto=$(NPROC) -fuse-linker-plugin
+CXXFLAGS += -flto=$(ULTRA_NPROC)
+LDFLAGS  += -flto=$(ULTRA_NPROC) -fuse-linker-plugin
 ```
 
 Or specify a fixed thread count (e.g. for CI environments):
@@ -235,7 +233,7 @@ LDFLAGS  += -flto=6 -fuse-linker-plugin
 
 ### Ultrahand Signature
 
-All libultrahand overlays should append the Ultrahand signature to the final `.ovl` binary. This is how Ultrahand identifies libultrahand-compiled overlays in the overlay menu. `ultrahand.mk` sets it in `ULTRA_SIGNATURE`: `ULTR` for a Switch 1 build, `ULTR2` for a Switch 2 build (`make SWITCH2=1`):
+All libultrahand overlays should append the Ultrahand signature to the final `.ovl` binary. This is how Ultrahand identifies libultrahand-compiled overlays in the overlay menu. `ultrahand.mk` sets it in `ULTRA_SIGNATURE`: `ULTR` for a Switch 1 build, `ULTR2` for a Switch 2 build (`make ounce`). `ultrahand_overlay.mk` (below) already has this rule:
 
 ```makefile
 $(OUTPUT).ovl: $(OUTPUT).elf $(OUTPUT).nacp
@@ -249,7 +247,7 @@ On Switch 2, Ultrahand and nx-ovlloader only launch overlays that end in `ULTR2`
 
 The same overlay source builds for Switch 2, where kaiHEN's nx-ovlloader loads it; Switch 1 builds are unaffected. Your `main()`, GUIs and `tsl::loop` stay as they are: on Switch 2 libtesla draws through its VI2 backend (`libtesla/source/vi2_*.cpp`) instead of vi. It needs [ounce-devkit](https://github.com/ouncebrew/ounce-devkit)'s libounce installed in devkitPro.
 
-Two lines in a standard overlay Makefile (as in `example/Makefile`):
+Three lines in a standard overlay Makefile (as in `example/Makefile`):
 
 ```makefile
 # At the top, in place of: include $(DEVKITPRO)/libnx/switch_rules
@@ -257,9 +255,24 @@ include ${TOPDIR}/lib/libultrahand/ultrahand_rules.mk
 
 # After ARCH, CFLAGS, CXXFLAGS, LDFLAGS and LIBS are set (just before LIBDIRS)
 include ${TOPDIR}/lib/libultrahand/ultrahand_switch2.mk
+
+# At the end, after LIBDIRS, in place of the template's "no real need to edit
+# anything past this point" part
+include ${TOPDIR}/lib/libultrahand/ultrahand_overlay.mk
 ```
 
-Then `make` builds for Switch 1, exactly as before, and `make SWITCH2=1` for Switch 2. With `SWITCH2=1`, `ultrahand_switch2.mk` swaps `ARCH` for the Switch 2's CPU flags, links libounce's specs, replaces `-lnx` with `-lounce_core -lm` (libounce without mimalloc, whose fixed costs do not fit an overlay's heap) and turns on the VI2 backend. A two-line `Makefile.switch2` (`SWITCH2 := 1`, `export SWITCH2`, `include Makefile`) lets `make -f Makefile.switch2` do the same.
+Then the overlay builds with:
+
+| Command | Result |
+|---|---|
+| `make` / `make nx` | Switch 1 overlay, laid out in `out/` as it goes on the SD card |
+| `make ounce` | Switch 2 overlay, laid out in `out/` |
+| `make ounce sdout` | also `out/` zipped as `<TARGET>-ounce.zip` (`make nx sdout`: `<TARGET>-nx.zip`; `dist` is the same) |
+| `make clean` | both consoles (`make ounce clean` / `make nx clean`: just that one) |
+
+The consoles build in their own folders (`build`, `build_switch2`) but write the same file names, so build one at a time. `SWITCH2=1` / `SWITCH2=0` pick the console as well. `ultrahand_overlay.mk` also takes `OUT_EXTRA` (files or folders copied into `out/` as they are, such as `config`) and `EXCLUDE_SOURCES` (source file names left out of the build).
+
+For Switch 2, `ultrahand_switch2.mk` swaps `ARCH` for the Switch 2's CPU flags, links libounce's specs, replaces `-lnx` with `-lounce_core -lm` (libounce without mimalloc, whose fixed costs do not fit an overlay's heap) and turns on the VI2 backend.
 
 Optional Switch 2 flags:
 

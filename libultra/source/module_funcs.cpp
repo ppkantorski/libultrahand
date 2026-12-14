@@ -24,7 +24,9 @@
 #include <cstdio>
 #include <vector>
 #include <algorithm>
-#include <memory>
+#include <cJSON.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "path_funcs.hpp"
 #include "debug_funcs.hpp"
 #include "global_vars.hpp"
@@ -52,10 +54,10 @@ namespace ult::module {
             Result  m_rc = 0;
         };
 
-        // HEN's rule (validPluginName), and room for the terminating NUL
+        // HEN's rule (validPluginName: no hidden names), and room for the terminating NUL
         bool makeName(const std::string& text, HenPluginName& out) {
             std::memset(&out, 0, sizeof(out));
-            if (text.empty() || text.size() >= sizeof(out.name) ||
+            if (text.empty() || text.size() >= sizeof(out.name) || text[0] == '.' ||
                 text.find_first_of("/\\:") != std::string::npos ||
                 text.find('\0') != std::string::npos)
                 return false;
@@ -113,28 +115,254 @@ namespace ult::module {
                    s.outcome == HenPluginOutcome_TooManyServices;
         }
 
-        std::string pluginPath(const std::string& name)  { return "sdmc:/kaihen/plugins/" + name + ".nso"; }
-        std::string offloadPath(const std::string& name) { return "sdmc:/kaihen/plugins/.offload/" + name + ".nso"; }
-        const std::string kOffloadDir = "sdmc:/kaihen/plugins/.offload/";
+        const std::string kPluginsDir = "sdmc:/kaihen/plugins/";
+        const std::string kOffloadDir = "sdmc:/kaihen/plugins/.offload/";   // (older layout)
 
-        // An offloaded plugin's file in /kaihen/plugins for as long as this lives (HEN reads it
-        // only from there), then back in .offload. Nothing for a plugin that is not offloaded.
-        class FileOnLoan {
-        public:
-            explicit FileOnLoan(const std::string& name) : m_name(name) {
-                if (!isFile(pluginPath(name)) && isFile(offloadPath(name)))
-                    m_moved = std::rename(offloadPath(name).c_str(), pluginPath(name).c_str()) == 0;
+        std::string folderPath(const std::string& name)  { return kPluginsDir + name; }
+        std::string pluginPath(const std::string& name)  { return kPluginsDir + name + "/" + name + ".nso"; }
+        std::string toolboxPath(const std::string& name) { return kPluginsDir + name + "/toolbox.json"; }
+        std::string loosePath(const std::string& name)   { return kPluginsDir + name + ".nso"; }
+        std::string offloadPath(const std::string& name) { return kOffloadDir + name + ".nso"; }
+
+        // kaiHEN's limit: a larger toolbox.json gives the defaults
+        constexpr long kMaxToolboxSize = 1024;
+
+        // The file the plugin starts from: a loose one first (kaiHEN moves it over the one in
+        // the folder), then the folder's, then an old .offload one. "" when there is none.
+        std::string executablePath(const std::string& name) {
+            if (isFile(loosePath(name)))   return loosePath(name);
+            if (isFile(pluginPath(name)))  return pluginPath(name);
+            if (isFile(offloadPath(name))) return offloadPath(name);
+            return {};
+        }
+
+        // toolbox.json as text ("" when it is missing or over kaiHEN's limit)
+        std::string readToolboxText(const std::string& name) {
+            std::string text;
+            FILE* fp = std::fopen(toolboxPath(name).c_str(), "rb");
+            if (!fp) return text;
+            if (std::fseek(fp, 0, SEEK_END) == 0) {
+                const long size = std::ftell(fp);
+                if (size > 0 && size <= kMaxToolboxSize && std::fseek(fp, 0, SEEK_SET) == 0) {
+                    text.resize(static_cast<size_t>(size));
+                    if (std::fread(text.data(), 1, text.size(), fp) != text.size())
+                        text.clear();
+                }
             }
-            ~FileOnLoan() {
-                if (m_moved && std::rename(pluginPath(m_name).c_str(), offloadPath(m_name).c_str()) != 0)
-                    log("module: " + m_name + " could not go back to .offload (it now starts at boot)");
-            }
-            FileOnLoan(const FileOnLoan&) = delete;
-            FileOnLoan& operator=(const FileOnLoan&) = delete;
-        private:
-            std::string m_name;
-            bool m_moved = false;
+            std::fclose(fp);
+            return text;
+        }
+
+        // toolbox.json read the way kaiHEN reads it (parsePluginToolbox in hen/plugin_image.hpp),
+        // so the list shows what the next boot will do. Returns false for a file kaiHEN rejects,
+        // which leaves every setting at its default.
+        struct Cursor {
+            const char* at;
+            const char* end;
         };
+
+        void skipSpace(Cursor& c) {
+            while (c.at < c.end && (*c.at == ' ' || *c.at == '\t' || *c.at == '\n' || *c.at == '\r'))
+                ++c.at;
+        }
+
+        bool take(Cursor& c, char ch) {
+            skipSpace(c);
+            if (c.at == c.end || *c.at != ch) return false;
+            ++c.at;
+            return true;
+        }
+
+        bool readString(Cursor& c, const char*& out, size_t& length) {
+            if (!take(c, '"')) return false;
+            const char* start = c.at;
+            while (c.at < c.end) {
+                const char ch = *c.at;
+                if (ch == '"') {
+                    out = start;
+                    length = static_cast<size_t>(c.at - start);
+                    ++c.at;
+                    return true;
+                }
+                if (static_cast<unsigned char>(ch) < 0x20) return false;
+                if (ch == '\\' && c.end - c.at < 2) return false;
+                c.at += ch == '\\' ? 2 : 1;
+            }
+            return false;
+        }
+
+        bool isWordChar(char ch) {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                   ch == '+' || ch == '-' || ch == '.';
+        }
+
+        bool readWord(Cursor& c, const char*& out, size_t& length) {
+            skipSpace(c);
+            const char* start = c.at;
+            while (c.at < c.end && isWordChar(*c.at)) ++c.at;
+            out = start;
+            length = static_cast<size_t>(c.at - start);
+            return length != 0;
+        }
+
+        bool skipNested(Cursor& c) {
+            u32 depth = 0;
+            while (c.at < c.end) {
+                const char ch = *c.at;
+                if (ch == '"') {
+                    const char* text;
+                    size_t length;
+                    if (!readString(c, text, length)) return false;
+                    continue;
+                }
+                ++c.at;
+                if (ch == '{' || ch == '[') {
+                    ++depth;
+                } else if (ch == '}' || ch == ']') {
+                    if (--depth == 0) return true;
+                }
+            }
+            return false;
+        }
+
+        bool sameText(const char* text, size_t length, const char* expected) {
+            return std::strlen(expected) == length && std::memcmp(text, expected, length) == 0;
+        }
+
+        void readBool(const char* word, size_t length, bool& out) {
+            if (sameText(word, length, "true"))       out = true;
+            else if (sameText(word, length, "false")) out = false;
+        }
+
+        // A whole number, clamped to s32; anything else (1.5, 1e2) is ignored
+        void readInteger(const char* word, size_t length, s32& out) {
+            const bool negative = length && word[0] == '-';
+            size_t i = negative ? 1 : 0;
+            if (i == length) return;
+            s64 value = 0;
+            for (; i < length; ++i) {
+                if (word[i] < '0' || word[i] > '9') return;
+                if (value <= 0x7FFFFFFF) value = value * 10 + (word[i] - '0');
+            }
+            if (value > 0x7FFFFFFF) value = 0x7FFFFFFF;
+            out = static_cast<s32>(negative ? -value : value);
+        }
+
+        bool parseToolbox(const std::string& text, Settings& out) {
+            out = {};
+            if (text.empty()) return false;
+            Settings read;
+            Cursor c = {text.data(), text.data() + text.size()};
+            // A UTF-8 byte order mark, which kaiHEN skips as well
+            if (text.size() >= 3 && std::memcmp(c.at, "\xEF\xBB\xBF", 3) == 0) c.at += 3;
+            if (!take(c, '{')) return false;
+            if (!take(c, '}')) {
+                for (;;) {
+                    const char* key;
+                    size_t keyLength;
+                    if (!readString(c, key, keyLength) || !take(c, ':')) return false;
+                    skipSpace(c);
+                    if (c.at == c.end) return false;
+                    if (*c.at == '"') {
+                        const char* value;
+                        size_t length;
+                        if (!readString(c, value, length)) return false;
+                    } else if (*c.at == '{' || *c.at == '[') {
+                        if (!skipNested(c)) return false;
+                    } else {
+                        const char* word;
+                        size_t length;
+                        if (!readWord(c, word, length)) return false;
+                        if (sameText(key, keyLength, "auto_start"))
+                            readBool(word, length, read.autoStart);
+                        else if (sameText(key, keyLength, "requires_reboot"))
+                            readBool(word, length, read.requiresReboot);
+                        else if (sameText(key, keyLength, "load_priority"))
+                            readInteger(word, length, read.loadPriority);
+                    }
+                    if (take(c, '}')) break;
+                    if (!take(c, ',')) return false;
+                }
+            }
+            skipSpace(c);
+            if (c.at != c.end) return false;
+            out = read;
+            return true;
+        }
+
+        // Writes toolbox.json with the new auto_start. The other keys of a file kaiHEN accepts
+        // are kept; a file kaiHEN rejects counted for nothing, so it is replaced.
+        bool writeAutoStart(const std::string& name, bool autoStart) {
+            const std::string current = readToolboxText(name);
+            Settings kept;
+            const bool valid = parseToolbox(current, kept);
+
+            cJSON* root = nullptr;
+            if (valid) {
+                // std::string's text ends in a NUL, which cJSON counts in the length
+                const char* begin = current.c_str();
+                if (current.size() >= 3 && std::memcmp(begin, "\xEF\xBB\xBF", 3) == 0) begin += 3;
+                root = cJSON_ParseWithLengthOpts(begin, current.size() - (begin - current.c_str()) + 1,
+                                                 nullptr, true);
+                if (root && !cJSON_IsObject(root)) {
+                    cJSON_Delete(root);
+                    root = nullptr;
+                }
+            }
+            if (!root) {
+                // Not one cJSON can rebuild: the keys kaiHEN reads, as it read them
+                root = cJSON_CreateObject();
+                if (!root) return false;
+                if (valid && kept.requiresReboot)
+                    cJSON_AddBoolToObject(root, "requires_reboot", true);
+                if (valid && kept.loadPriority != Settings{}.loadPriority)
+                    cJSON_AddNumberToObject(root, "load_priority", kept.loadPriority);
+            }
+            // Every copy of the key goes (kaiHEN takes the last one)
+            while (cJSON_GetObjectItemCaseSensitive(root, "auto_start"))
+                cJSON_DeleteItemFromObjectCaseSensitive(root, "auto_start");
+            cJSON_AddBoolToObject(root, "auto_start", autoStart);
+            char* text = cJSON_Print(root);
+            cJSON_Delete(root);
+            if (!text) return false;
+            bool ok = false;
+            if (FILE* fp = std::fopen(toolboxPath(name).c_str(), "wb")) {
+                const size_t length = std::strlen(text);
+                ok = std::fwrite(text, 1, length, fp) == length;
+                ok = (std::fclose(fp) == 0) && ok;
+            }
+            cJSON_free(text);
+            if (!ok) log("module: " + toolboxPath(name) + " could not be written");
+            return ok;
+        }
+
+        // Moves from to the plugin's file, making its folder, over a file already there
+        bool moveInto(const std::string& name, const std::string& from) {
+            const std::string folder = folderPath(name);
+            if (!isDirectory(folder)) {
+                if (isFileOrDirectory(folder)) {
+                    log("module: " + folder + " is a file, " + name + " not moved");
+                    return false;
+                }
+                if (mkdir(folder.c_str(), 0777) != 0 && !isDirectory(folder))
+                    return false;
+            }
+            const std::string to = pluginPath(name);
+            if (isFile(to) && std::remove(to.c_str()) != 0)
+                return false;
+            if (std::rename(from.c_str(), to.c_str()) != 0) {
+                log("module: " + from + " could not be moved to " + to);
+                return false;
+            }
+            return true;
+        }
+
+        // A static module is never started or stopped while the console runs
+        bool refusedAsStatic(const std::string& text) {
+            if (!settings(text).requiresReboot) return false;
+            log("module: " + text + " is a static module (requires_reboot), not started or stopped");
+            return true;
+        }
 
         // Stop / Restart, then the forced one if the plugin still ran after HEN's 5 seconds
         bool stopOrRestart(const std::string& text, bool force, bool restart) {
@@ -144,10 +372,10 @@ namespace ult::module {
                 log("module: " + text + " is Ultrahand's own process, not stopped");
                 return false;
             }
+            if (refusedAsStatic(text)) return false;
             Hen hen;
             if (!hen.ok()) return false;
-            std::unique_ptr<FileOnLoan> loan;   // (a restart starts it from its file)
-            if (restart) loan = std::make_unique<FileOnLoan>(text);
+            if (restart) moveIntoFolder(text);   // (a restart starts it from its folder)
             const HenPluginAction gentle = restart ? HenPluginAction_Restart : HenPluginAction_Stop;
             const HenPluginAction forced = restart ? HenPluginAction_ForceRestart : HenPluginAction_ForceStop;
             HenPluginActionStatus status = {};
@@ -181,31 +409,68 @@ namespace ult::module {
 
     bool exists(const std::string& text) {
         HenPluginName name;
-        return makeName(text, name) && (isFile(pluginPath(text)) || isFile(offloadPath(text)));
+        return makeName(text, name) && !executablePath(text).empty();
     }
 
-    bool isOffloaded(const std::string& text) {
+    Settings settings(const std::string& text) {
+        Settings out;
         HenPluginName name;
-        return makeName(text, name) && !isFile(pluginPath(text)) && isFile(offloadPath(text));
+        if (!makeName(text, name)) return out;
+        Settings read;
+        if (parseToolbox(readToolboxText(text), read))
+            out = read;
+        // Only in an old .offload: auto start off, as that layout meant
+        if (!isFile(loosePath(text)) && !isFile(pluginPath(text)) && isFile(offloadPath(text)))
+            out.autoStart = false;
+        return out;
+    }
+
+    bool autoStarts(const std::string& text) {
+        return exists(text) && settings(text).autoStart;
+    }
+
+    bool requiresReboot(const std::string& text) {
+        return settings(text).requiresReboot;
+    }
+
+    bool startsBefore(const std::string& a, const Settings& as, const std::string& b, const Settings& bs) {
+        if (as.loadPriority != bs.loadPriority) return as.loadPriority < bs.loadPriority;
+        // kaiHEN's comparePluginNames: only A-Z fold to lower case
+        const auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c; };
+        const size_t n = std::min(a.size(), b.size());
+        for (size_t i = 0; i < n; ++i) {
+            const int ca = lower(static_cast<unsigned char>(a[i]));
+            const int cb = lower(static_cast<unsigned char>(b[i]));
+            if (ca != cb) return ca < cb;
+        }
+        return a.size() < b.size();
+    }
+
+    bool moveIntoFolder(const std::string& text) {
+        HenPluginName name;
+        if (!makeName(text, name)) return false;
+        if (isFile(loosePath(text)))
+            return moveInto(text, loosePath(text));
+        if (!isFile(pluginPath(text)) && isFile(offloadPath(text))) {
+            if (!moveInto(text, offloadPath(text))) return false;
+            // It was kept out of the boot: so it stays
+            if (!isSelf(text)) writeAutoStart(text, false);
+            rmdir(kOffloadDir.c_str());   // (only when it is empty now)
+            return true;
+        }
+        return isFile(pluginPath(text));
     }
 
     bool setAutoStart(const std::string& text, bool autoStart) {
         HenPluginName name;
         if (!makeName(text, name)) return false;
         if (!autoStart && isSelf(text)) {
-            log("module: " + text + " is the overlay loader, kept in /kaihen/plugins");
+            log("module: " + text + " is the overlay loader, always started at boot");
             return false;
         }
-        const std::string from = autoStart ? offloadPath(text) : pluginPath(text);
-        const std::string to   = autoStart ? pluginPath(text) : offloadPath(text);
-        if (isFile(to) && !isFile(from)) return true;   // already there
-        if (!isFile(from) || isFile(to)) return false;  // (none, or one in each: left as they are)
-        if (!autoStart) createDirectory(kOffloadDir);
-        if (std::rename(from.c_str(), to.c_str()) != 0) {
-            log("module: " + text + " could not be moved to " + to);
-            return false;
-        }
-        return true;
+        if (!moveIntoFolder(text)) return false;
+        if (settings(text).autoStart == autoStart) return true;
+        return writeAutoStart(text, autoStart);
     }
 
     bool isActive(const std::string& text) {
@@ -218,12 +483,27 @@ namespace ult::module {
         return process.state == HenPluginState_Running || process.state == HenPluginState_Unknown;
     }
 
+    std::vector<bool> activeStates(const std::vector<std::string>& texts) {
+        std::vector<bool> out(texts.size(), false);
+        Hen hen;
+        if (!hen.ok()) return out;
+        for (size_t i = 0; i < texts.size(); ++i) {
+            HenPluginName name;
+            if (!makeName(texts[i], name)) continue;
+            HenPluginProcess process = {};
+            if (R_FAILED(henGetPluginProcess(hen.get(), &name, &process))) continue;
+            out[i] = process.state == HenPluginState_Running || process.state == HenPluginState_Unknown;
+        }
+        return out;
+    }
+
     bool start(const std::string& text) {
         HenPluginName name;
         if (!makeName(text, name)) return false;
+        if (refusedAsStatic(text)) return false;
         Hen hen;
         if (!hen.ok()) return false;
-        FileOnLoan loan(text);   // (an offloaded plugin: HEN reads its file from /kaihen/plugins)
+        moveIntoFolder(text);   // (an older layout: HEN starts it from its folder)
         HenPluginActionStatus status = {};
         const Result rc = runAction(hen, name, HenPluginAction_Start, &status);
         if (R_FAILED(rc) || !started(status)) {
@@ -246,7 +526,8 @@ namespace ult::module {
 
     namespace {
         // LZ4 block format (how elf2nso packs a segment). False on anything malformed.
-        bool lz4Decompress(const u8* src, size_t srcSize, u8* dst, size_t dstSize) {
+        // prefix: only the first dstSize bytes are wanted (src may be the start of the block)
+        bool lz4Decompress(const u8* src, size_t srcSize, u8* dst, size_t dstSize, bool prefix = false) {
             size_t ip = 0, op = 0;
             const auto length = [&](size_t& n) {
                 u8 b;
@@ -261,10 +542,12 @@ namespace ult::module {
                 const u8 token = src[ip++];
                 size_t lit = token >> 4;
                 if (lit == 15 && !length(lit)) return false;
+                if (prefix && lit > dstSize - op) lit = dstSize - op;   // (enough: the rest unread)
                 if (lit > srcSize - ip || lit > dstSize - op) return false;
                 std::memcpy(dst + op, src + ip, lit);
                 ip += lit;
                 op += lit;
+                if (prefix && op == dstSize) return true;
                 if (ip >= srcSize) break;   // the last sequence has literals only
                 if (srcSize - ip < 2) return false;
                 const size_t offset = src[ip] | (static_cast<size_t>(src[ip + 1]) << 8);
@@ -273,9 +556,11 @@ namespace ult::module {
                 size_t len = token & 15;
                 if (len == 15 && !length(len)) return false;
                 len += 4;
+                if (prefix && len > dstSize - op) len = dstSize - op;
                 if (len > dstSize - op) return false;
                 for (size_t i = 0; i < len; ++i, ++op)   // (may overlap: byte by byte)
                     dst[op] = dst[op - offset];
+                if (prefix && op == dstSize) return true;
             }
             return op == dstSize;
         }
@@ -285,8 +570,9 @@ namespace ult::module {
                    c == '.' || c == '+' || c == '-' || c == '_';
         }
 
-        // The NSO's read-only segment, unpacked (empty on any failure)
-        std::vector<u8> readOnlySegment(const std::string& path) {
+        // The NSO's read-only segment, unpacked (empty on any failure). prefix: only its first
+        // prefix bytes (fewer when it is shorter), reading only as much of the file as they need.
+        std::vector<u8> readOnlySegment(const std::string& path, u32 prefix = 0) {
             std::vector<u8> ro;
             FILE* fp = std::fopen(path.c_str(), "rb");
             if (!fp) return ro;
@@ -308,16 +594,21 @@ namespace ult::module {
                 constexpr u32 kMaxSegment = 4u << 20;
                 if (!roSize || roSize > kMaxSegment || !roFileSize || roFileSize > kMaxSegment) break;
                 if (!packed && roFileSize != roSize) break;
-                std::vector<u8> stored(roFileSize);
+                // A prefix: at most LZ4's worst case for that many bytes (n + n/255 + 16)
+                const bool part   = prefix != 0 && prefix < roSize;
+                const u32  outLen = part ? prefix : roSize;
+                const u32  inLen  = part ? std::min<u32>(roFileSize, packed ? prefix + prefix / 255 + 16 : prefix)
+                                         : roFileSize;
+                std::vector<u8> stored(inLen);
                 if (std::fseek(fp, roFileOff, SEEK_SET) != 0 ||
-                    std::fread(stored.data(), 1, roFileSize, fp) != roFileSize)
+                    std::fread(stored.data(), 1, inLen, fp) != inLen)
                     break;
                 if (!packed) {
                     ro = std::move(stored);
                     break;
                 }
-                ro.resize(roSize);
-                if (!lz4Decompress(stored.data(), stored.size(), ro.data(), ro.size()))
+                ro.resize(outLen);
+                if (!lz4Decompress(stored.data(), stored.size(), ro.data(), ro.size(), part))
                     ro.clear();
             } while (false);
             std::fclose(fp);
@@ -328,21 +619,29 @@ namespace ult::module {
     std::string version(const std::string& text, const std::string& lineName) {
         HenPluginName name;
         if (!makeName(text, name)) return {};
-        const std::vector<u8> ro = readOnlySegment(isFile(pluginPath(text)) ? pluginPath(text) : offloadPath(text));
-        if (ro.empty()) return {};
+        const std::string path = executablePath(text);
+        if (path.empty()) return {};
 
         // The header's version field: "NXVR", its length and text, 4-aligned in the first 512
-        // bytes (after the name, which the linker may write ahead of the plugin's own)
-        const size_t headEnd = std::min<size_t>(ro.size(), 512);
-        for (size_t off = 0; off + 8 <= headEnd; off += 4) {
-            if (std::memcmp(ro.data() + off, "NXVR", 4) != 0) continue;
-            u32 length = 0;
-            std::memcpy(&length, ro.data() + off + 4, 4);
-            if (length == 0 || length > 32 || off + 8 + length > ro.size()) continue;
-            const u8* v = ro.data() + off + 8;
-            if (std::all_of(v, v + length, isVersionChar))
-                return std::string(reinterpret_cast<const char*>(v), length);
+        // bytes (after the name, which the linker may write ahead of the plugin's own). Only
+        // those bytes are read (and the 40 a version there may run past them).
+        {
+            const std::vector<u8> head = readOnlySegment(path, 512 + 40);
+            const size_t headEnd = std::min<size_t>(head.size(), 512);
+            for (size_t off = 0; off + 8 <= headEnd; off += 4) {
+                if (std::memcmp(head.data() + off, "NXVR", 4) != 0) continue;
+                u32 length = 0;
+                std::memcpy(&length, head.data() + off + 4, 4);
+                if (length == 0 || length > 32 || off + 8 + length > head.size()) continue;
+                const u8* v = head.data() + off + 8;
+                if (std::all_of(v, v + length, isVersionChar))
+                    return std::string(reinterpret_cast<const char*>(v), length);
+            }
         }
+
+        // No header field: the whole segment, for the line
+        const std::vector<u8> ro = readOnlySegment(path);
+        if (ro.empty()) return {};
 
         // Else "<lineName> v<version>" (or "<lineName> <version>") anywhere in the segment
         const std::string needle = (lineName.empty() ? text : lineName) + " ";

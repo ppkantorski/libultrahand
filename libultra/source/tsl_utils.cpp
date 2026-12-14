@@ -970,6 +970,7 @@ namespace ult {
     std::string LABEL_COLORS;
     std::string SWITCH_2_STYLE;
     std::string HIDPI;
+    std::string ON_LOCK_SCREEN;
     std::string UNIFORM_LOGO;
     std::string TEXT_BORDER;
     std::string LIGHT;
@@ -1112,6 +1113,7 @@ namespace ult {
 
     std::string INCOMPATIBLE_WARNING;
     std::string SWITCH2_INCOMPATIBLE;
+    std::string SWITCH1_INCOMPATIBLE;
     std::string OVERLAY_DOES_NOT_EXIST;
     std::string SYSTEM_RAM;
     std::string FREE;

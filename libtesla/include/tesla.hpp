@@ -4727,6 +4727,17 @@ namespace tsl {
                 i1 = i0 + 1 < m ? i0 + 1 : i0;
                 f8 = static_cast<u32>((c - static_cast<float>(i0)) * 256.0f + 0.5f);
             }
+            // The column taps of a row resampled from m to n pixels, worked out once per draw (they
+            // are the same for every row): false when n is past the table, and the caller then
+            // takes them pixel by pixel.
+            static constexpr s32 kHidpiTapMax = 2048;
+            static inline s32 s_tapX0[kHidpiTapMax], s_tapX1[kHidpiTapMax];
+            static inline u32 s_tapFx[kHidpiTapMax];
+            static bool hidpiTapsX(s32 n, s32 m) {
+                if (n > kHidpiTapMax) return false;
+                for (s32 c = 0; c < n; ++c) hidpiTap(c, n, m, s_tapX0[c], s_tapX1[c], s_tapFx[c]);
+                return true;
+            }
             // Four RGBA samples (any bits per channel, given as 0..max) mixed bilinearly,
             // premultiplied, back to straight: out[4], each 0..max
             static void hidpiMix(const u32 a[4], const u32 b[4], const u32 c[4], const u32 d[4],
@@ -4738,9 +4749,12 @@ namespace tsl {
                 const u64 pa = a[3], pb = b[3], pc = c[3], pd = d[3];
                 for (u32 k = 0; k < 3; ++k) {
                     const u64 v = a[k] * pa * wa + b[k] * pb * wb + c[k] * pc * wc + d[k] * pd * wd;   // x alpha x 65536
-                    const u64 den = static_cast<u64>(al) << 16;
-                    u64 r = (v + den / 2) / den;
-                    out[k] = static_cast<u32>(r > maxv ? maxv : r);
+                    // round(v / (al << 16)) = floor((v + al << 15) / (al << 16)), taken as the
+                    // 16-bit shift and then a 32-bit divide by al (floor of a floor): the same result
+                    // as the 64-bit divide, which is several times slower
+                    const u32 t = static_cast<u32>((v + (static_cast<u64>(al) << 15)) >> 16);
+                    const u32 r = t / al;
+                    out[k] = r > maxv ? maxv : r;
                 }
             }
             // Resamples a w x h bitmap (RGBA8888, or drawBitmapRGBA4444's 4444 bytes) to W x H, bilinear
@@ -4844,6 +4858,7 @@ namespace tsl {
                 }
                 u8* row = rowBuffer(static_cast<size_t>(W) * 4u);   // not kept: row by row
                 if (!row) return;
+                const bool taps = hidpiTapsX(W, sw);
                 for (s32 r = 0; r < H; ++r) {
                     s32 y0, y1; u32 fy;
                     hidpiTap(r, H, sh, y0, y1, fy);
@@ -4851,7 +4866,8 @@ namespace tsl {
                     const u8* rb = bmp + static_cast<size_t>(y1) * sw * 4u;
                     for (s32 c = 0; c < W; ++c) {
                         s32 x0, x1; u32 fx;
-                        hidpiTap(c, W, sw, x0, x1, fx);
+                        if (taps) { x0 = s_tapX0[c]; x1 = s_tapX1[c]; fx = s_tapFx[c]; }
+                        else hidpiTap(c, W, sw, x0, x1, fx);
                         const u8 *pa = ra + x0 * 4, *pb = ra + x1 * 4, *pc = rb + x0 * 4, *pd = rb + x1 * 4;
                         const u32 A[4] = {pa[0], pa[1], pa[2], pa[3]}, B[4] = {pb[0], pb[1], pb[2], pb[3]};
                         const u32 C[4] = {pc[0], pc[1], pc[2], pc[3]}, D[4] = {pd[0], pd[1], pd[2], pd[3]};
@@ -4883,6 +4899,7 @@ namespace tsl {
                 u8* row = img ? nullptr : rowBuffer(static_cast<size_t>(W) * 2u);
                 if (!img && !row) return;
                 auto unpack = [](const u8* p, u32 v[4]) { v[0] = p[0] >> 4; v[1] = p[0] & 15u; v[2] = p[1] >> 4; v[3] = p[1] & 15u; };
+                const bool taps = !img && hidpiTapsX(W, w);
                 for (s32 r = 0; r < H; ++r) {
                     const s32 py = Y + r;
                     if (py < 0) continue;
@@ -4897,7 +4914,8 @@ namespace tsl {
                         const u8* rb = data + static_cast<size_t>(y1) * w * 2u;
                         for (s32 c = c0; c < c1; ++c) {
                             s32 x0, x1; u32 fx;
-                            hidpiTap(c, W, w, x0, x1, fx);
+                            if (taps) { x0 = s_tapX0[c]; x1 = s_tapX1[c]; fx = s_tapFx[c]; }
+                            else hidpiTap(c, W, w, x0, x1, fx);
                             u32 A[4], B[4], C[4], D[4], o[4];
                             unpack(ra + x0 * 2, A); unpack(ra + x1 * 2, B); unpack(rb + x0 * 2, C); unpack(rb + x1 * 2, D);
                             hidpiMix(A, B, C, D, fx, fy, 15u, o);
@@ -4989,7 +5007,7 @@ namespace tsl {
                 const u8 bg_g,
                 const u8 bg_b,
                 const u8 bg_a,
-                const ult::WallAdj* const adj = nullptr)   // live preview of the colour sliders (6 / 8 MB)
+                const u16* const adjLut = nullptr)   // live preview of the colour sliders (6 / 8 MB): ult::wallAdjLut4444
             {
                 static constexpr u32 kGW = kW / 8u; // 56 groups (84 for HiDPI rows)
             
@@ -5010,13 +5028,14 @@ namespace tsl {
                 const uint8x16_t q_mask4 = vdupq_n_u8(0x0Fu), q_alpha_lim = vdupq_n_u8(globalAlphaLimit);
                 const uint8x16_t q_bg_a4 = vdupq_n_u8(static_cast<u8>(bg_a << 4));
                 const auto do_pair = [&](const u32 base, const u8* rs, const u32 g) {
-                    uint8x16x2_t raw = vld2q_u8(rs + (g << 4u));
-                    if (adj) {                               // the adjusted colour, as baking it would give
-                        uint8x8_t rg0 = vget_low_u8(raw.val[0]),  ba0 = vget_low_u8(raw.val[1]);
-                        uint8x8_t rg1 = vget_high_u8(raw.val[0]), ba1 = vget_high_u8(raw.val[1]);
-                        ult::wallAdj4444(*adj, rg0, ba0);
-                        ult::wallAdj4444(*adj, rg1, ba1);
-                        raw.val[0] = vcombine_u8(rg0, rg1); raw.val[1] = vcombine_u8(ba0, ba1);
+                    uint8x16x2_t raw;
+                    if (adjLut) {                            // the adjusted colour, as baking it would give
+                        alignas(16) u16 px[16];
+                        const u16* const in = reinterpret_cast<const u16*>(rs + (g << 4u));
+                        for (u32 k = 0u; k < 16u; ++k) px[k] = ult::wallLut4444(adjLut, in[k]);
+                        raw = vld2q_u8(reinterpret_cast<const u8*>(px));
+                    } else {
+                        raw = vld2q_u8(rs + (g << 4u));
                     }
             
                     if constexpr (kDark) {
@@ -5217,17 +5236,74 @@ namespace tsl {
                                ? wallBgA
                                : globalAlphaLimit);
             
-                    const u8* const src_base = ult::wallpaperData.data();
+                    const u8* src_base = ult::wallpaperData.data();
 
                     // Colour sliders in live preview (6 / 8 MB): the buffer holds the plain
-                    // 4-bit wallpaper and the current values are applied as it is drawn.
-                    ult::WallAdj wa{};
+                    // 4-bit wallpaper and the current values are applied as it is drawn, through
+                    // a 4096-entry table (ult::wallAdjLut4444) built again only when a value
+                    // changes. Running the adjustment stages on every pixel of every frame kept
+                    // every render thread busy at 60 fps (672x1080 on a HiDPI frame).
+                    const u16* adj = nullptr;
                     if (ult::wallpaperAdjustLive.load(std::memory_order_acquire)) {
+                        alignas(16) static u16 s_adjLut[ult::kWallLut4444Size];
+                        static s8   s_adjKey[ult::WA_COUNT];
+                        static bool s_adjValid = false, s_adjOn = false;
                         s8 v[ult::WA_COUNT];
                         for (u32 i = 0; i < ult::WA_COUNT; ++i) v[i] = ult::wallpaperAdjust[i].load(std::memory_order_relaxed);
-                        ult::wallAdjSetup(wa, v);
+                        if (!s_adjValid || std::memcmp(v, s_adjKey, sizeof(v)) != 0) {
+                            ult::WallAdj wa{};
+                            ult::wallAdjSetup(wa, v);
+                            s_adjOn = wa.on;
+                            if (wa.on) ult::wallAdjLut4444(wa, s_adjLut);
+                            std::memcpy(s_adjKey, v, sizeof(v));
+                            s_adjValid = true;
+                        }
+                        if (s_adjOn) adj = s_adjLut;
                     }
-                    const ult::WallAdj* const adj = wa.on ? &wa : nullptr;
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    // Switch 2 (one core for the whole overlay): the adjusted wallpaper is kept, so a
+                    // frame costs what it does outside the live preview. It is made again only when
+                    // a slider moves or the picture changes (an animated wallpaper's new frame bumps
+                    // ult::wallpaperGeneration; anim::frame runs on this thread before the draw), and
+                    // freed when the preview ends. No room for it: the table per frame, as above.
+                    {
+                        static u16*   s_adjPic = nullptr;
+                        static size_t s_adjPicBytes = 0;
+                        static u32    s_adjPicGen = 0;
+                        static s8     s_adjPicKey[ult::WA_COUNT];
+                        static bool   s_adjPicValid = false;
+                        static size_t s_adjPicNoRoom = 0;   // size that found no room (not tried again this preview)
+                        if (adj && s_adjPicBytes != wallBytes && s_adjPicNoRoom != wallBytes) {
+                            std::free(s_adjPic);
+                            s_adjPic = nullptr; s_adjPicBytes = 0; s_adjPicValid = false;
+                            constexpr u64 kKeepFree = 2ull * 1024u * 1024u;
+                            if (ult::ounceFreeHeapBytes() >= wallBytes + kKeepFree) {
+                                s_adjPic = static_cast<u16*>(std::aligned_alloc(0x40, (wallBytes + 0x3Fu) & ~size_t(0x3F)));
+                                if (s_adjPic) s_adjPicBytes = wallBytes;
+                            }
+                            if (!s_adjPic) s_adjPicNoRoom = wallBytes;
+                        }
+                        if (adj && s_adjPic) {
+                            s8 v[ult::WA_COUNT];
+                            for (u32 i = 0; i < ult::WA_COUNT; ++i) v[i] = ult::wallpaperAdjust[i].load(std::memory_order_relaxed);
+                            const u32 gen = ult::wallpaperGeneration.load(std::memory_order_acquire);
+                            if (!s_adjPicValid || gen != s_adjPicGen || std::memcmp(v, s_adjPicKey, sizeof(v)) != 0) {
+                                const u16* const in = reinterpret_cast<const u16*>(src_base);
+                                const size_t n = wallBytes / 2u;
+                                for (size_t i = 0; i < n; ++i) s_adjPic[i] = ult::wallLut4444(adj, in[i]);
+                                s_adjPicGen = gen;
+                                std::memcpy(s_adjPicKey, v, sizeof(v));
+                                s_adjPicValid = true;
+                            }
+                            src_base = reinterpret_cast<const u8*>(s_adjPic);
+                            adj = nullptr;                  // already applied
+                        } else if (!adj) {                  // preview over (or nothing to apply): give it back
+                            std::free(s_adjPic);
+                            s_adjPic = nullptr; s_adjPicBytes = 0; s_adjPicValid = false;
+                            s_adjPicNoRoom = 0;
+                        }
+                    }
+                #endif
             
                 #if TSL_HIDPI
                     // HiDPI: the 448x720 wallpaper is upscaled 1.5x to 672x1080 with a linear filter.
@@ -5269,6 +5345,7 @@ namespace tsl {
                         static constexpr u32 kParts = 4u;
                         alignas(16) static u16 s_wide[kParts][4][PW];   // widened source rows
                         alignas(16) static u16 s_row[kParts][PW];       // output row
+                        alignas(16) static u16 s_adjSrc[kParts][kW];    // live preview: a source row through the table
                         const u32 chunkRows = (PH + ult::numThreads - 1u) / ult::numThreads;
                         dispatchRowChunks(PH, [=](u32 r0, u32 r1) {
                             const u32 part = std::min(r0 / chunkRows, kParts - 1u);
@@ -5281,7 +5358,12 @@ namespace tsl {
                                 u16* const out = wide[slot];
                                 if (tag[slot] == sy) return out;
                                 tag[slot] = sy;
-                                const u16* const in = reinterpret_cast<const u16*>(src_base) + static_cast<u32>(sy) * kW;
+                                const u16* in = reinterpret_cast<const u16*>(src_base) + static_cast<u32>(sy) * kW;
+                                if (adj) {                      // adjusted before the upscale, as a baked picture is
+                                    u16* const a = s_adjSrc[part];
+                                    for (u32 x = 0u; x < kW; ++x) a[x] = ult::wallLut4444(adj, in[x]);
+                                    in = a;
+                                }
                                 // 16 source pixels in, 24 out: a = even pixels, b = odd pixels,
                                 // l / r = the left / right neighbours of each pair (edges clamped)
                                 uint16x8_t prevB = vdupq_n_u16(in[0]);
@@ -5316,7 +5398,7 @@ namespace tsl {
                                         vst1q_u16(row + x, Mix4444::q(vld1q_u16(a + x), vld1q_u16(b + x)));
                                 }
                                 drawWallpaperRows<true, PW>(0u, 1u, framebuffer, reinterpret_cast<const u8*>(row),
-                                                            s_pY + Y, s_pX, globalAlphaLimit, 0u, 0u, 0u, bg_a, adj);
+                                                            s_pY + Y, s_pX, globalAlphaLimit, 0u, 0u, 0u, bg_a, nullptr);
                             }
                         });
                     } else
@@ -8999,11 +9081,12 @@ namespace tsl {
 
             #if defined(ULTRAHAND_OUNCE_BACKEND) && !defined(ULTRAHAND_NO_HIDPI)
                 if (!this->m_initialized) {
-                    // The "hidpi" setting, and enough free memory for the larger frame and the
-                    // backend's copies of it (kHidpiMinFree: checked here, before they are taken)
+                    // The "hidpi" setting (on unless set to false), and enough free memory for the
+                    // larger frame and the backend's copies of it (kHidpiMinFree: checked here,
+                    // before they are taken)
                     constexpr u64 kHidpiMinFree = 10ull * 1024 * 1024;
                     const bool wanted = ult::parseValueFromIniSection(ult::ULTRAHAND_CONFIG_INI_PATH,
-                                            ult::ULTRAHAND_PROJECT_NAME, "hidpi") == ult::TRUE_STR;
+                                            ult::ULTRAHAND_PROJECT_NAME, "hidpi") != ult::FALSE_STR;
                     const u64 freeNow = ult::ounceFreeHeapBytes();
                     s_hidpi = wanted && freeNow >= kHidpiMinFree &&
                               ult::DefaultFramebufferWidth == 448 && ult::DefaultFramebufferHeight == 720;
@@ -21053,9 +21136,12 @@ namespace tsl {
             tsl::hlp::loadEntryKeyCombos();   // the overlays' and packages' launch combos (overlays.ini, packages.ini)
             u64 prevButtons = 0;
             const u64 startNs = ult::nowNs();   // (launch combos wait 150 ms after the start, as on Switch 1)
-            // Notifications, as the Switch 1 poller: their files, and the MINUS button
-            const u64 notifWatchTick = armGetSystemTick();
-            const time_t notifWatchTime = time(nullptr);
+            // Notifications, as the Switch 1 poller: their files, and the MINUS button. On the
+            // lock screen with On Lock Screen off they wait in their folder, and the watch starts
+            // again as it is passed: those that waited past their grace there ("live") are dropped.
+            u64 notifWatchTick = armGetSystemTick();
+            time_t notifWatchTime = time(nullptr);
+            bool notifPaused = false;
             u64 lastNotifCheck = 0;
             u64 minusHoldStartTick = 0;
             bool minusHoldArmed = false;
@@ -21109,7 +21195,16 @@ namespace tsl {
                 } else {
                     ult::internalTouchReleased.store(true, std::memory_order_release);
                 }
-                pollNotificationFiles(nowTick, lastNotifCheck, notifWatchTick, notifWatchTime);
+                if (uhBackendLockScreenUp()) {
+                    notifPaused = true;
+                } else {
+                    if (notifPaused) {
+                        notifPaused = false;
+                        notifWatchTick = armGetSystemTick();
+                        notifWatchTime = time(nullptr);
+                    }
+                    pollNotificationFiles(nowTick, lastNotifCheck, notifWatchTick, notifWatchTime);
+                }
                 // MINUS (dismiss / hold to toggle notifications) before the keys reach the overlay,
                 // which then does not see a MINUS that acted here
                 {
@@ -21126,7 +21221,14 @@ namespace tsl {
                 if (bi.home_pressed)
                     writeHomeEventFlag();
                 if (bi.hide_pressed) {
-                    if (shData->overlayOpen && !disableHiding) {
+                    // Status Monitor's modes are not hidden by HOME, power or the lock screen, as
+                    // the Switch 1 poller leaves them: hidden, the next combo would open the menu
+                    // in place of closing the mode. The backend keeps them off the screen meanwhile.
+                    if (shData->overlayOpen && !disableHiding
+                    #if IS_STATUS_MONITOR_DIRECTIVE
+                        && !isValidOverlayMode()
+                    #endif
+                        ) {
                         tsl::Overlay::get()->hide();
                         shData->overlayOpen = false;
                     } else if (bi.home_pressed && disableHiding) {
@@ -22666,9 +22768,18 @@ namespace tsl {
                     exitLaunching(); break;
                 }
                 
-                // Wait for events only if no active notification
+                // Wait for events only if no active notification. With one active on the first
+                // pass, look without waiting: the overlay opens only if the open event is set (a
+                // launch that should show it). A relaunch to stay hidden, e.g. the return to
+                // ovlmenu after an exit waited on a notification, can start with the next
+                // notification already up, and must keep it hidden.
+                bool openPending = false;
                 if (!(notification && notification->isActive())) {
                     svcWaitSynchronization(&index, handles, 2, UINT64_MAX);
+                } else if (firstLoop) {
+                    s32 pending = -1;
+                    if (R_SUCCEEDED(svcWaitSynchronization(&pending, handles, 2, 0)))
+                        openPending = (pending == 0);
                 }
             #if USING_LIVE_LOGGING_DIRECTIVE
                 if (firstWait) { firstWait = false; STARTUP_MARK("wait for open event"); }
@@ -22676,7 +22787,7 @@ namespace tsl {
                 eventClear(&notificationEvent);
                 eventClear(&shData.comboEvent);
                 
-                if ((notification && notification->isActive() && !firstLoop) || index == 1) {
+                if ((notification && notification->isActive() && !(firstLoop && openPending)) || index == 1) {
                     comboBreakout = false;
                     
                     while (shData.running.load(std::memory_order_acquire)) {

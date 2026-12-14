@@ -33,6 +33,7 @@
  *     ounce_alpha_gamma     = 2.1 (1 = off)        (the frame background's alpha, see g_alphaGamma)
  *     ounce_chat_hold_ms    = 500 (0 = off)        (holding C opens / closes as the combo, see kChatLifoOffset)
  *     ounce_hid_probe       = 0 (1 = on)           (logs HID shared memory changes, see HidProbe)
+ *     on_lock_screen        = false | true         (Feature Settings' On Lock Screen, see lockScreenUp)
  *   Log: sdmc:/kaihen/vi2.log, kept across restarts (up to 64 KB).
  *
  *   For the latest updates and contributions, visit the project's GitHub repository.
@@ -1410,6 +1411,7 @@ namespace {
     bool g_squareSetting = true;     // config.ini ounce_handheld_square (default 1; 0 = off, see hostStart)
     u32  g_chatHoldMs = 500;         // config.ini ounce_chat_hold_ms (default 500; 0 = off, see kChatLifoOffset)
     bool g_hidProbe = false;         // config.ini ounce_hid_probe (default 0, see HidProbe)
+    bool g_onLockScreen = false;     // config.ini on_lock_screen (default false, see lockScreenUp)
     bool g_hiRes = false;            // 1080p chosen at start (else 720p, for good)
 
     // The image for a rotation: 1080x1080 handheld (the panel's own 1080 across the overlay's
@@ -1471,6 +1473,10 @@ namespace {
                             const char* v = line + 21;
                             while (*v == ' ' || *v == '\t' || *v == '=') ++v;
                             g_squareSetting = !(*v == '0' || std::strncmp(v, "false", 5) == 0);
+                        } else if (inSection && std::strncmp(line, "on_lock_screen", 14) == 0) {
+                            const char* v = line + 14;
+                            while (*v == ' ' || *v == '\t' || *v == '=') ++v;
+                            g_onLockScreen = (*v == '1' || std::strncmp(v, "true", 4) == 0);
                         } else if (inSection && std::strncmp(line, "ounce_hid_probe", 15) == 0) {
                             const char* v = line + 15;
                             while (*v == ' ' || *v == '\t' || *v == '=') ++v;
@@ -2023,6 +2029,70 @@ namespace {
         return true;
     }
 
+    // Whether the lock screen is up, or about to be, from the play-event log (pdm:qry). The
+    // system writes a power state change of 2 as the console goes to sleep (from the power
+    // button, the Home Menu or a system overlay) and of 3 as it wakes, and the applet that
+    // comes to the front (the Home Menu, or the game) is logged in focus once the lock screen
+    // is passed. So the overlays are kept off the screen from the sleep entry (it is logged
+    // before the console sleeps: hidden then, the last frame is not on the screen as it wakes)
+    // until the next applet in focus. Read only while On Lock Screen is off, the log's range
+    // at most every 100 ms (one session, kept open: lockScreenClose), and its entries only
+    // when new ones were written.
+    constexpr u8 kPowerStateSleep = 2;
+    constexpr u8 kPowerStateAwake = 3;
+
+    std::atomic<bool> g_lockedOut{false};   // lockScreenUp's last answer, for uhBackendLockScreenUp
+    bool g_lockPdmOpen = false;
+
+    void lockScreenClose() {
+        if (g_lockPdmOpen) {
+            pdmqryExit();
+            g_lockPdmOpen = false;
+        }
+    }
+
+    bool lockScreenUp(u64 tMs) {
+        static s32  s_lastSeen = -1;
+        static bool s_locked   = false;
+        static u64  s_nextMs   = 0;
+        if (g_onLockScreen || tMs < s_nextMs)
+            return !g_onLockScreen && s_locked;
+        s_nextMs = tMs + 100;
+        if (!g_lockPdmOpen) {
+            if (R_FAILED(pdmqryInitialize()))
+                return s_locked;
+            g_lockPdmOpen = true;
+        }
+        s32 total = 0, first = 0, last = 0;
+        if (R_SUCCEEDED(pdmqryGetAvailablePlayEventRange(&total, &first, &last)) && total > 0 && last != s_lastSeen) {
+            // The new entries (all of the last 16 at the first read), newest first
+            static PdmPlayEvent ev[16];
+            const s32 from = std::max(first, std::max(s_lastSeen + 1, last - 15));
+            s32 n = 0;
+            if (R_SUCCEEDED(pdmqryQueryPlayEvent(from, ev, 16, &n))) {
+                const bool was = s_locked;
+                for (s32 i = std::min(n, last - from + 1) - 1; i >= 0; --i) {
+                    const PdmPlayEvent& e = ev[i];
+                    if (e.play_event_type == PdmPlayEventType_PowerStateChange &&
+                        (e.event_data.power_state_change.value == kPowerStateSleep ||
+                         e.event_data.power_state_change.value == kPowerStateAwake)) {
+                        s_locked = true;
+                        break;
+                    }
+                    if (e.play_event_type == PdmPlayEventType_Applet &&
+                        e.event_data.applet.event_type == PdmAppletEventType_InFocus) {
+                        s_locked = false;
+                        break;
+                    }
+                }
+                if (s_locked != was)
+                    logf("[vi2] lock screen %s\n", s_locked ? "up or going to sleep: overlays hidden and closed to input until it is passed (On Lock Screen off)" : "passed");
+                s_lastSeen = last;
+            }
+        }
+        return s_locked;
+    }
+
     void hostThreadEntry(void*) {
         u64  nextViRetryMs       = 0;
         u64  nextScreen0Ms       = 0;
@@ -2355,6 +2425,10 @@ namespace {
                     }
                 }
             }
+            // On Lock Screen off: nothing is drawn on the lock screen and it can't be opened there
+            const bool lockedOut = lockScreenUp(tMs);
+            g_lockedOut.store(lockedOut, std::memory_order_release);
+
             if (g_surface.isReady()) {
                 u64 btns = 0;
                 s32 lx = 0, ly = 0, rx = 0, ry = 0;
@@ -2364,12 +2438,17 @@ namespace {
                 const u64 userCombo = tsl::cfg::launchCombo;
                 const bool comboNow = userCombo && (btns & userCombo) == userCombo;
                 const bool comboEdge = comboNow && !prevCombo;
-                const bool toggleEdge = comboEdge || chatHoldEdge;
+                const bool toggleEdge = !lockedOut && (comboEdge || chatHoldEdge);
                 prevCombo = comboNow;
                 u32 tx = 0, ty = 0;
                 const bool touching = pollTouch(&tx, &ty);
                 inputActive = btns != 0 || touching;
-                publishInput(btns, lx, ly, rx, ry, toggleEdge, chatHoldEdge && !comboEdge, touching, tx, ty);
+                // On the lock screen (On Lock Screen off) the overlays get no input at all, so
+                // no swipe or touch opens one either
+                if (lockedOut)
+                    publishInput(0, 0, 0, 0, 0, false, false, false, 0, 0);
+                else
+                    publishInput(btns, lx, ly, rx, ry, toggleEdge, chatHoldEdge && !comboEdge, touching, tx, ty);
                 if (btns && !loggedInput) {
                     loggedInput = true;
                     logf("[vi2] first input: buttons=0x%llx, open combo=0x%llx\n",
@@ -2388,7 +2467,12 @@ namespace {
             mutexLock(&g_stateLock);
             const bool promptShown = g_surface.isReady() && tMs < g_promptUntilMs;
             mutexUnlock(&g_stateLock);
-            const bool needDisplay = (ovlVisible || promptShown) && tMs >= appLaunchGraceUntil && tMs >= captureUntilMs;
+            const bool needDisplay = (ovlVisible || promptShown) && !lockedOut && tMs >= appLaunchGraceUntil && tMs >= captureUntilMs;
+            if (lockedOut && ovlVisible) {
+                mutexLock(&g_stateLock);
+                g_hidePending = true;   // (shown as the lock screen came up: Tesla hides it)
+                mutexUnlock(&g_stateLock);
+            }
 
             // Shown: put whatever is really in front behind the overlay. Counting HOME presses
             // alone (preferHome) is wrong after a restart of the overlay (every close) or a
@@ -2695,8 +2779,9 @@ namespace {
     void hostStart() {
         g_rotSetting = readRotationSetting();
         logf("[vi2] ounce_rotation = %d, ounce_resolution = %d, ounce_touch_space = %d (-1 = auto), ounce_alpha_gamma = %.2f, "
-             "ounce_chat_hold_ms = %u, ounce_hid_probe = %d\n",
-             g_rotSetting, g_resSetting, g_touchSetting, static_cast<double>(g_alphaGamma), g_chatHoldMs, g_hidProbe ? 1 : 0);
+             "ounce_chat_hold_ms = %u, ounce_hid_probe = %d, on_lock_screen = %d\n",
+             g_rotSetting, g_resSetting, g_touchSetting, static_cast<double>(g_alphaGamma), g_chatHoldMs, g_hidProbe ? 1 : 0,
+             g_onLockScreen ? 1 : 0);
 
         // 1080p surface when the heap has room for it and still leaves Ultrahand its share
         // (the loader gives 32 MiB when the system allows it), else 720p.
@@ -2810,6 +2895,7 @@ namespace {
             eventClose(&g_powerEvent);
             g_powerEventOk = false;
         }
+        lockScreenClose();
         g_probe.stop();
         if (g_hidsysOk) {
             hidsysExit();
@@ -3164,6 +3250,10 @@ void uhBackendGetInput(UltrahandBackendInput* out) {
 
 bool uhBackendHidReady(void) {
     return g_hidOk;
+}
+
+bool uhBackendLockScreenUp(void) {
+    return g_lockedOut.load(std::memory_order_acquire);
 }
 
 void uhBackendLog(const char* msg) {

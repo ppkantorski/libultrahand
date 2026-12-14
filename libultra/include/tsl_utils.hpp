@@ -453,6 +453,7 @@ namespace ult {
     extern std::string LABEL_COLORS;
     extern std::string SWITCH_2_STYLE;
     extern std::string HIDPI;
+    extern std::string ON_LOCK_SCREEN;
     extern std::string UNIFORM_LOGO;
     extern std::string TEXT_BORDER;
     extern std::string LIGHT;
@@ -603,6 +604,7 @@ namespace ult {
 
     extern std::string INCOMPATIBLE_WARNING;
     extern std::string SWITCH2_INCOMPATIBLE;
+    extern std::string SWITCH1_INCOMPATIBLE;
     extern std::string OVERLAY_DOES_NOT_EXIST;
     extern std::string SYSTEM_RAM;
     extern std::string FREE;
@@ -901,7 +903,7 @@ namespace ult {
     extern std::string loaderTitle;
 
     // nx-ovlloader's version, clean ("2.0.4"). Switch 2: from the version field in its
-    // plugin's header (/kaihen/plugins/ovll.nso, see ult::module::version), else from its
+    // plugin's header (/kaihen/plugins/ovll/ovll.nso, see ult::module::version), else from its
     // loader info, as on Switch 1.
     std::string loaderVersion();
     extern bool expandedMemory;

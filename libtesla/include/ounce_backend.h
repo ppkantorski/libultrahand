@@ -93,6 +93,9 @@ void uhBackendWaitFrameTaken(uint64_t timeout_ns);
 void uhBackendReclaimFrame(void);
 /// True once the host thread has opened HID (npads), which haptics need.
 bool uhBackendHidReady(void);
+/// True while the lock screen is up and Feature Settings' On Lock Screen is off: nothing is
+/// shown and no notification is taken up until it is passed.
+bool uhBackendLockScreenUp(void);
 void uhBackendLog(const char* msg);
 void uhBackendSetNextOverlay(const char* path, const char* args);
 

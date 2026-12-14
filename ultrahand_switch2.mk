@@ -7,8 +7,8 @@
 #
 #   include ${TOPDIR}/lib/libultrahand/ultrahand_switch2.mk
 #
-# It does nothing unless SWITCH2=1 (with ultrahand_rules.mk at the top), so the
-# Switch 1 build is unchanged. With SWITCH2=1 it:
+# It does nothing unless the build is for Switch 2 (make ounce, with
+# ultrahand_rules.mk at the top), so the Switch 1 build is unchanged. Then it:
 # - swaps the Switch 1 CPU flags (ARCH) for the Switch 2's, wherever ARCH was used;
 # - links libounce's specs in place of libnx's;
 # - links libounce_core (libounce without mimalloc, whose fixed costs do not fit an
@@ -34,7 +34,8 @@ ULTRA_SWITCH2_DEFINES := -DULTRAHAND_OUNCE_BACKEND=1
 CFLAGS   := $(subst $(ULTRA_SWITCH1_ARCH),$(ARCH),$(CFLAGS)) $(ULTRA_SWITCH2_DEFINES)
 CXXFLAGS := $(subst $(ULTRA_SWITCH1_ARCH),$(ARCH),$(CXXFLAGS)) $(ULTRA_SWITCH2_DEFINES)
 ASFLAGS  := $(subst $(ULTRA_SWITCH1_ARCH),$(ARCH),$(ASFLAGS))
-LDFLAGS  := $(subst $(DEVKITPRO)/libnx/switch.specs,$(LIBNX)/switch.specs,$(subst $(ULTRA_SWITCH1_ARCH),$(ARCH),$(LDFLAGS)))
+# (kept recursive, so the template's -Wl,-Map,$(notdir $*.map) still names the map per target)
+$(eval LDFLAGS = $$(subst $$(DEVKITPRO)/libnx/switch.specs,$$(LIBNX)/switch.specs,$$(subst $$(ULTRA_SWITCH1_ARCH),$$(ARCH),$(value LDFLAGS))))
 
 ifneq ($(filter -lnx,$(LIBS)),)
 LIBS := $(patsubst -lnx,-lounce_core -lm,$(LIBS))

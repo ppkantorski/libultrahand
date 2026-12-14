@@ -19,7 +19,7 @@ ifeq ($(ULTRA_DIR),$(ULTRA_ABS))
 endif
 
 
-# Signature appended to the .ovl: ULTR2 for Switch 2 builds (SWITCH2=1), ULTR for Switch 1.
+# Signature appended to the .ovl: ULTR2 for Switch 2 builds (make ounce), ULTR for Switch 1.
 # Use it in the .ovl rule: @printf '$(ULTRA_SIGNATURE)' >> $@
 ifeq ($(SWITCH2),1)
 ULTRA_SIGNATURE := ULTR2

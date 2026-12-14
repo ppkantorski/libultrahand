@@ -264,6 +264,33 @@ namespace ult {
      */
     void wallAdjBuffer4444(const WallAdj& wa, u8* px4444, size_t px);
 
+    // RGBA4444 has only 4096 colours (alpha passes through), and every stage above works on
+    // one pixel alone, so wallAdj4444 as a table is exact: the live preview looks each pixel
+    // up instead of running the float stages on it every frame. Index (rg << 4) | b, entry
+    // rg' | b' << 12 (the pixel as a little-endian u16 with alpha 0).
+    inline constexpr u32 kWallLut4444Size = 4096u;
+
+    inline void wallAdjLut4444(const WallAdj& wa, u16* lut) {
+        alignas(16) u8 rg[8], ba[8];
+        for (u32 i = 0; i < kWallLut4444Size; i += 8u) {
+            for (u32 k = 0; k < 8u; ++k) {
+                rg[k] = static_cast<u8>((i + k) >> 4);
+                ba[k] = static_cast<u8>(((i + k) & 0xFu) << 4);
+            }
+            uint8x8_t vrg = vld1_u8(rg), vba = vld1_u8(ba);
+            wallAdj4444(wa, vrg, vba);
+            vst1_u8(rg, vrg);
+            vst1_u8(ba, vba);
+            for (u32 k = 0; k < 8u; ++k)
+                lut[i + k] = static_cast<u16>(rg[k] | (ba[k] & 0xF0u) << 8);
+        }
+    }
+
+    // One RGBA4444 pixel (little-endian u16: r|g in the low byte, b|a in the high) through the table
+    __attribute__((always_inline)) inline u16 wallLut4444(const u16* lut, u16 p) {
+        return static_cast<u16>(lut[((p & 0xFFu) << 4) | (p >> 12)] | (p & 0x0F00u));
+    }
+
 
     // ── Where they are applied (see the file header) ─────────────────────────────
 
