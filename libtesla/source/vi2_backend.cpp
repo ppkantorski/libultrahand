@@ -23,6 +23,9 @@
  *       launched or resumed meanwhile got it back), as Switch 1's re-asserts.
  *     - Handheld or docked is read from apm only while something is drawn (opened and
  *       closed per read, as Switch 1's consoleIsDocked).
+ *     - Quick settings (a HOME hold) is drawn by the system's own composition, which the
+ *       route replaces: while it is open, everything (overlays and notifications) is taken
+ *       off the screen, and put back as it closes (see kQsPanelLeft).
  *     - Everything is torn down before the NRO returns: nx-ovlloader reuses the heap.
  *
  *   config.ini [ultrahand], all optional:
@@ -369,6 +372,15 @@ namespace {
     constexpr u64 kFocusPollMs     = 1000;  // and over the game (see the host loop)
     constexpr s64 kLogSettleSec    = 3;     // the log is the truth once the state is this old
     constexpr u64 kHoldRouteMaxMs  = 1000;
+    // Quick settings: the system opens it on a HOME hold of 500 ms, as a panel over the right
+    // of the screen (the same size handheld and docked: from x 1196 of 1920 to the right edge,
+    // full height; 797 in the 1280x720 space pollTouch reports). It closes on B, a HOME press,
+    // power, or a touch put down and lifted outside the panel. No call says whether it is open,
+    // so this follows those; with a game running, the play-event log also says when the game
+    // has the focus again (kQsLogPollMs; it lags a second or two, so it only catches a close
+    // the buttons missed). The open combo (or holding C) also brings the overlays back.
+    constexpr u32 kQsPanelLeft     = 797;
+    constexpr u64 kQsLogPollMs     = 1000;
     constexpr u64 kInputClaimMs    = 250;   // the game's input taken again while the overlay holds it  // screen0 kept after HOME while shown, at most (see the host loop)
     bool  g_togglePending = false;
     bool  g_toggleFromChat = false;      // the pending toggle came from a C button hold
@@ -740,6 +752,15 @@ namespace {
     // s_lastTook: this call read a frame; s_takenSeq: g_frameSeq when it did.
     bool s_lastTook = false;
     u32  s_takenSeq = 0;
+    // Where the layer was for the frame in g_pm: the layout is made for it, not for the newest
+    // submit. A frame taken early is presented while Tesla already draws the next one, and that
+    // one's submit applies its move (g_layerX/Y): UltraGB's 3x player moves the layer between
+    // the screen's top and bottom halves and its window inside the frame at once, and the frame
+    // taken early was drawn at the old place with the window where the old place put it (for one
+    // frame the window showed 80 rows off as it crossed the middle). Set as a frame is read, and
+    // by a move with no new frame (the host loop); until a frame is read, the layer as set.
+    LayerPlace s_pmPlace{};
+    bool       s_pmPlaceSet = false;
     BlitRect prepareBlitFrame(u32 surfW, u32 surfH, int rot, BoxList* changed, bool take = true) {
         constexpr float kScreenW = static_cast<float>(Vi2Surface::kWidth);    // 1280
         constexpr float kScreenH = static_cast<float>(Vi2Surface::kHeight);   // 720
@@ -748,7 +769,11 @@ namespace {
         const bool turned = (rot != 0);
 
         mutexLock(&g_stateLock);
-        const LayoutKey key{ surfW, surfH, g_frameW, g_frameH, g_layerX, g_layerY, rot, g_layerW, g_layerH };
+        if ((take && g_frameHeld && g_src) || !s_pmPlaceSet) {   // (a frame read now, below)
+            s_pmPlace    = LayerPlace{ g_layerX, g_layerY, g_layerW, g_layerH };
+            s_pmPlaceSet = true;
+        }
+        const LayoutKey key{ surfW, surfH, g_frameW, g_frameH, s_pmPlace.x, s_pmPlace.y, rot, s_pmPlace.w, s_pmPlace.h };
         u32 fw = g_frameW, fh = g_frameH;
         if (fw && fh && static_cast<size_t>(fw) * fh > g_pmCap) {   // (host thread only: no one else reads it)
             std::free(g_pm);
@@ -2125,6 +2150,20 @@ namespace {
         u64  homeDownMs          = 0;
         u64  nextFocusPollMs     = 0;
         bool homeHoldUndone      = false;
+        // Quick settings open (see kQsPanelLeft): everything is off the screen meanwhile
+        bool qsOpen              = false;
+        s64  qsOpenSec           = 0;       // (wall clock, for the play-event log)
+        u64  qsNextLogMs         = 0;
+        bool qsTouchDown         = false;   // a touch since it opened
+        bool qsTouchOutside      = false;   //   put down outside the panel, and not in it since
+        bool qsPrevB             = false;
+        bool qsSawInput          = false;   // (the log: buttons or touches seen while it is open)
+        const auto closeQs = [&](const char* why) {
+            if (!qsOpen) return;
+            qsOpen = false;
+            logf("[vi2] quick settings closed (%s)%s: overlays back\n", why,
+                 qsSawInput ? "" : ", no input seen while open");
+        };
         bool holdRoute           = false;   // HOME while shown: screen0 kept until the route is off,
         u64  holdRouteUntilMs    = 0;       // or the overlay stays shown (uhBackendOverlayStays), or then
         bool preferHome          = false;
@@ -2248,6 +2287,7 @@ namespace {
                 if (hidGetSleepButtonStates(&sb, 1) == 1) {
                     const bool down = (sb.buttons != 0);
                     if (down && !prevPowerDown) {
+                        closeQs("power");
                         mutexLock(&g_stateLock);
                         g_hidePending  = true;
                         g_powerPending = true;
@@ -2281,7 +2321,14 @@ namespace {
                     // process ends with that, often before the release came (the switch was then
                     // lost and the wrong layer stayed behind the overlay). A hold turns out to be
                     // quick settings, which changes nothing: taken back.
-                    if (down && !prevHomeDown) {
+                    if (down && !prevHomeDown && qsOpen) {
+                        // Closes quick settings: what is in front stays as it was (the log,
+                        // read while shown, corrects it if not)
+                        closeQs("HOME");
+                        homeDownMs = tMs;
+                        homeHoldUndone = true;   // (not counted, and no quick settings again)
+                        systemButtonHide = true;
+                    } else if (down && !prevHomeDown) {
                         homeDownMs = tMs;
                         homeHoldUndone = false;
                         homeEdge = true;
@@ -2295,7 +2342,13 @@ namespace {
                     if (down && prevHomeDown && !homeHoldUndone && tMs - homeDownMs >= 500) {
                         homeHoldUndone = true;
                         homeEdge = true;   // toggles it back
-                        logf("[vi2] HOME held (quick settings): not counted\n");
+                        qsOpen = true;
+                        qsOpenSec = wallSec();
+                        qsNextLogMs = tMs + kQsLogPollMs;
+                        qsTouchDown = qsTouchOutside = false;
+                        qsPrevB = true;    // (a B already down doesn't count)
+                        qsSawInput = false;
+                        logf("[vi2] HOME held (quick settings): not counted; overlays off the screen until it closes\n");
                     }
                     prevHomeDown = down;
                 }
@@ -2456,6 +2509,28 @@ namespace {
                 u32 tx = 0, ty = 0;
                 const bool touching = pollTouch(&tx, &ty);
                 inputActive = btns != 0 || touching;
+                if (qsOpen) {
+                    if ((btns != 0 || touching) && !qsSawInput) {
+                        qsSawInput = true;
+                        logf("[vi2] quick settings: input seen (buttons 0x%llx, touch %d at %u,%u)\n",
+                             static_cast<unsigned long long>(btns), touching ? 1 : 0, tx, ty);
+                    }
+                    const bool bDown = (btns & HidNpadButton_B) != 0;
+                    if (bDown && !qsPrevB)
+                        closeQs("B");
+                    qsPrevB = bDown;
+                    // A touch closes it only when it is put down and lifted outside the panel
+                    if (touching) {
+                        if (!qsTouchDown) { qsTouchDown = true; qsTouchOutside = tx < kQsPanelLeft; }
+                        else if (tx >= kQsPanelLeft) qsTouchOutside = false;
+                    } else if (qsTouchDown) {
+                        qsTouchDown = false;
+                        if (qsTouchOutside)
+                            closeQs("touch outside");
+                    }
+                    if (toggleEdge)
+                        closeQs(chatHoldEdge ? "C held" : "open combo");
+                }
                 // On the lock screen (On Lock Screen off) the overlays get no input at all, so
                 // no swipe or touch opens one either
                 if (lockedOut)
@@ -2480,7 +2555,17 @@ namespace {
             mutexLock(&g_stateLock);
             const bool promptShown = g_surface.isReady() && tMs < g_promptUntilMs;
             mutexUnlock(&g_stateLock);
-            const bool needDisplay = (ovlVisible || promptShown) && !lockedOut && tMs >= appLaunchGraceUntil && tMs >= captureUntilMs;
+            // Quick settings over a game: the game back in focus after it opened closes it too
+            if (qsOpen && tMs >= qsNextLogMs) {
+                qsNextLogMs = tMs + kQsLogPollMs;
+                if (g_surface.hasActiveApp()) {
+                    s64 evSec = 0;
+                    if (appInFocus(g_surface.activeAppPid(), &evSec, true) == 1 && evSec > qsOpenSec)
+                        closeQs("game in focus again");
+                }
+            }
+            const bool needDisplay = (ovlVisible || promptShown) && !lockedOut && !qsOpen &&
+                                     tMs >= appLaunchGraceUntil && tMs >= captureUntilMs;
             if (lockedOut && ovlVisible) {
                 mutexLock(&g_stateLock);
                 g_hidePending = true;   // (shown as the lock screen came up: Tesla hides it)
@@ -2540,7 +2625,8 @@ namespace {
                 const bool claimed = g_inputClaimed;
                 mutexUnlock(&g_stateLock);
                 if (!anyHeld) systemButtonHide = false;
-                const bool block = (ovlVisible && claimed) || (inputBlocked && anyHeld && !systemButtonHide);
+                // (never while quick settings is open: it has the input)
+                const bool block = !qsOpen && ((ovlVisible && claimed) || (inputBlocked && anyHeld && !systemButtonHide));
                 if (block != inputBlocked) {
                     setBackgroundInputBlocked(block);
                     inputBlocked = block;
@@ -2567,7 +2653,9 @@ namespace {
                 if (needDisplay) {
                     mutexLock(&g_stateLock);
                     if (g_layerPending && tMs - g_layerPendingMs >= kLayerMoveWaitMs) {
-                        applyLayerPlace();   // moved with no new frame
+                        applyLayerPlace();   // moved with no new frame: the frame in g_pm goes there
+                        s_pmPlace    = LayerPlace{ g_layerX, g_layerY, g_layerW, g_layerH };
+                        s_pmPlaceSet = true;
                         ++g_frameSeq;
                     }
                     const u32 seq = g_frameSeq;
