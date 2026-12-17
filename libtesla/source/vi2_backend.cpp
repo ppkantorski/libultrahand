@@ -77,10 +77,12 @@ namespace {
     using ult::Vi2Surface;
 
     // Tesla's framebuffer: 448x720 for menus, larger for overlays that draw their own window
-    // (UltraGB's players: 608x640, windows up to 800x720). The copies below are sized to the
-    // frame in use.
-    constexpr u32 kFbMaxW = 1280;
-    constexpr u32 kFbMaxH = 1080;   // (HiDPI frames are 672x1080)
+    // (UltraGB's players: 608x640, windows up to 800x720), and up to vi's own 1920x1080 for a
+    // frame shown pixel for pixel (HiDPI: 672x1080 menus, Status Monitor's 832x1080 Mini and
+    // 1920x480 Micro). The copies below are sized to the frame in use; only the first pass's
+    // line (s_lines, one frame row or column) is sized by these.
+    constexpr u32 kFbMaxW = 1920;
+    constexpr u32 kFbMaxH = 1080;
 
     //-----------------------------------------------------------------------------
     // Log (/kaihen/vi2.log, appended to, started over past 64 KB)
@@ -1180,6 +1182,16 @@ namespace {
     // The whole of s_rect. (One thread: a kaiHEN plugin gets no other core to share it with.)
     // prepareBlitFrame, then the images' larger versions resized to their size on the surface
     // for this layout (once per image and layout; under the lock, from their entries)
+    // Whether g_pm holds a frame of the current size and layout (rotated or not). Not so before
+    // Tesla's first frame of a size or layout has been read: g_pm is then new memory (whatever
+    // the heap held) or the previous layout's frame, and drawn from it shows garbage lines.
+    bool pmHoldsFrame(int rot) {
+        mutexLock(&g_stateLock);
+        const u32 fw = g_frameW, fh = g_frameH;
+        mutexUnlock(&g_stateLock);
+        return g_pm && fw && fh && s_pmW == fw && s_pmH == fh && s_pmTurned == (rot != 0);
+    }
+
     BlitRect prepareBlit(u32 surfW, u32 surfH, int rot, BoxList* changed, bool take = true) {
         const BlitRect r = prepareBlitFrame(surfW, surfH, rot, changed, take);
         if (!s_himgN || !s_layoutValid || r.x0 >= r.x1)
@@ -2158,6 +2170,7 @@ namespace {
         u64  statScaleNs         = 0;
         u64  statPresentNs       = 0;
         int  presentedRot        = -1;
+        bool pmPending           = false;   // the last present had no frame to draw: try again
         // A frame taken early (copied into g_pm as soon as Tesla submits it, once the frame
         // before is on screen), presented at the next refresh: Tesla draws the one after it in
         // the meantime, a frame ahead as when the submit copied the frame. One at a time, so
@@ -2562,7 +2575,7 @@ namespace {
                     mutexUnlock(&g_stateLock);
                     // Only a changed frame is presented, and never sooner than kMinPresentGapMs
                     // after the last present. An unchanged menu stays on screen as it is.
-                    const bool changed = !wasDisplaying || seq != presentedSeq || rotation != presentedRot;
+                    const bool changed = !wasDisplaying || pmPending || seq != presentedSeq || rotation != presentedRot;
                     // A frame handed over unchanged is taken at the pace presents would have
                     // (Tesla draws its next one after each is taken), and not drawn.
                     if (!changed && unseen && tMs - lastPresentMs >= kMinPresentGapMs) {
@@ -2617,7 +2630,12 @@ namespace {
                         for (u32 k = 0; k < Vi2Surface::kNumBufs; ++k)
                             boxListAdd(bufStale[k], changedPx);
                         const u32 lutGen = s_lutGen.load(std::memory_order_relaxed);
-                        const bool fullClear = !bufClean[bi] || !(bufRect[bi] == r) || bufRot[bi] != rotation;
+                        // No frame of this size and layout read yet (the first showing, or a new
+                        // size or rotation, before Tesla's frame was handed over): presented
+                        // transparent, not drawn from g_pm, and tried again on the next pass.
+                        const bool havePm = pmHoldsFrame(rotation);
+                        pmPending = !havePm;
+                        const bool fullClear = !havePm || !bufClean[bi] || !(bufRect[bi] == r) || bufRot[bi] != rotation;
                         const bool fullDraw  = fullClear || bufLayoutGen[bi] != s_layoutGen || bufLutGen[bi] != lutGen;
                         if (fullClear)
                             std::memset(fb, 0, g_surface.bufferBytes());
@@ -2626,7 +2644,9 @@ namespace {
                         BlitRect drawn[2 * kMaxBoxes];
                         u32 nDrawn = 0;
                         u32 firstScaled = 0;   // drawn[0, firstScaled): copied from the other buffer
-                        if (fullDraw) {
+                        if (!havePm) {
+                            // (transparent: nothing drawn)
+                        } else if (fullDraw) {
                             drawBlit(fb, stridePx);
                             drawImages(fb, stridePx, r);
                             drawn[nDrawn++] = r;
@@ -2669,7 +2689,7 @@ namespace {
                         }
                         const u64 drawEndNs = armTicksToNs(armGetSystemTick());
                         bufRect[bi]      = r;
-                        bufClean[bi]     = true;
+                        bufClean[bi]     = havePm;   // (transparent: drawn whole next time)
                         bufRot[bi]       = rotation;
                         bufStale[bi].clear();
                         bufLayoutGen[bi] = s_layoutGen;

@@ -12751,6 +12751,10 @@ namespace tsl {
 
             std::vector<Element*> m_items;
             u16 m_focusedIndex = 0;
+            // ZL / ZR page skips made in a row: where each started and where it ended, so a skip the
+            // other way straight after returns to the exact item and offset it came from.
+            struct SkipMark { u16 fromIndex, toIndex; float fromOffset, toOffset; s8 dir; };
+            std::vector<SkipMark> m_skipMarks;
             // Navigation (Switch 2 behaviour)
             static constexpr float kS2FocusTop    = 0.28f;   // focus points, fractions of the list height
             static constexpr float kS2FocusBottom = 0.70f;
@@ -14048,10 +14052,50 @@ namespace tsl {
             Element* handleJumpToTop   (Element* oldFocus) { return handleJumpToEdge(oldFocus, false); }
             
 
-            // Unified page-skip: skipDown=true → skip down, false → skip up
+            // Unified page-skip: skipDown=true → skip down, false → skip up.
+            // A skip moves the view a page (the list's height) and puts the focus on the item nearest
+            // the middle of that page, centred (at the top or bottom: the edge, as before). A skip
+            // back the other way straight after returns to the exact item and offset it left
+            // (m_skipMarks), also from the clamped last page.
             Element* handleSkip(Element* oldFocus, bool skipDown) {
                 if (m_items.empty()) return oldFocus;
 
+                // Back the way the last skip came, nothing moved since: undo it exactly
+                const s8 dir = skipDown ? 1 : -1;
+                if (!m_skipMarks.empty()) {
+                    const SkipMark& m = m_skipMarks.back();
+                    const bool untouched = m.toIndex == m_focusedIndex && std::abs(m.toOffset - m_nextOffset) < 0.5f;
+                    if (!untouched) {
+                        m_skipMarks.clear();
+                    } else if (m.dir == -dir && m.fromIndex < m_items.size()) {
+                        const SkipMark back = m;
+                        m_skipMarks.pop_back();
+                        invalidate();
+                        resetNavigationState();
+                        if (Element* f = m_items[back.fromIndex]->requestFocus(oldFocus, FocusDirection::None)) {
+                            m_focusedIndex = back.fromIndex;
+                            const float maxOff = (m_listHeight > getHeight()) ? static_cast<float>(m_listHeight - getHeight()) : 0.0f;
+                            m_nextOffset = std::max(0.0f, std::min(back.fromOffset, maxOff));
+                            m_freeScroll = false;
+                            m_flingVel = 0.0f;
+                            isTableScrolling.store(false, std::memory_order_release);
+                            if (f != oldFocus) triggerNavigationFeedback();
+                            return f;
+                        }
+                        m_skipMarks.clear();
+                    }
+                }
+                const u16   fromIndex  = m_focusedIndex;
+                const float fromOffset = m_nextOffset;
+                Element* const result = handleSkipPage(oldFocus, skipDown);
+                if (m_focusedIndex != fromIndex || std::abs(m_nextOffset - fromOffset) >= 0.5f) {
+                    if (m_skipMarks.size() >= 64) m_skipMarks.erase(m_skipMarks.begin());
+                    m_skipMarks.push_back(SkipMark{ fromIndex, m_focusedIndex, fromOffset, m_nextOffset, dir });
+                }
+                return result;
+            }
+
+            Element* handleSkipPage(Element* oldFocus, bool skipDown) {
                 invalidate();
                 resetNavigationState();
 
@@ -14095,7 +14139,9 @@ namespace tsl {
                     ? (targetViewportTop - base)
                     : (base - targetViewportTop);
                 const bool traveledFullViewport = (actualTravelDistance >= viewHeight - tolerance);
-                const float targetViewportCenter = targetViewportTop + (viewHeight * 0.5f + m_viewCenterOffset);
+                // The new focus: the item nearest the middle of the page a page on (centred below)
+                const float focusLine = viewHeight * 0.5f + m_viewCenterOffset;
+                const float targetViewportCenter = targetViewportTop + focusLine;
 
                 // Find the focusable item closest to the target viewport center
                 float itemTop = 0.0f;
@@ -14123,7 +14169,17 @@ namespace tsl {
                         nearEdge = false;
                     }
                     isTableScrolling.store(false, std::memory_order_release);
-                    updateScrollOffset();
+                    if (!nearEdge && Element::getInputMode() == InputMode::Controller) {
+                        // The new focus centred (a page on, give or take half an item), not left at
+                        // the edge of updateScrollOffset's focus band. Near the top or bottom the
+                        // offset is clamped and the focus sits where the page puts it.
+                        const float c = calculateItemPosition(targetIndex) + m_items[targetIndex]->getHeight() * 0.5f;
+                        m_nextOffset = std::max(0.0f, std::min(c - (viewHeight * 0.5f + m_viewCenterOffset + 0.5f), maxOffset));
+                        m_freeScroll = false;
+                        m_flingVel = 0.0f;
+                    } else {
+                        updateScrollOffset();
+                    }
 
                     Element* newFocus = m_items[targetIndex]->requestFocus(oldFocus, FocusDirection::None);
                     if (newFocus && newFocus != oldFocus && !nearEdge && traveledFullViewport) {
@@ -19461,8 +19517,29 @@ namespace tsl {
                         leventSignal(&renderingStopEvent);
                     }
                     #endif
+                #if TSL_HIDPI
+                    // A windowed 1080p frame (ult::windowedLayerPixelPerfect: Status Monitor's Mini,
+                    // UltraGB's windowed mode) is shown one framebuffer pixel per screen pixel, where
+                    // every other frame is shown at 1.5x. Notifications are laid out in 720p units,
+                    // so there they are drawn through the HiDPI scaling (Renderer::s_hidpi: logical
+                    // units at 1.5x) on a frame of 2/3 the size: the size they have everywhere else.
+                    const bool notifScaled = ult::windowedLayerPixelPerfect && !gfx::Renderer::s_hidpi;
+                    const u16 notifFbW = cfg::FramebufferWidth, notifFbH = cfg::FramebufferHeight;
+                    if (notifScaled) {
+                        cfg::FramebufferWidth  = static_cast<u16>(notifFbW * 2u / 3u);
+                        cfg::FramebufferHeight = static_cast<u16>(notifFbH * 2u / 3u);
+                        gfx::Renderer::s_hidpi = true;
+                    }
+                #endif
                     notification->update();
                     notification->draw(&renderer, promptOnly);
+                #if TSL_HIDPI
+                    if (notifScaled) {
+                        gfx::Renderer::s_hidpi = false;
+                        cfg::FramebufferWidth  = notifFbW;
+                        cfg::FramebufferHeight = notifFbH;
+                    }
+                #endif
 
                     // Only set flag if it's not already set
                     notificationCacheNeedsClearing.exchange(true, std::memory_order_acq_rel);

@@ -293,6 +293,11 @@ namespace ult {
     #if defined(__SWITCH2__)
         if (p.compare(0, 6, "sdmc:/") == 0) {
             const std::string rel = p.substr(6);
+            // The one file in it a package may write: the attach module that LayeredFS adds to games,
+            // so that a package can switch between kaiHEN's builds of it (subsdk_cpu / subsdk_fps,
+            // read from beside it). Not deletable, not movable (isProtectedPath).
+            if (rel == "kaihen/bin/attach/subsdk")
+                return false;
             if (protectedUnder(rel, "kaihen/bin") || rel == "kaihen/system.json")
                 return true;
         }
