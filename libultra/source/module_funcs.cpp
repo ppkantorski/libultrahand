@@ -24,7 +24,6 @@
 #include <cstdio>
 #include <vector>
 #include <algorithm>
-#include <cJSON.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "path_funcs.hpp"
@@ -121,6 +120,8 @@ namespace ult::module {
         std::string folderPath(const std::string& name)  { return kPluginsDir + name; }
         std::string pluginPath(const std::string& name)  { return kPluginsDir + name + "/" + name + ".nso"; }
         std::string toolboxPath(const std::string& name) { return kPluginsDir + name + "/toolbox.json"; }
+        std::string flagsPath(const std::string& name)   { return kPluginsDir + name + "/flags"; }
+        std::string manualPath(const std::string& name)  { return kPluginsDir + name + "/flags/manual.flag"; }
         std::string loosePath(const std::string& name)   { return kPluginsDir + name + ".nso"; }
         std::string offloadPath(const std::string& name) { return kOffloadDir + name + ".nso"; }
 
@@ -273,9 +274,7 @@ namespace ult::module {
                         const char* word;
                         size_t length;
                         if (!readWord(c, word, length)) return false;
-                        if (sameText(key, keyLength, "auto_start"))
-                            readBool(word, length, read.autoStart);
-                        else if (sameText(key, keyLength, "requires_reboot"))
+                        if (sameText(key, keyLength, "requires_reboot"))
                             readBool(word, length, read.requiresReboot);
                         else if (sameText(key, keyLength, "load_priority"))
                             readInteger(word, length, read.loadPriority);
@@ -290,50 +289,31 @@ namespace ult::module {
             return true;
         }
 
-        // Writes toolbox.json with the new auto_start. The other keys of a file kaiHEN accepts
-        // are kept; a file kaiHEN rejects counted for nothing, so it is replaced.
-        bool writeAutoStart(const std::string& name, bool autoStart) {
-            const std::string current = readToolboxText(name);
-            Settings kept;
-            const bool valid = parseToolbox(current, kept);
-
-            cJSON* root = nullptr;
-            if (valid) {
-                // std::string's text ends in a NUL, which cJSON counts in the length
-                const char* begin = current.c_str();
-                if (current.size() >= 3 && std::memcmp(begin, "\xEF\xBB\xBF", 3) == 0) begin += 3;
-                root = cJSON_ParseWithLengthOpts(begin, current.size() - (begin - current.c_str()) + 1,
-                                                 nullptr, true);
-                if (root && !cJSON_IsObject(root)) {
-                    cJSON_Delete(root);
-                    root = nullptr;
+        // The user's "don't start at boot": flags/manual.flag in the plugin's folder (kaiHEN
+        // skips the plugin at boot and on a HEN reload while it exists). A file of its own, so a
+        // plugin update that replaces toolbox.json keeps it. on: the flag is made; off: removed.
+        bool writeManualFlag(const std::string& name, bool on) {
+            const std::string flag = manualPath(name);
+            if (!on) {
+                if (isFile(flag) && std::remove(flag.c_str()) != 0) {
+                    log("module: " + flag + " could not be removed");
+                    return false;
                 }
+                rmdir(flagsPath(name).c_str());   // (only when it is empty now)
+                return true;
             }
-            if (!root) {
-                // Not one cJSON can rebuild: the keys kaiHEN reads, as it read them
-                root = cJSON_CreateObject();
-                if (!root) return false;
-                if (valid && kept.requiresReboot)
-                    cJSON_AddBoolToObject(root, "requires_reboot", true);
-                if (valid && kept.loadPriority != Settings{}.loadPriority)
-                    cJSON_AddNumberToObject(root, "load_priority", kept.loadPriority);
+            if (isFile(flag)) return true;
+            const std::string flags = flagsPath(name);
+            if (!isDirectory(flags) && mkdir(flags.c_str(), 0777) != 0 && !isDirectory(flags)) {
+                log("module: " + flags + " could not be made");
+                return false;
             }
-            // Every copy of the key goes (kaiHEN takes the last one)
-            while (cJSON_GetObjectItemCaseSensitive(root, "auto_start"))
-                cJSON_DeleteItemFromObjectCaseSensitive(root, "auto_start");
-            cJSON_AddBoolToObject(root, "auto_start", autoStart);
-            char* text = cJSON_Print(root);
-            cJSON_Delete(root);
-            if (!text) return false;
-            bool ok = false;
-            if (FILE* fp = std::fopen(toolboxPath(name).c_str(), "wb")) {
-                const size_t length = std::strlen(text);
-                ok = std::fwrite(text, 1, length, fp) == length;
-                ok = (std::fclose(fp) == 0) && ok;
+            FILE* fp = std::fopen(flag.c_str(), "wb");
+            if (!fp || std::fclose(fp) != 0) {
+                log("module: " + flag + " could not be written");
+                return false;
             }
-            cJSON_free(text);
-            if (!ok) log("module: " + toolboxPath(name) + " could not be written");
-            return ok;
+            return true;
         }
 
         // Moves from to the plugin's file, making its folder, over a file already there
@@ -422,6 +402,9 @@ namespace ult::module {
         // Only in an old .offload: auto start off, as that layout meant
         if (!isFile(loosePath(text)) && !isFile(pluginPath(text)) && isFile(offloadPath(text)))
             out.autoStart = false;
+        // flags/manual.flag: not started at boot (kaiHEN ignores toolbox.json's old auto_start)
+        if (isFile(manualPath(text)))
+            out.autoStart = false;
         return out;
     }
 
@@ -454,7 +437,7 @@ namespace ult::module {
         if (!isFile(pluginPath(text)) && isFile(offloadPath(text))) {
             if (!moveInto(text, offloadPath(text))) return false;
             // It was kept out of the boot: so it stays
-            if (!isSelf(text)) writeAutoStart(text, false);
+            if (!isSelf(text)) writeManualFlag(text, true);
             rmdir(kOffloadDir.c_str());   // (only when it is empty now)
             return true;
         }
@@ -470,7 +453,8 @@ namespace ult::module {
         }
         if (!moveIntoFolder(text)) return false;
         if (settings(text).autoStart == autoStart) return true;
-        return writeAutoStart(text, autoStart);
+        // flags/manual.flag made (off) or removed (on); toolbox.json is never written
+        return writeManualFlag(text, !autoStart);
     }
 
     bool isActive(const std::string& text) {

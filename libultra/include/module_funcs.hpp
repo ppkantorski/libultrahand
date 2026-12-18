@@ -39,11 +39,12 @@ namespace ult::module {
     // refused.
     //
     // Settings: the plugin's optional /kaihen/plugins/<name>/toolbox.json, read as kaiHEN reads
-    // it. "auto_start" (default true): kaiHEN starts it at boot and on a HEN reload.
-    // "requires_reboot" (default false): a static module, not started or stopped while the
+    // it. "requires_reboot" (default false): a static module, not started or stopped while the
     // console runs. "load_priority" (default 50): lower starts first. Missing keys and keys of
     // another type keep their defaults; a file that is not one JSON object, or is over 1 KiB,
-    // gives every default.
+    // gives every default. Whether kaiHEN starts it at boot and on a HEN reload is
+    // flags/manual.flag in the plugin's folder (there: not started), so a plugin update that
+    // replaces toolbox.json keeps the user's choice; toolbox.json's old "auto_start" is ignored.
     //
     // Older layouts are still found: a loose /kaihen/plugins/<name>.nso (kaiHEN moves it into
     // its folder at boot) and /kaihen/plugins/.offload/<name>.nso (auto start off). Anything
@@ -52,14 +53,15 @@ namespace ult::module {
     // The plugin's file is on the SD card (its folder, or an older layout), running or not
     bool exists(const std::string& name);
 
-    // kaiHEN starts it at boot: its toolbox.json does not turn auto_start off (false for a
-    // plugin that does not exist)
+    // kaiHEN starts it at boot: its folder has no flags/manual.flag (false for a plugin that
+    // does not exist)
     bool autoStarts(const std::string& name);
 
     // A static module: its toolbox.json has "requires_reboot": true
     bool requiresReboot(const std::string& name);
 
-    // Its toolbox.json, read once: the three keys kaiHEN reads, with kaiHEN's defaults
+    // Its toolbox.json, read once (the keys kaiHEN reads, with kaiHEN's defaults), and
+    // autoStart: no flags/manual.flag
     struct Settings {
         bool autoStart      = true;
         bool requiresReboot = false;
@@ -70,9 +72,9 @@ namespace ult::module {
     // The order kaiHEN starts plugins in: load priority, then name (case ignored)
     bool startsBefore(const std::string& a, const Settings& as, const std::string& b, const Settings& bs);
 
-    // Sets "auto_start" in its toolbox.json, keeping its other keys (the file is made when
-    // needed). Nothing runs or stops. True when the setting is as asked. Refused for "ovll"
-    // (without the loader, no overlay would start after a reboot).
+    // Starts it at boot or not: off makes flags/manual.flag, on removes it; toolbox.json is
+    // never written. Nothing runs or stops. True when the setting is as asked. Refused for
+    // "ovll" (without the loader, no overlay would start after a reboot).
     bool setAutoStart(const std::string& name, bool autoStart);
 
     // Moves a loose /kaihen/plugins/<name>.nso into its folder (replacing the one there, as
