@@ -367,6 +367,11 @@ namespace {
     // come back in kSlotWaitMs (or availability can't be read) the frame goes anyway.
     constexpr u64 kMinPresentGapMs = 15;   // (up to one present per 60 Hz refresh)
     constexpr u64 kSlotWaitMs      = 100;
+    // Docked or undocked while shown: how long the surface stays closed while the system makes
+    // its displays again (see dockSettleUntilMs), and failed presents in a row that mean the
+    // layer is gone (the surface is made again).
+    constexpr u64 kDockSettleMs    = 2000;
+    constexpr u32 kPresentFailLimit = 5;
     constexpr u64 kCaptureOffMs    = 600;   // the overlay off the screen for a screenshot (see the host loop)
     constexpr u64 kFocusPollHomeMs = 250;   // the play-event log read while shown over the Home Menu,
     constexpr u64 kFocusPollMs     = 1000;  // and over the game (see the host loop)
@@ -2157,12 +2162,10 @@ namespace {
         bool qsTouchDown         = false;   // a touch since it opened
         bool qsTouchOutside      = false;   //   put down outside the panel, and not in it since
         bool qsPrevB             = false;
-        bool qsSawInput          = false;   // (the log: buttons or touches seen while it is open)
         const auto closeQs = [&](const char* why) {
             if (!qsOpen) return;
             qsOpen = false;
-            logf("[vi2] quick settings closed (%s)%s: overlays back\n", why,
-                 qsSawInput ? "" : ", no input seen while open");
+            logf("[vi2] quick settings closed (%s): overlays back\n", why);
         };
         bool holdRoute           = false;   // HOME while shown: screen0 kept until the route is off,
         u64  holdRouteUntilMs    = 0;       // or the overlay stays shown (uhBackendOverlayStays), or then
@@ -2181,6 +2184,12 @@ namespace {
         int  lastMode            = -2;
         u64  nextModeMs          = 0;
         bool modeStale           = false;   // not checked while nothing was drawn
+        // Docked or undocked while shown: the route is turned off and the surface closed at
+        // once, so the system rebuilds its displays with screen0 under its own control, and the
+        // surface is made again only after this (the display it sits on is made again too).
+        u64  dockSettleUntilMs   = 0;
+        bool dockRemake          = false;   // the surface is closed for docking and made again then
+        u32  presentFails        = 0;       // presents failed in a row (the layer gone: made again)
         // One-time diagnostics
         bool loggedInput         = false;
         bool loggedPresent       = false;
@@ -2243,9 +2252,14 @@ namespace {
                 nextHidRetryMs = tMs + 500;
             }
 
-            if (!g_surface.isReady() && tMs >= nextViRetryMs) {
+            if (!g_surface.isReady() && tMs >= nextViRetryMs && (!dockRemake || tMs >= dockSettleUntilMs)) {
                 if (R_FAILED(g_surface.initialize(surfaceLog, nullptr)))
                     nextViRetryMs = tMs + 500;
+                else if (dockRemake) {
+                    dockRemake = false;
+                    logf("[vi2] image now %ux%u (made again after docking or undocking)\n",
+                         g_surface.frameWidth(), g_surface.frameHeight());
+                }
             }
 
             // HOME while an app runs: switch screen0 between Home Menu and the app,
@@ -2347,7 +2361,6 @@ namespace {
                         qsNextLogMs = tMs + kQsLogPollMs;
                         qsTouchDown = qsTouchOutside = false;
                         qsPrevB = true;    // (a B already down doesn't count)
-                        qsSawInput = false;
                         logf("[vi2] HOME held (quick settings): not counted; overlays off the screen until it closes\n");
                     }
                     prevHomeDown = down;
@@ -2459,6 +2472,7 @@ namespace {
             if (!modeWanted)
                 modeStale = true;
             else if (modeStale || tMs >= nextModeMs) {
+                const bool checkedLate = modeStale;   // (nothing was shown meanwhile)
                 modeStale  = false;
                 nextModeMs = tMs + 1000;
                 int mode = detectHandheld();
@@ -2467,15 +2481,39 @@ namespace {
                     mode = g_handheldNpad ? 1 : 0;
                 const int rot = (g_rotSetting >= 0) ? g_rotSetting : (mode == 1 ? 90 : 0);
                 if (mode != lastMode || rot != rotation) {
+                    const int lastModeBefore = lastMode;
                     logf("[vi2] %s (%s), rotation %d%s\n", mode == 1 ? "handheld" : "docked",
                          fromApm ? "apm" : "hid", rot, g_rotSetting >= 0 ? " (config)" : "");
                     lastMode = mode;
                     rotation = rot;
-                    // Docked or undocked while running: the image to match (square handheld,
-                    // 1920x1080 docked), made again in the memory set aside for it (setReserve).
+                    // The image to match (square handheld, 1920x1080 docked), made again in the
+                    // memory set aside for it (setReserve).
                     u32 wantW = 0, wantH = 0;
                     imageSizeFor(rot, &wantW, &wantH);
-                    if (g_surface.isReady() &&
+                    const bool firstCheck = (lastModeBefore == -2);
+                    if (!firstCheck) {
+                        // Docked or undocked while running. The system makes its displays again
+                        // (the panel or the TV) and gives screen0 to the new one: a route left on
+                        // through that kept the game off the TV (blank, and black behind every
+                        // overlay until the game was restarted), and a layer kept through
+                        // undocking was left on the old display (nothing shown until Ultrahand
+                        // reloaded). So the route goes off and the surface is closed now, whatever
+                        // its size, and made again once the system is done (dockSettleUntilMs).
+                        if (g_surface.isRouteEnabled())
+                            g_surface.setRouteEnabled(false);
+                        if (g_surface.isReady())
+                            g_surface.shutdown();
+                        g_surface.setResolution(wantW, wantH);
+                        dockRemake        = true;
+                        dockSettleUntilMs = tMs + (checkedLate ? 0 : kDockSettleMs);
+                        nextViRetryMs     = 0;
+                        presentFails      = 0;
+                        logf("[vi2] display changed: surface closed, made again in %llu ms at %ux%u\n",
+                             static_cast<unsigned long long>(dockSettleUntilMs - tMs), wantW, wantH);
+                        bufClean[0] = bufClean[1] = false;
+                        wasDisplaying = false;     // drawn whole again, and the route enabled after it
+                        s_layoutValid = false;
+                    } else if (g_surface.isReady() &&
                         (wantW != g_surface.frameWidth() || wantH != g_surface.frameHeight())) {
                         g_surface.shutdown();
                         g_surface.setResolution(wantW, wantH);
@@ -2488,6 +2526,8 @@ namespace {
                         bufClean[0] = bufClean[1] = false;
                         wasDisplaying = false;     // drawn whole again, and the route enabled after it
                         s_layoutValid = false;
+                    } else if (!g_surface.isReady()) {
+                        g_surface.setResolution(wantW, wantH);   // (the retry makes it this size)
                     }
                 }
             }
@@ -2510,11 +2550,6 @@ namespace {
                 const bool touching = pollTouch(&tx, &ty);
                 inputActive = btns != 0 || touching;
                 if (qsOpen) {
-                    if ((btns != 0 || touching) && !qsSawInput) {
-                        qsSawInput = true;
-                        logf("[vi2] quick settings: input seen (buttons 0x%llx, touch %d at %u,%u)\n",
-                             static_cast<unsigned long long>(btns), touching ? 1 : 0, tx, ty);
-                    }
                     const bool bDown = (btns & HidNpadButton_B) != 0;
                     if (bDown && !qsPrevB)
                         closeQs("B");
@@ -2547,6 +2582,8 @@ namespace {
                     logf("[vi2] %s, visible=%d\n", chatHoldEdge ? "C held" : "combo pressed", isVisible() ? 1 : 0);
             } else {
                 prevCombo = false;
+                if (dockRemake)   // (closed for docking: no button left held for the overlay)
+                    publishInput(0, 0, 0, 0, 0, false, false, false, 0, 0);
             }
 
             // Never take input away from the app without a surface to show. A notification
@@ -2647,6 +2684,19 @@ namespace {
                         (void)hidsysSetAruidInput(false, app);
                     }
                 }
+            }
+
+            // The layer no longer takes frames (its display was made again under it): made again
+            if (g_surface.isReady() && presentFails >= kPresentFailLimit) {
+                logf("[vi2] %u presents failed in a row: surface made again\n", presentFails);
+                if (g_surface.isRouteEnabled())
+                    g_surface.setRouteEnabled(false);
+                g_surface.shutdown();
+                presentFails  = 0;
+                nextViRetryMs = tMs + 500;
+                bufClean[0] = bufClean[1] = false;
+                wasDisplaying = false;
+                s_layoutValid = false;
             }
 
             if (g_surface.isReady()) {
@@ -2798,6 +2848,12 @@ namespace {
                                  g_surface.frameWidth(), g_surface.frameHeight());
                         const u64 presentStartNs = armTicksToNs(armGetSystemTick());
                         const Result rc = g_surface.presentFrame(fullClear);
+                        if (R_FAILED(rc)) {
+                            if (presentFails++ == 0)
+                                logf("[vi2] present failed rc=0x%08x\n", rc);
+                        } else {
+                            presentFails = 0;
+                        }
                         // Frames shown and the time each took here, every 10 s while shown
                         const u64 doneNs = armTicksToNs(armGetSystemTick());
                         statDrawNs    += doneNs - drawStartNs;

@@ -21408,6 +21408,14 @@ namespace tsl {
             // opens and closes it per call again, as in 2.5.4.)
             
         
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // Switch 2: the overlay loader is a kaiHEN plugin, and HEN and every plugin are one
+            // program to HID, so they share the supported pad IDs and styles (the last program to
+            // set them wins). Keep HEN's set (every player and handheld, standard and system
+            // state): fewer would hide controllers from HEN's R check at a game's launch. Only
+            // Player 1 and handheld are read below, as on Switch 1.
+            padConfigureInput(8, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
+        #else
             // Allow only Player 1 and handheld mode
             HidNpadIdType id_list[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
             
@@ -21416,6 +21424,7 @@ namespace tsl {
             
             // Configure input for up to 2 supported controllers (P1 + Handheld)
             padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
+        #endif
             
             // Initialize separate pad states for both controllers
             auto pad_p1_ptr = std::make_unique<PadState>();
