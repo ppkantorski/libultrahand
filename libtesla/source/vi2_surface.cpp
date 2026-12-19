@@ -16,6 +16,7 @@
 
 #ifdef ULTRAHAND_OUNCE_BACKEND
 #include "vi2_surface.hpp"
+#include "ounce_backend.h"   // VI_LOGGING
 
 #include <cstdarg>
 #include <cstdio>
@@ -32,7 +33,8 @@ namespace ult {
         constexpr u64 kUqsKind     = 1ULL;
         constexpr u64 kUqsClientId = 0x4B484F56ULL;         // 'KHOV'
 
-        void logf(Vi2Surface::LogFn fn, void* user, const char* fmt, ...) {
+    #if VI_LOGGING
+        void surfaceLogf(Vi2Surface::LogFn fn, void* user, const char* fmt, ...) {
             if (!fn) return;
             char buf[192];
             va_list ap;
@@ -41,6 +43,10 @@ namespace ult {
             va_end(ap);
             fn(user, buf);
         }
+        #define VI2S_LOG(...) surfaceLogf(m_log_fn, m_log_user, __VA_ARGS__)
+    #else
+        #define VI2S_LOG(...) ((void)0)   // (the log is built in only with VI_LOGGING=1)
+    #endif
 
         u64 packName8(const char* s) {
             u64 v = 0;
@@ -297,12 +303,12 @@ namespace ult {
 
         const uint32_t totalBytes = bufferBytesFor(m_w, m_h);
         m_buf_bytes = totalBytes / kNumBufs;
-        logf(m_log_fn, m_log_user, "[vi2] init (%ux%u, total=0x%x)\n",
+        VI2S_LOG("[vi2] init (%ux%u, total=0x%x)\n",
              m_w, m_h, totalBytes);
 
         Result rc = openTipcService("vi2:v", &m_vi2v_root);
         if (R_FAILED(rc)) {
-            logf(m_log_fn, m_log_user, "[vi2] sm('vi2:v') failed rc=0x%08x\n", rc);
+            VI2S_LOG("[vi2] sm('vi2:v') failed rc=0x%08x\n", rc);
             shutdown();
             return rc;
         }
@@ -310,7 +316,7 @@ namespace ult {
 
         rc = grvOpenSelector(&m_vi2v_root, 7, &m_grv);
         if (R_FAILED(rc)) {
-            logf(m_log_fn, m_log_user, "[vi2] vi2:v sel=7 failed rc=0x%08x\n", rc);
+            VI2S_LOG("[vi2] vi2:v sel=7 failed rc=0x%08x\n", rc);
             shutdown();
             return rc;
         }
@@ -319,14 +325,14 @@ namespace ult {
         (void)grvUnbindProcessKeyed(&m_grv, kGrvProcKey);
         rc = grvBindProcessKeyed(&m_grv, kGrvProcKey, CUR_PROCESS_HANDLE);
         if (R_FAILED(rc)) {
-            logf(m_log_fn, m_log_user, "[vi2] bind keyed proc failed rc=0x%08x\n", rc);
+            VI2S_LOG("[vi2] bind keyed proc failed rc=0x%08x\n", rc);
             shutdown();
             return rc;
         }
 
         rc = grvCreateUserQuick(&m_grv, kUqsClientId, 0, &m_uqs, &m_uqs_slot);
         if (R_FAILED(rc)) {
-            logf(m_log_fn, m_log_user, "[vi2] create UserQuick failed rc=0x%08x\n", rc);
+            VI2S_LOG("[vi2] create UserQuick failed rc=0x%08x\n", rc);
             shutdown();
             return rc;
         }
@@ -345,7 +351,7 @@ namespace ult {
             m_fb_cap = m_fb_mem ? allocBytes : 0;
         }
         if (!m_fb_mem) {
-            logf(m_log_fn, m_log_user, "[vi2] aligned_alloc(0x%x) failed\n", allocBytes);
+            VI2S_LOG("[vi2] aligned_alloc(0x%x) failed\n", allocBytes);
             shutdown();
             return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
         }
@@ -355,7 +361,7 @@ namespace ult {
         rc = grvNvmapAllocKeyed(&m_grv, kGrvProcKey, reinterpret_cast<u64>(m_fb_mem),
                                 totalBytes, &m_nvmap_handle);
         if (R_FAILED(rc)) {
-            logf(m_log_fn, m_log_user, "[vi2] nvmap alloc failed rc=0x%08x\n", rc);
+            VI2S_LOG("[vi2] nvmap alloc failed rc=0x%08x\n", rc);
             shutdown();
             return rc;
         }
@@ -374,7 +380,7 @@ namespace ult {
 
         rc = grvRegisterImages241(&m_grv, reg);
         if (R_FAILED(rc)) {
-            logf(m_log_fn, m_log_user, "[vi2] register images failed rc=0x%08x\n", rc);
+            VI2S_LOG("[vi2] register images failed rc=0x%08x\n", rc);
             shutdown();
             return rc;
         }
@@ -444,7 +450,7 @@ namespace ult {
             }
             m_layer_select = true;
             opened = true;
-            logf(m_log_fn, m_log_user, "[vi2] ready on display '%s'\n", cname);
+            VI2S_LOG("[vi2] ready on display '%s'\n", cname);
             break;
         }
 
@@ -533,9 +539,11 @@ namespace ult {
     void Vi2Surface::refreshScreen0(bool prefer_home) {
         if (!m_vi2m2_open)
             return;
+        
         u64 app_pid = 0;
         u64 adraw_pid = 0;
         u64 qlaunch_pid = 0;
+
         if (R_SUCCEEDED(pmdmntInitialize())) {
             if (R_FAILED(pmdmntGetApplicationProcessId(&app_pid)))
                 app_pid = 0;
@@ -543,6 +551,7 @@ namespace ult {
             (void)pmdmntGetProcessId(&qlaunch_pid, 0x0400000000001000ULL);
             pmdmntExit();
         }
+        
         // No application only once none has been seen for a second: a single failed read
         // looked like the game closing and launching again (taken as "the game is in front").
         const u64 nowMs = armTicksToNs(armGetSystemTick()) / 1000000ULL;
@@ -557,17 +566,22 @@ namespace ult {
             const Result rc = m2RouteScreen(&m_vi2m2, packName8("screen0"), kUqsKind, s0_id);
             if (R_SUCCEEDED(rc)) {
                 if (m_vi2m2_enabled)   // (shown: what is behind the overlay now)
-                    logf(m_log_fn, m_log_user, "[vi2] behind the overlay: %s (pid %llu)\n",
+                    VI2S_LOG("[vi2] behind the overlay: %s (pid %llu)\n",
                          s0_id == app_pid ? "the application" : "the Home Menu",
                          static_cast<unsigned long long>(s0_id));
                 m_last_s0_id = s0_id;
+            #if VI_LOGGING
                 m_s0_fail_id = 0;
-            } else if (s0_id != m_s0_fail_id) {   // (retried every 250 ms; logged once)
-                logf(m_log_fn, m_log_user, "[vi2] routing %s (pid %llu) behind the overlay failed: rc=0x%08x\n",
+            #endif
+            }
+        #if VI_LOGGING
+            else if (s0_id != m_s0_fail_id) {   // (retried every 250 ms; logged once)
+                VI2S_LOG("[vi2] routing %s (pid %llu) behind the overlay failed: rc=0x%08x\n",
                      s0_id == app_pid ? "the application" : "the Home Menu",
                      static_cast<unsigned long long>(s0_id), rc);
                 m_s0_fail_id = s0_id;
             }
+        #endif
         }
     }
 
@@ -589,7 +603,9 @@ namespace ult {
         u64 slots = 0;
         if (R_FAILED(uqsGetAvailability(&m_uqs, m_layer_token, &slots)))
             return -1;
-        m_last_slots = slots;
+    #if VI_LOGGING
+        m_last_slots = slots;   // (for the log)
+    #endif
         return ((slots >> m_cur_buf) & 1u) ? 1 : 0;
     }
 
@@ -612,7 +628,9 @@ namespace ult {
         const u32 image_id = 1u + static_cast<u32>(m_cur_buf);
         const Result rc = uqsPresentLayer(&m_uqs, m_layer_token, m_cur_buf, image_id,
                                           frameWidth(), frameHeight(), &avail_slots);
-        ++m_present_count;
+    #if VI_LOGGING
+        ++m_present_count;      // (for the log)
+    #endif
         m_cur_buf ^= 1u;
         return rc;
     }

@@ -21,6 +21,7 @@
 
 #include <kaihen.h>
 #include <cstring>
+#include <strings.h>   // strcasecmp
 #include <cstdio>
 #include <vector>
 #include <algorithm>
@@ -64,10 +65,11 @@ namespace ult::module {
             return true;
         }
 
-        // Ultrahand runs in ovll's process: stopping it would end Ultrahand mid-command
+        // Ultrahand runs in the loader's process: stopping it would end Ultrahand mid-command.
+        // The loader's plugin is "nx-ovlloader" ("ovll" up to 2.0.4). (Case-insensitive, as
+        // the SD card's file names.)
         bool isSelf(const std::string& name) {
-            return name.size() == 4 && (name[0] | 0x20) == 'o' && (name[1] | 0x20) == 'v' &&
-                   (name[2] | 0x20) == 'l' && (name[3] | 0x20) == 'l';
+            return strcasecmp(name.c_str(), "nx-ovlloader") == 0 || strcasecmp(name.c_str(), "ovll") == 0;
         }
 
         void log([[maybe_unused]] const std::string& line) {

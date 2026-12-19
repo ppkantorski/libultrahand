@@ -27,6 +27,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <arm_neon.h>
+#ifdef ULTRAHAND_OUNCE_BACKEND
+#include "ounce_backend.h"   // uhBackendLog
+#endif
 
 namespace ult::anim {
 
@@ -52,16 +55,25 @@ namespace ult::anim {
         }
         constexpr u32 kWrap = 0xFFFFFFFFu;                         // ring marker: continue at 0
 
-        // Block rows a decode wrote (lo..hi): only those need copying between the buffers
+        // Block rows a decode wrote (lo..hi): only those need copying between the buffers. And
+        // the block columns (clo..chi), for the renderer: only that rectangle is composed again.
         struct RowSpan {
-            u32 lo = ~0u, hi = 0;
+            u32 lo = ~0u, hi = 0, clo = ~0u, chi = 0;
 
             void add(u32 block) {
-                const u32 row = block / kBW;
+                const u32 row = block / kBW, col = block - row * kBW;
                 if (row < lo) lo = row;
                 if (row > hi) hi = row;
+                if (col < clo) clo = col;
+                if (col > chi) chi = col;
             }
-            void all() { lo = 0; hi = kBH - 1; }
+            // Blocks first..last in order (a run): whole rows between
+            void addRun(u32 first, u32 last) {
+                add(first);
+                add(last);
+                if (first / kBW != last / kBW) { clo = 0; chi = kBW - 1; }
+            }
+            void all() { lo = 0; hi = kBH - 1; clo = 0; chi = kBW - 1; }
             bool empty() const { return lo > hi; }
         };
 
@@ -94,6 +106,8 @@ namespace ult::anim {
         u32    s_readyLen = 0;                                     // valid when Ready
         bool   s_readyBad = false;
         RowSpan s_readySpan;                                       // rows the decode changed
+        u32    s_chgGen = 0;                                       // wallpaperGeneration frame() set last,
+        RowSpan s_chgSpan;                                         // and the block rows that changed for it
         u32    s_readyGen = 0;                                     // wallpaperGeneration at decode time
         u32    s_syncGen = 0;                                      // wallpaperGeneration s_back was copied from
         Thread s_decThread{};
@@ -385,8 +399,7 @@ namespace ult::anim {
                             if (pos + cnt > kBlocks || q + size_t(cnt) * kBlockBytes > end) return false;
 
                             if (span && cnt) {
-                                span->add(pos);
-                                span->add(pos + cnt - 1);
+                                span->addRun(pos, pos + cnt - 1);
                             }
                             for (u32 j = 0; j < cnt; ++j) {
                                 putBlock<kFull>(wall, pos++, q, adj);
@@ -846,6 +859,19 @@ namespace ult::anim {
         }
     }
 
+#if defined(ULTRAHAND_OUNCE_BACKEND) && VI_LOGGING
+    // Into vi2.log: an animated wallpaper that found no room (drawn black until the next one)
+    static void animLogNoRoom(const char* what, u64 bytes) {
+        char line[128];
+        std::snprintf(line, sizeof(line), "[ultrahand] animated wallpaper: no room for its %s (%llu KiB, %llu KiB free)\n",
+                      what, static_cast<unsigned long long>(bytes / 1024),
+                      static_cast<unsigned long long>(ounceFreeHeapBytes() / 1024));
+        uhBackendLog(line);
+    }
+#else
+    #define animLogNoRoom(what, bytes) ((void)0)   // (the VI2 log: VI_LOGGING=1 only)
+#endif
+
     [[gnu::noinline]] bool startFromPath(const std::string& path, bool resume) {
         stop();
         if (path.empty()) return false;
@@ -905,6 +931,38 @@ namespace ult::anim {
             s_ringSize = static_cast<u32>((want + 0xFFFFu) & ~u64(0xFFFFu));
         }
 
+        const bool full = fullColorWallpaper;
+        const size_t pictureBytes = size_t(kW) * kH * (full ? 3 : 2);
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // Switch 2 (no shared pool: plain malloc): the picture, the largest block (2.1 MB for a
+        // 672x1080 clip in full colour), is taken first, while the hole the last wallpaper left
+        // is still whole; the ring taken first could split it and leave no room for the picture
+        // (a black wallpaper). A ring that finds no room at its size is tried at its smallest.
+        if (!wallpaperData.resize(pictureBytes)) {               // no memory: no wallpaper
+            animLogNoRoom("picture", pictureBytes);
+            closeAll();
+            return false;
+        }
+        s_ring = static_cast<u8*>(glass::sharedAlloc(glass::PoolUser::Wallpaper, s_ringSize));
+        if (!s_ring) {
+            u64 least = 256u * 1024u;
+            if (least < u64(s_maxRec) + 8) least = u64(s_maxRec) + 8;
+            least = (least + 0xFFFFu) & ~u64(0xFFFFu);
+            if (least < s_ringSize) {
+                s_ringSize = static_cast<u32>(least);
+                s_ring = static_cast<u8*>(glass::sharedAlloc(glass::PoolUser::Wallpaper, s_ringSize));
+            }
+        }
+        if (!s_ring) {
+            animLogNoRoom("ring", s_ringSize);
+            closeAll();
+            wallpaperData.release();
+            setWallpaperBaked(kNoWallAdjust);
+            return false;
+        }
+        s_wPos.store(0);
+        s_rPos.store(0);
+    #else
         s_ring = static_cast<u8*>(glass::sharedAlloc(glass::PoolUser::Wallpaper, s_ringSize));   // the block shared with the glass
         if (!s_ring) {
             closeAll();
@@ -913,14 +971,15 @@ namespace ult::anim {
         s_wPos.store(0);
         s_rPos.store(0);
 
-        // Resume where the last overlay left off if its state matches. Otherwise decode the
-        // first frame (a KEY) right now, so the wallpaper is complete from the start, and the
-        // reader carries on from record 1 (read here together with this one's payload).
-        const bool full = fullColorWallpaper;
-        if (!wallpaperData.resize(size_t(kW) * kH * (full ? 3 : 2))) {   // no memory: no wallpaper
+        if (!wallpaperData.resize(pictureBytes)) {               // no memory: no wallpaper
             closeAll();
             return false;
         }
+    #endif
+
+        // Resume where the last overlay left off if its state matches. Otherwise decode the
+        // first frame (a KEY) right now, so the wallpaper is complete from the start, and the
+        // reader carries on from record 1 (read here together with this one's payload).
 
         // The adjustments are baked into every decoded block (image_fx.hpp)
         s8 want[WA_COUNT];
@@ -1102,6 +1161,8 @@ namespace ult::anim {
                 else
                     memcpy(s_back, wallpaperData.data(), s_backSize);
                 s_syncGen = wallpaperGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+                s_chgGen  = s_syncGen;
+                s_chgSpan = span;
             } else if (self && gen != s_syncGen) {
                 memcpy(s_back, wallpaperData.data(), s_backSize);
                 s_syncGen = gen;
@@ -1141,6 +1202,7 @@ namespace ult::anim {
     #endif
         bool changed = false;
         u32 decoded = 0;
+        RowSpan span;                                              // rows changed, all decodes
 
         while (now + kSlackNs >= s_nextDueNs && decoded < 3) {
             const s64 err = static_cast<s64>(now) - static_cast<s64>(s_nextDueNs);   // + late, - early
@@ -1157,8 +1219,8 @@ namespace ult::anim {
             }
 
             if (rec[0] != 0) {
-                const bool ok = full ? decodeRecord<true>(wallpaperData.data(), rec, len, adj)
-                                     : decodeRecord<false>(wallpaperData.data(), rec, len, adj);
+                const bool ok = full ? decodeRecord<true>(wallpaperData.data(), rec, len, adj, &span)
+                                     : decodeRecord<false>(wallpaperData.data(), rec, len, adj, &span);
 
                 // Malformed: keep the last frame
                 if (!ok) {
@@ -1196,8 +1258,11 @@ namespace ult::anim {
         #endif
         }
 
-        // Full colour: compose again
-        if (changed) wallpaperGeneration.fetch_add(1, std::memory_order_acq_rel);
+        // Full colour: compose again (only the rows that changed: changedRows)
+        if (changed) {
+            s_chgGen  = wallpaperGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+            s_chgSpan = span;
+        }
 
     #if USING_LIVE_LOGGING_DIRECTIVE
         // One line every ~5 s
@@ -1214,6 +1279,15 @@ namespace ult::anim {
             }
         }
     #endif
+    }
+
+    bool changedRect(u32 gen, u32& x0, u32& x1, u32& y0, u32& y1) {
+        if (gen != s_chgGen || s_chgSpan.empty() || !s_active.load(std::memory_order_acquire)) return false;
+        x0 = s_chgSpan.clo * 4;
+        x1 = (s_chgSpan.chi + 1) * 4;
+        y0 = s_chgSpan.lo * 4;
+        y1 = (s_chgSpan.hi + 1) * 4;
+        return true;
     }
 
 } // namespace ult::anim

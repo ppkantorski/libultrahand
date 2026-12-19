@@ -21,6 +21,13 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// The VI2 log (sdmc:/kaihen/vi2.log) and everything kept only for it: built in only with
+// VI_LOGGING=1 (make VI_LOGGING=1, see ultrahand_switch2.mk), for debugging. Off, a log call
+// and its arguments compile to nothing.
+#ifndef VI_LOGGING
+#define VI_LOGGING 0
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -44,62 +51,112 @@ typedef struct UltrahandBackendInput {
     uint64_t touch_start_tick;
 } UltrahandBackendInput;
 
-/// Implemented by vi2_backend.cpp.
+// Implemented by vi2_backend.cpp.
 void uhBackendSubmitFrame(const uint16_t* rgba4444, uint16_t width, uint16_t height);
-/// A full-colour image drawn in the frame being made (a notification icon): x, y, w, h in
-/// frame pixels; rgba8888 straight (R, G, B, A bytes), w x h, as drawn; hires (optional, null
-/// for none): the same image larger, hiresSide x hiresSide, shown at the screen's resolution
-/// over the w x h box; key: changes when the image does. Its opaque pixels keep their 8 bits
-/// on screen where the frame still shows the image (the frame has it as RGBA4444 too, as
-/// drawn). Up to 8 per frame, until the frame is handed over (uhBackendSubmitFrame).
+
+// A full-colour image drawn in the frame being made (a notification icon): x, y, w, h in
+// frame pixels; rgba8888 straight (R, G, B, A bytes), w x h, as drawn; hires (optional, null
+// for none): the same image larger, hiresSide x hiresSide, shown at the screen's resolution
+// over the w x h box; key: changes when the image does. Its opaque pixels keep their 8 bits
+// on screen where the frame still shows the image (the frame has it as RGBA4444 too, as
+// drawn). Up to 8 per frame, until the frame is handed over (uhBackendSubmitFrame).
 void uhBackendFrameImage(int16_t x, int16_t y, uint16_t w, uint16_t h, const uint8_t* rgba8888,
                          const uint8_t* hires, uint16_t hiresSide, uint32_t key);
-/// An image the overlay keeps on screen for a while (sys-tune's album art), drawn at the
-/// screen's resolution: w x h in frame pixels, its larger version hiresSide x hiresSide.
-/// Returns its key (0: no memory) and, in *ref4444 and *hires8888, buffers the backend owns:
-/// the overlay fills *ref4444 with the image's RGBA4444 as it draws it in the frame (w x h)
-/// and *hires8888 with the larger version (RGBA8888 straight: R, G, B, A bytes), before it
-/// first shows it. Shown in each frame drawn with uhBackendFrameImageRef (where it is drawn,
-/// fully opaque: not while fading); freed with uhBackendImageRelease (the buffers with it).
+
+// An image the overlay keeps on screen for a while (sys-tune's album art), drawn at the
+// screen's resolution: w x h in frame pixels, its larger version hiresSide x hiresSide.
+// Returns its key (0: no memory) and, in *ref4444 and *hires8888, buffers the backend owns:
+// the overlay fills *ref4444 with the image's RGBA4444 as it draws it in the frame (w x h)
+// and *hires8888 with the larger version (RGBA8888 straight: R, G, B, A bytes), before it
+// first shows it. Shown in each frame drawn with uhBackendFrameImageRef (where it is drawn,
+// fully opaque: not while fading); freed with uhBackendImageRelease (the buffers with it).
 uint32_t uhBackendImageCreate(uint16_t w, uint16_t h, uint16_t hiresSide, uint16_t** ref4444, uint8_t** hires8888);
 void uhBackendFrameImageRef(int16_t x, int16_t y, uint32_t key);
 void uhBackendImageRelease(uint32_t key);
-/// A rounded rectangle's outline drawn in the frame being made, drawn by the backend at the
-/// surface's resolution instead of from the frame (a 1 px line scaled up 1.5x came out uneven):
-/// x, y, w, h, radius and width in frame pixels; the colour straight RGBA8888 (R in the low
-/// byte; its alpha includes any fade). Up to 8 per frame, over everything else.
+
+// A rounded rectangle's outline drawn in the frame being made, drawn by the backend at the
+// surface's resolution instead of from the frame (a 1 px line scaled up 1.5x came out uneven):
+// x, y, w, h, radius and width in frame pixels; the colour straight RGBA8888 (R in the low
+// byte; its alpha includes any fade). Up to 8 per frame, over everything else.
 void uhBackendFrameOutline(float x, float y, float w, float h, float radius, float width, uint32_t rgba8888);
+
+// Full colour (Switch 1's full-colour layer): the frame being made is drawn over an 8-bit
+// wallpaper, which the backend puts under it as the frame is copied out, at 8 bits per channel.
+// rgb: pre-multiplied RGB, 3 bytes a pixel, w x h: the frame's size, or 2/3 of it (448x720
+// under a 672x1080 frame: upscaled 1.5x here, as Tesla's 4-bit wallpaper is). The frame's
+// pixels go over it as Tesla's own blend would put them over a 4-bit wallpaper (colour =
+// frame + wallpaper x (1 - frame alpha), alpha = frame alpha + bgA8 x (1 - frame alpha)), the
+// wallpaper faded by op8 (the overlay's opacity). key changes whenever the picture's pixels
+// do. For the frame being drawn, until it is handed over (uhBackendSubmitFrame); a frame
+// without one has no wallpaper. The memory is read until the frame is taken.
+// region (optional, null: the whole frame): where it shows, in frame pixels (as Switch 1's
+// Renderer::s_fcClipY0/Y1, s_fcWallRowOff and s_fcCutTop/Bot): only rows [clip_y0, clip_y1);
+// frame row y shows the wallpaper's row y + row_off (clamped to it); and the first cut_top_n /
+// last cut_bot_n of those rows have their wallpaper scaled by an N x N coverage (255: whole)
+// over their first N pixels and, mirrored, their last N (a window's rounded corners). The
+// coverage is read until the frame is taken.
+// changed_from (non-zero): the picture is the one of key changed_from with only its pixels
+// [changed_x0, changed_x1) x [changed_y0, changed_y1) (the wallpaper's own) changed: an
+// animated wallpaper's next frame. Only those are composed again, when changed_from is the key
+// last shown.
+typedef struct {
+    uint16_t       clip_y0, clip_y1;
+    int16_t        row_off;
+    uint8_t        cut_top_n, cut_bot_n;
+    const uint8_t* cut_top;
+    const uint8_t* cut_bot;
+    uint64_t       changed_from;
+    uint16_t       changed_x0, changed_x1, changed_y0, changed_y1;
+} UltrahandBackendWallRegion;
+void uhBackendFrameWallpaper(const uint8_t* rgb, uint16_t w, uint16_t h, uint8_t op8, uint8_t bgA8, uint64_t key,
+                             const UltrahandBackendWallRegion* region);
+
+// The wallpaper memory is about to be freed or reused: no frame reads it from now on (a copy
+// in progress is waited for). The frames are drawn again without it.
+void uhBackendWallpaperGone(void);
 void uhBackendSetVisible(bool visible);
+
 // Whether the overlay holds input while shown (tsl::hlp::requestForeground): false gives it
 // to the game and the system, the overlay still shown and still reading it.
 void uhBackendSetInputClaimed(bool claimed);
-/// The theme's background alpha (0-15): the backend corrects that alpha alone, at 8 bits,
-/// for the Switch 2 overlay plane (vi2_backend.cpp, g_alphaGamma).
+
+// The theme's background alpha (0-15): the backend corrects that alpha alone, at 8 bits,
+// for the Switch 2 overlay plane (vi2_backend.cpp, g_alphaGamma).
 void uhBackendSetBackgroundAlpha(uint8_t alpha4);
-/// A notification is drawn while the overlay is hidden: show the frames (input stays with
-/// the game). Called for every such frame; lapses on its own 300 ms after the last.
+
+// A notification is drawn while the overlay is hidden: show the frames (input stays with
+// the game). Called for every such frame; lapses on its own 300 ms after the last.
 void uhBackendSetPromptVisible(bool visible);
 void uhBackendSetLayerPos(int16_t x, int16_t y);
 void uhBackendGetInput(UltrahandBackendInput* out);
-/// HOME (hide_pressed) left the overlay shown (a game session that keeps it): what is behind
-/// the overlay follows the switch between game and Home Menu at once.
+
+// HOME (hide_pressed) left the overlay shown (a game session that keeps it): what is behind
+// the overlay follows the switch between game and Home Menu at once.
 void uhBackendOverlayStays(void);
-/// Tesla's vsync wait, after submitting: returns when the host thread has read the submitted
-/// frame (it reads it from Tesla's buffer, which Tesla must not draw into before), or after
-/// timeout_ns, taking the frame back then (uhBackendReclaimFrame).
+
+// Tesla's vsync wait, after submitting: returns when the host thread has read the submitted
+// frame (it reads it from Tesla's buffer, which Tesla must not draw into before), or after
+// timeout_ns, taking the frame back then (uhBackendReclaimFrame).
 void uhBackendWaitFrameTaken(uint64_t timeout_ns);
-/// The submitted frame's buffer is Tesla's again (the host thread will not read it): called
-/// before drawing into it, and before freeing it.
+
+// The submitted frame's buffer is Tesla's again (the host thread will not read it): called
+// before drawing into it, and before freeing it.
 void uhBackendReclaimFrame(void);
-/// True once the host thread has opened HID (npads), which haptics need.
+
+// True once the host thread has opened HID (npads), which haptics need.
 bool uhBackendHidReady(void);
-/// True while the lock screen is up and Feature Settings' On Lock Screen is off: nothing is
-/// shown and no notification is taken up until it is passed.
+
+// True while the lock screen is up and Feature Settings' On Lock Screen is off: nothing is
+// shown and no notification is taken up until it is passed.
 bool uhBackendLockScreenUp(void);
+#if VI_LOGGING
 void uhBackendLog(const char* msg);
+#else
+#define uhBackendLog(msg) ((void)0)
+#endif
 void uhBackendSetNextOverlay(const char* path, const char* args);
 
-/// The overlay's entry (tesla.hpp, TESLA_INIT_IMPL): its services, its main(), their exit.
+// The overlay's entry (tesla.hpp, TESLA_INIT_IMPL): its services, its main(), their exit.
 int  ultrahandOunceMain(int argc, char* argv[]);
 
 #ifdef __cplusplus

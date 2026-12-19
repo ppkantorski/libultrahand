@@ -19,6 +19,10 @@
 #   CFLAGS += -DULTRAHAND_NO_CURL=1             an overlay that downloads nothing:
 #                                               no curl/mbedtls (drop them from LIBS too)
 #   CFLAGS += -DULTRAHAND_OUNCE_MIN_HEAP_MB=10  features as with at least this heap
+#
+# Debugging only: make ounce VI_LOGGING=1 builds in the VI2 log (sdmc:/kaihen/vi2.log),
+# its statistics and config.ini's ounce_hid_probe. Without it (release builds) none of
+# that is compiled. Run make clean when switching, as the objects do not track it.
 #---------------------------------------------------------------------------------
 ifeq ($(SWITCH2),1)
 
@@ -30,6 +34,9 @@ ULTRA_SWITCH1_ARCH := $(ARCH)
 ARCH := $(SWITCH2_CPU) -mtp=soft -fPIE
 
 ULTRA_SWITCH2_DEFINES := -DULTRAHAND_OUNCE_BACKEND=1
+ifeq ($(VI_LOGGING),1)
+ULTRA_SWITCH2_DEFINES += -DVI_LOGGING=1
+endif
 
 CFLAGS   := $(subst $(ULTRA_SWITCH1_ARCH),$(ARCH),$(CFLAGS)) $(ULTRA_SWITCH2_DEFINES)
 CXXFLAGS := $(subst $(ULTRA_SWITCH1_ARCH),$(ARCH),$(CXXFLAGS)) $(ULTRA_SWITCH2_DEFINES)

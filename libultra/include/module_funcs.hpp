@@ -74,7 +74,7 @@ namespace ult::module {
 
     // Starts it at boot or not: off makes flags/manual.flag, on removes it; toolbox.json is
     // never written. Nothing runs or stops. True when the setting is as asked. Refused for
-    // "ovll" (without the loader, no overlay would start after a reboot).
+    // the loader, "nx-ovlloader" or "ovll" (without the loader, no overlay would start after a reboot).
     bool setAutoStart(const std::string& name, bool autoStart);
 
     // Moves a loose /kaihen/plugins/<name>.nso into its folder (replacing the one there, as
@@ -95,11 +95,11 @@ namespace ult::module {
     bool start(const std::string& name);
 
     // Asks it to close (HEN waits up to 5 seconds), then ends it if it still runs; force: ends
-    // it at once. Fails when it does not run. Refused for "ovll" (Ultrahand's own process) and
+    // it at once. Fails when it does not run. Refused for the loader (Ultrahand's own process) and
     // for a static module.
     bool stop(const std::string& name, bool force = false);
 
-    // Stops it if it runs (as stop), then starts it from its current file. Refused for "ovll"
+    // Stops it if it runs (as stop), then starts it from its current file. Refused for the loader
     // and for a static module.
     bool restart(const std::string& name, bool force = false);
 

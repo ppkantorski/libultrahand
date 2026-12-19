@@ -96,7 +96,10 @@ namespace ult {
     extern const std::string ULTRAHAND_REPO_URL;
     extern const std::string INCLUDED_THEME_FOLDER_URL;
     extern const std::string LATEST_RELEASE_INFO_URL;
+    extern const std::string UPDATER_INI_NAME;     // update.ini (Switch 2: update-ounce.ini)
+    extern const std::string UPDATER_SDOUT_NAME;   // sdout.zip (Switch 2: sdout-ounce.zip)
     extern const std::string LATEST_UPDATER_INI_URL;
+    extern const std::string LATEST_SDOUT_ZIP_URL;
     extern const std::string UPDATER_PAYLOAD_URL;
     
     extern const std::string LAUNCH_ARGS_STR;

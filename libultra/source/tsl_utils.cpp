@@ -1292,6 +1292,9 @@ namespace ult {
     WallpaperBuffer wallpaperData;
 
     bool WallpaperBuffer::resize(size_t n) {
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        uhBackendWallpaperGone();   // full colour: the backend reads no frame's wallpaper from here
+    #endif
         if (n > m_cap) {
             release();
             m_data = static_cast<u8*>(glass::sharedAlloc(glass::PoolUser::Wallpaper, n));
@@ -1304,6 +1307,9 @@ namespace ult {
     }
 
     void WallpaperBuffer::release() {
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        if (m_data) uhBackendWallpaperGone();   // (see resize)
+    #endif
         glass::sharedFree(m_data);
         m_data = nullptr;
         m_size = m_cap = 0;
@@ -1514,13 +1520,17 @@ namespace ult {
     static void loadHidpiWallpaperScaled(const std::string& filePath) {
         constexpr u32 SW = kHiWallW, DW = 448, DH = 720;
         constexpr size_t kIn = size_t(SW) * 4 * 3, kOut = size_t(DW) * 4 * 2;   // 3 rows in, 2 out
+        // Full colour: 8-bit pre-multiplied RGB (as loadWallpaperFile), the adjustments baked in
+        // after the load (bakeLoadedWallpaper)
+        const bool full = fullColorWallpaper;
         s8 t[WA_COUNT];
         wallpaperAdjustTarget(t);
-        setWallpaperBaked(t);
-        const WallAdj* const adj = wallpaperBakedAdj.on ? &wallpaperBakedAdj : nullptr;
+        if (full) setWallpaperBaked(kNoWallAdjust);
+        else      setWallpaperBaked(t);
+        const WallAdj* const adj = (!full && wallpaperBakedAdj.on) ? &wallpaperBakedAdj : nullptr;
         FILE* f = fopen(filePath.c_str(), "rb");
         u8* const buf = static_cast<u8*>(malloc(kIn + kOut));
-        bool ok = f && buf && wallpaperData.resize(size_t(DW) * DH * 2);
+        bool ok = f && buf && wallpaperData.resize(size_t(DW) * DH * (full ? 3 : 2));
         if (f) setvbuf(f, nullptr, _IOFBF, 32768);
         u8* dst = ok ? wallpaperData.data() : nullptr;
         const uint8x8_t mask = vdup_n_u8(0xF0);
@@ -1543,6 +1553,18 @@ namespace ult {
                     d1[d + 4 + c] = static_cast<u8>((p11 + 2 * p12 + 2 * p21 + 4 * p22 + 4) / 9);
                 }
             }
+            if (full) {                                    // the two rows, pre-multiplied RGB
+                for (u32 i = 0; i < kOut; i += 32) {
+                    const uint8x8x4_t v = vld4_u8(d0 + i);
+                    auto pm = [&](uint8x8_t c) {          // c * a / 255, rounded
+                        const uint16x8_t t = vmull_u8(c, v.val[3]);
+                        return vrshrn_n_u16(vsraq_n_u16(t, t, 8), 8);
+                    };
+                    vst3_u8(dst, uint8x8x3_t{{ pm(v.val[0]), pm(v.val[1]), pm(v.val[2]) }});
+                    dst += 24;
+                }
+                continue;
+            }
             // The two rows to RGBA4444 (as loadRGBA8888toRGBA4444), 8 px at a time
             for (u32 i = 0; i < kOut; i += 32) {
                 uint8x8x4_t v = vld4_u8(d0 + i);
@@ -1559,6 +1581,8 @@ namespace ult {
         if (!ok) {
             wallpaperData.release();
             setWallpaperBaked(kNoWallAdjust);
+        } else if (full) {
+            bakeLoadedWallpaper();
         }
         wallpaperGeneration.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -1638,6 +1662,13 @@ namespace ult {
     }
 
     static constexpr size_t kFullWallBytes = size_t(448) * 720 * 3;
+    // An 8-bit wallpaper's size: 448x720, or 672x1080 (Switch 2 HiDPI, full colour)
+    static inline bool fullWallSize(size_t n) {
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        if (n == size_t(kHiWallW) * kHiWallH * 3) return true;
+    #endif
+        return n == kFullWallBytes;
+    }
     static bool anyAdjustValues(const s8 (&v)[WA_COUNT]) {
         for (u32 i = 0; i < WA_COUNT; ++i) if (v[i]) return true;
         return false;
@@ -1646,9 +1677,9 @@ namespace ult {
     void bakeLoadedWallpaper() {
         s8 t[WA_COUNT];
         wallpaperAdjustTarget(t);
-        if (wallpaperData.size() != kFullWallBytes) { setWallpaperBaked(kNoWallAdjust); return; }
+        if (!fullWallSize(wallpaperData.size())) { setWallpaperBaked(kNoWallAdjust); return; }
         setWallpaperBaked(t);
-        wallAdjBuffer(wallpaperBakedAdj, wallpaperData.data(), kFullWallBytes / 3);
+        wallAdjBuffer(wallpaperBakedAdj, wallpaperData.data(), wallpaperData.size() / 3);
     }
 
     // Runs f with the wallpaper to itself (same handshake as reloadWallpaper: no frame
@@ -1686,11 +1717,11 @@ namespace ult {
         // (4-bit: 448x720, or 672x1080 on a HiDPI frame)
         const bool fourBit = !fullColorWallpaper && (wallpaperData.size() == size_t(448) * 720 * 2 ||
                                                      wallpaperData.size() == size_t(kHiWallW) * kHiWallH * 2);
-        if (!fourBit && wallpaperData.size() != kFullWallBytes) { setWallpaperBaked(kNoWallAdjust); return; }   // nothing drawn
+        if (!fourBit && !fullWallSize(wallpaperData.size())) { setWallpaperBaked(kNoWallAdjust); return; }   // nothing drawn
         if (!anyAdjust(wallpaperBaked)) {                 // plain picture: bake in place
             setWallpaperBaked(t);
             if (fourBit) wallAdjBuffer4444(wallpaperBakedAdj, wallpaperData.data(), wallpaperData.size() / 2);
-            else         wallAdjBuffer(wallpaperBakedAdj, wallpaperData.data(), kFullWallBytes / 3);
+            else         wallAdjBuffer(wallpaperBakedAdj, wallpaperData.data(), wallpaperData.size() / 3);
             return;
         }
         // Something else is baked in: the plain wallpaper again (a still one from the SD card,
@@ -2506,11 +2537,13 @@ namespace ult {
         #endif
             heapSizeCache.cachedSize  = static_cast<OverlayHeapSize>(size);
             heapSizeCache.initialized = true;
+        #if VI_LOGGING
             char line[96];
             std::snprintf(line, sizeof(line), "[ultrahand] memory free %llu KiB: treated as a %llu MB heap\n",
                           static_cast<unsigned long long>(freeBytes / 1024),
                           static_cast<unsigned long long>(size / (1024 * 1024)));
             uhBackendLog(line);
+        #endif
             return heapSizeCache.cachedSize;
         }
     #endif
@@ -2631,7 +2664,11 @@ namespace ult {
         // Read once found (the SD card may not be mounted yet on an early call: asked again)
         static std::string s_version;
         if (s_version.empty())
-            s_version = cleanVersionLabel(ult::module::version("ovll", "nx-ovlloader"));
+        {
+            s_version = cleanVersionLabel(ult::module::version("nx-ovlloader", "nx-ovlloader"));
+            if (s_version.empty())   // (up to 2.0.4 its plugin was "ovll")
+                s_version = cleanVersionLabel(ult::module::version("ovll", "nx-ovlloader"));
+        }
         if (!s_version.empty())
             return s_version;
     #endif

@@ -2439,6 +2439,31 @@ namespace tsl {
 
         #ifdef ULTRAHAND_OUNCE_BACKEND
             static inline s8 s_ounceWallA = -1;   // wallpaper alpha drawn this frame, -1 = none
+            // Full colour (as Switch 1's full-colour layer above 8 MB): the wallpaper is kept at 8
+            // bits (ult::fullColorWallpaper) and the backend puts it under the frame as it copies
+            // it out (uhBackendFrameWallpaper), at the frame's size (HiDPI too). Set in init().
+            static inline bool s_ounceFullColor = false;
+            // The same options as s_fcCutTop/Bot for a HiDPI frame: the corners' coverage at its
+            // physical size (s_fcClipY0/Y1 and s_fcWallRowOff stay logical: scaled 1.5x here).
+            // Without them a HiDPI frame's wallpaper region has square corners.
+            static inline const u8* s_ounceCutTop = nullptr;
+            static inline const u8* s_ounceCutBot = nullptr;
+            static inline u8 s_ounceCutTopN = 0, s_ounceCutBotN = 0;
+            // The wallpaper with the colour sliders' values applied while they are in live preview
+            // (8-bit, the wallpaper's size): made again when a value or the picture changes
+            static inline u8*    s_ounceAdj8 = nullptr;
+            static inline size_t s_ounceAdj8Bytes = 0;
+            static inline u64    s_ounceAdj8Key = 0;
+            static inline bool   s_ounceAdj8Valid = false;
+            static inline size_t s_ounceAdj8NoRoom = 0;   // the size that found no room (this preview)
+            static void ounceFreeAdj8() {
+                if (!s_ounceAdj8) return;
+                uhBackendWallpaperGone();   // (the backend may read it until then)
+                std::free(s_ounceAdj8);
+                s_ounceAdj8 = nullptr;
+                s_ounceAdj8Bytes = 0;
+                s_ounceAdj8Valid = false;
+            }
 
         #endif
             /**
@@ -2549,6 +2574,31 @@ namespace tsl {
                 return static_cast<u8>((x * 273u + 2048u) >> 12);
             }
 
+            // The shape blend (per channel div15r(dst * (15 - a) + colour * a), alpha a +
+            // div15r(dst.a * (15 - a))) for all four channels at once: the pixel's r, g, b, a are
+            // spread to the four 16-bit lanes of a 64-bit word, one multiply-add blends them all,
+            // and one multiply gathers the results back. Bit-identical to the per-channel blend
+            // for every pixel, colour and alpha (checked exhaustively, 16 x 4096 x 65536 cases),
+            // with 3 multiplies instead of 7 and about 40% fewer instructions.
+            //   colour lanes: s * ((15 - a) * 273) + c * a * 273 + 2048 = x * 273 + 2048, x <= 225
+            //   alpha lane:   s * ((15 - a) * 273) + a * 4096 + 2048 = (a + div15r(s * (15 - a))) << 12
+            // Both stay below 2^16, so no lane carries into the next; each result is its lane's top
+            // 4 bits, and the gather multiply moves lane i's to bits 4i of the top 16 (no two of its
+            // partial products meet, so nothing carries there either). a must be 0..15.
+            static inline u64 __attribute__((always_inline)) spread4444(u64 v) {
+                v |= v << 12;
+                v |= v << 24;
+                return v & 0x000F000F000F000Full;
+            }
+            // The colour's part, the same for every pixel it is blended over (rgba's alpha unused)
+            static inline u64 __attribute__((always_inline)) blendKey(const u16 rgba, const u32 a) {
+                return spread4444(rgba & 0x0FFFu) * (a * 273u) + 0x0800080008000800ull + (static_cast<u64>(a) << 60);
+            }
+            static inline u16 __attribute__((always_inline)) blend4444(const u16 dst, const u64 key, const u32 a) {
+                const u64 t = spread4444(dst) * ((15u - a) * 273u) + key;
+                return static_cast<u16>(((t & 0xF000F000F000F000ull) * 0x0000001001001001ull) >> 48);
+            }
+
             inline u8 __attribute__((always_inline)) blendColor(const u8 src, const u8 dst, const u8 alpha) {
                 return ((src * (15u - alpha)) + (dst * alpha)) >> 4;
             }
@@ -2574,20 +2624,13 @@ namespace tsl {
                 if (offset == UINT32_MAX) [[unlikely]]
                     return;
                 
-                Color* framebuffer = static_cast<Color*>(this->m_currentFramebuffer);
-                const Color src = framebuffer[offset];
-                
                 // Bitmap blend: colour over the destination, and alpha accumulates (bitmap α + existing
                 // α·(1 - bitmap α)), divided by 15 like the shape blends. Keeping only the existing alpha
                 // would make bitmaps invisible on a transparent background (frosted glass and full colour
-                // clear the frame to alpha 0). Over an opaque background alpha stays 15.
-                const u32 ia = 0xFu - color.a;
-                framebuffer[offset] = Color(
-                    div15r(src.r * ia + color.r * color.a),
-                    div15r(src.g * ia + color.g * color.a),
-                    div15r(src.b * ia + color.b * color.a),
-                    static_cast<u8>(color.a + div15r(src.a * ia))
-                );
+                // clear the frame to alpha 0). Over an opaque background alpha stays 15. (blend4444)
+                u16* const fb16 = static_cast<u16*>(this->m_currentFramebuffer);
+                const u32 a = color.a;
+                fb16[offset] = blend4444(fb16[offset], blendKey(color.rgba, a), a);
             }
             
 
@@ -2606,18 +2649,10 @@ namespace tsl {
                 if (offset == UINT32_MAX) [[unlikely]]
                     return;
                 
-                Color* framebuffer = static_cast<Color*>(this->m_currentFramebuffer);
-                const Color src = framebuffer[offset];
-                
-                // Direct write instead of calling setPixel
-                // Shape blend, divided by 15 (not 16): see div15r.
-                const u32 ia = 0xFu - color.a;
-                framebuffer[offset] = Color(
-                    div15r(src.r * ia + color.r * color.a),
-                    div15r(src.g * ia + color.g * color.a),
-                    div15r(src.b * ia + color.b * color.a),
-                    static_cast<u8>(color.a + div15r(src.a * ia))
-                );
+                // Shape blend, divided by 15 (not 16): see div15r and blend4444.
+                u16* const fb16 = static_cast<u16*>(this->m_currentFramebuffer);
+                const u32 a = color.a;
+                fb16[offset] = blend4444(fb16[offset], blendKey(color.rgba, a), a);
             }
 
             inline void drawRect(const s32 x, const s32 y, const s32 w, const s32 h, const Color& color) {
@@ -3838,14 +3873,8 @@ namespace tsl {
                 if (a == 0xFu) {
                     reinterpret_cast<Color*>(fb16)[off] = color;
                 } else {
-                    const u8 invA = static_cast<u8>(15u - a);
-                    const Color src = reinterpret_cast<const Color*>(fb16)[off];
-                    // Divided by 15 (not 16): see Renderer::div15r.
-                    reinterpret_cast<Color*>(fb16)[off] = Color(
-                        div15r(((src.r * invA) + (color.r * a))),
-                        div15r(((src.g * invA) + (color.g * a))),
-                        div15r(((src.b * invA) + (color.b * a))),
-                        a + div15r((src.a * invA)));
+                    // Divided by 15 (not 16): see Renderer::div15r and blend4444.
+                    fb16[off] = blend4444(fb16[off], blendKey(color.rgba, a), a);
                 }
             }
 
@@ -3897,14 +3926,10 @@ namespace tsl {
                     // ── Partial-opacity: NEON blend ────────────────────────────────
                     const u8  alpha  = color.a;
                     const u8  invA   = static_cast<u8>(15u - alpha);
-                    auto scalarBlend = [&](s32 i) {
+                    const u64 key = blendKey(color.rgba, alpha);
+                    auto scalarBlend = [&](s32 i) {                          // / 15, rounded (blend4444)
                         const u32 off = blockLinearOffset(bpX + static_cast<u32>(i), rowBase);
-                        const Color src = reinterpret_cast<const Color*>(fb16)[off];
-                        reinterpret_cast<Color*>(fb16)[off] = Color(          // / 15, rounded
-                            div15r(((src.r * invA) + (color.r * alpha))),
-                            div15r(((src.g * invA) + (color.g * alpha))),
-                            div15r(((src.b * invA) + (color.b * alpha))),
-                            alpha + div15r((src.a * invA)));
+                        fb16[off] = blend4444(fb16[off], key, alpha);
                     };
 
                     // 8-bit lanes, 16 pixels per step: every value here is <= 15*15 = 225 and fits a byte.
@@ -4557,8 +4582,8 @@ namespace tsl {
             }
 
             ALWAYS_INLINE static u32 blockLinearYPart(u32 y, u32 owv) noexcept {
-                return ((((y & 127u) >> 4u) + ((y >> 7u) * owv)) << 9u)
-                     + ((y & 8u) << 5u) + ((y & 6u) << 4u) + ((y & 1u) << 3u);
+                return (((y >> 7u) * owv) << 9u)              // ((y & 127) >> 4) << 9 | (y & 8) << 5:
+                     + ((y & 0x78u) << 5u) + ((y & 6u) << 4u) + ((y & 1u) << 3u);   // one mask
             }
 
             ALWAYS_INLINE static u32 blockLinearOffset(u32 px, u32 yPart) noexcept {
@@ -5143,6 +5168,107 @@ namespace tsl {
                 const u8 wallBgA = ownA < 0 ? tsl::defaultBackgroundColor.a : static_cast<u8>(ownA);
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 s_ounceWallA = static_cast<s8>(wallBgA);   // this frame's background (see queueFrame)
+                // Full colour (see s_ounceFullColor): an 8-bit wallpaper (pre-multiplied RGB, 3 B/px)
+                // the frame's size or 2/3 of it (448x720 under a HiDPI frame) is put under the frame
+                // by the backend as it is copied out, at 256 levels: the same rules as Switch 1's
+                // full-colour path below (colour = wallpaper faded with the overlay, alpha = the
+                // theme's or the wallpaper's own). The frame is cleared over it.
+                if (s_ounceFullColor && ult::correctFrameSize) {
+                    const size_t n = ult::wallpaperData.size();
+                    u32 ww = 0, wh = 0;
+                    if (n == size_t(448) * 720 * 3)                                              { ww = 448; wh = 720; }
+                    else if (s_hidpi && n == size_t(ult::kHiWallW) * ult::kHiWallH * 3)          { ww = ult::kHiWallW; wh = ult::kHiWallH; }
+                    const u32 pw = s_physW, ph = s_physH;
+                    if (ww && ((ww == pw && wh == ph) || (ww * 3u == pw * 2u && wh * 3u == ph * 2u))) {
+                        const u32 op8 = static_cast<u32>(255.0f * Renderer::s_opacity + 0.5f);
+                        const u32 themeA8 = wallBgA * 17u;
+                        const u32 bgA8 = ult::disableTransparency
+                            ? (ult::useOpaqueScreenshots ? 255u : (themeA8 > 0xEu * 17u ? themeA8 : 0xEu * 17u))
+                            : (themeA8 < op8 ? themeA8 : op8);
+                        const u8* px = ult::wallpaperData.data();
+                        u64 key = ult::wallpaperGeneration.load(std::memory_order_acquire);
+                        // Colour sliders in live preview: their values applied to a copy (made again
+                        // only when a value or the picture changes; one core draws everything here).
+                        // No room for the copy: the picture as it is until the preview ends.
+                        bool adjOn = false;
+                        if (ult::wallpaperAdjustLive.load(std::memory_order_acquire)) {
+                            s8 v[ult::WA_COUNT];
+                            u64 h = 0xCBF29CE484222325ull;
+                            for (u32 i = 0; i < ult::WA_COUNT; ++i) {
+                                v[i] = ult::wallpaperAdjust[i].load(std::memory_order_relaxed);
+                                h = (h ^ static_cast<u8>(v[i])) * 0x100000001B3ull;
+                            }
+                            ult::WallAdj wa{};
+                            ult::wallAdjSetup(wa, v);
+                            if (wa.on) {
+                                adjOn = true;
+                                if (s_ounceAdj8Bytes != n && s_ounceAdj8NoRoom != n) {
+                                    ounceFreeAdj8();
+                                    constexpr u64 kKeepFree = 2ull * 1024u * 1024u;
+                                    if (ult::ounceFreeHeapBytes() >= n + kKeepFree) {
+                                        s_ounceAdj8 = static_cast<u8*>(std::aligned_alloc(0x40, (n + 0x3Fu) & ~size_t(0x3F)));
+                                        if (s_ounceAdj8) s_ounceAdj8Bytes = n;
+                                    }
+                                    if (!s_ounceAdj8) s_ounceAdj8NoRoom = n;
+                                }
+                                if (s_ounceAdj8) {
+                                    const u64 adjKey = key ^ (h * 0x9E3779B97F4A7C15ull);
+                                    if (!s_ounceAdj8Valid || s_ounceAdj8Key != adjKey) {
+                                        // (read under inPlot: a wallpaper change waits for it)
+                                        ult::inPlot.store(true, std::memory_order_release);
+                                        if (ult::refreshWallpaper.load(std::memory_order_acquire)) {
+                                            ult::inPlot.store(false, std::memory_order_release);
+                                            return;
+                                        }
+                                        std::memcpy(s_ounceAdj8, ult::wallpaperData.data(), n);
+                                        ult::inPlot.store(false, std::memory_order_release);
+                                        ult::wallAdjBuffer(wa, s_ounceAdj8, n / 3u);
+                                        s_ounceAdj8Key = adjKey;
+                                        s_ounceAdj8Valid = true;
+                                    }
+                                    px = s_ounceAdj8;
+                                    key = adjKey;
+                                }
+                            }
+                        }
+                        if (!adjOn) {                    // preview over (or nothing to apply): give it back
+                            ounceFreeAdj8();
+                            s_ounceAdj8NoRoom = 0;
+                        }
+                        // Where it shows (Switch 1's full-colour options, see s_fcClipY0): in the
+                        // frame's physical pixels
+                        UltrahandBackendWallRegion rg{};
+                        const auto phys = [](s32 v) { return s_hidpi ? (v * 3) >> 1 : v; };
+                        rg.clip_y0 = static_cast<u16>(std::min<s32>(phys(s_fcClipY0), ph));
+                        rg.clip_y1 = static_cast<u16>(std::min<s32>(phys(s_fcClipY1), ph));
+                        rg.row_off = static_cast<s16>(phys(s_fcWallRowOff));
+                        if (s_hidpi) {
+                            rg.cut_top = s_ounceCutTop; rg.cut_top_n = s_ounceCutTop ? s_ounceCutTopN : 0;
+                            rg.cut_bot = s_ounceCutBot; rg.cut_bot_n = s_ounceCutBot ? s_ounceCutBotN : 0;
+                        } else {
+                            rg.cut_top = s_fcCutTop; rg.cut_top_n = s_fcCutTop ? s_fcCutTopN : 0;
+                            rg.cut_bot = s_fcCutBot; rg.cut_bot_n = s_fcCutBot ? s_fcCutBotN : 0;
+                        }
+                        // An animated wallpaper's next frame: only the rectangle it changed is composed
+                        // again (the picture as drawn last, key - 1, with that part new)
+                        if (!adjOn) {
+                            const u32 gen = static_cast<u32>(key);
+                            u32 cx0 = 0, cx1 = 0, cy0 = 0, cy1 = 0;
+                            if (gen > 1 && ult::anim::changedRect(gen, cx0, cx1, cy0, cy1) &&
+                                cy0 < cy1 && cy1 <= wh && cx0 < cx1 && cx1 <= ww) {
+                                rg.changed_from = gen - 1u;
+                                rg.changed_x0 = static_cast<u16>(cx0);
+                                rg.changed_x1 = static_cast<u16>(cx1);
+                                rg.changed_y0 = static_cast<u16>(cy0);
+                                rg.changed_y1 = static_cast<u16>(cy1);
+                            }
+                        }
+                        uhBackendFrameWallpaper(px, static_cast<u16>(ww), static_cast<u16>(wh),
+                                                static_cast<u8>(op8), static_cast<u8>(bgA8), key, &rg);
+                        this->clearScreen();                       // the frame transparent over it
+                        return;
+                    }
+                }
             #endif
 
                 // Full-colour output with an 8-bit wallpaper (pre-multiplied RGB, 3 B/px):
@@ -9053,9 +9179,11 @@ namespace tsl {
                     }
                 }
                 
-                return ((((y & 127) >> 4) + ((x >> 5) << 3) + ((y >> 7) * offsetWidthVar)) << 9) +
-                       ((y & 8) << 5) + ((x & 16) << 3) + ((y & 6) << 4) + 
-                       ((x & 8) << 1) + ((y & 1) << 3) + (x & 7);
+                // ((y & 127) >> 4) << 9 and (y & 8) << 5 are the one mask (y & 0x78) << 5
+                // (same offsets for every x, y: checked over 4096 x 4096 and every width)
+                return ((((y >> 7) * offsetWidthVar) + ((x >> 5) << 3)) << 9) +
+                       ((y & 0x78u) << 5) + ((y & 6u) << 4) + ((y & 1u) << 3) +
+                       ((x & 16u) << 3) + ((x & 8u) << 1) + (x & 7u);
             }
 
             
@@ -9096,11 +9224,38 @@ namespace tsl {
                     // and only at 448x720 builds with ULTRAHAND_NO_HIDPI_WALLPAPER.
                     ult::wallpaperHiDPI = s_hidpi;
                 #endif
+                #if VI_LOGGING
                     char line[128];
                     std::snprintf(line, sizeof(line), "[ultrahand] hidpi: %s (setting %s, memory free %llu KiB)\n",
                                   s_hidpi ? "on, 672x1080 frame" : "off", wanted ? "on" : "off",
                                   static_cast<unsigned long long>(freeNow / 1024));
                     uhBackendLog(line);
+                #endif
+                }
+            #endif
+            #if defined(ULTRAHAND_OUNCE_BACKEND) && !defined(ULTRAHAND_NO_FULL_COLOR)
+                if (!this->m_initialized) {
+                    // Full colour as on Switch 1 above 8 MB (the "full_color_glass" setting, on unless
+                    // set to false): the wallpaper kept at 8 bits and put under the frame by the
+                    // backend (see s_ounceFullColor). It costs the wallpaper's third byte per pixel
+                    // (+0.3 MB for a 448x720 one, +0.7 MB for a 672x1080 one): only with the memory
+                    // HiDPI asks for. An overlay that reads the wallpaper's pixels itself, as 4-bit,
+                    // builds with ULTRAHAND_NO_FULL_COLOR.
+                    constexpr u64 kFullColorMinFree = 10ull * 1024 * 1024;
+                    const u64 freeNow = ult::ounceFreeHeapBytes();
+                    // (as Switch 1: only a 448x720 frame, HiDPI or not; an overlay's own layer of
+                    // another size, as UltraGB's Free 3x, keeps the 4-bit wallpaper it reads itself)
+                    s_ounceFullColor = ult::useGlassLayer && ult::furtherExpandedMemory && !ult::limitedMemory &&
+                                       freeNow >= kFullColorMinFree &&
+                                       ult::DefaultFramebufferWidth == 448 && ult::DefaultFramebufferHeight == 720;
+                    ult::fullColorWallpaper = s_ounceFullColor;
+                #if VI_LOGGING
+                    char line[128];
+                    std::snprintf(line, sizeof(line), "[ultrahand] full colour: %s (setting %s, memory free %llu KiB)\n",
+                                  s_ounceFullColor ? "on, 8-bit wallpaper" : "off", ult::useGlassLayer ? "on" : "off",
+                                  static_cast<unsigned long long>(freeNow / 1024));
+                    uhBackendLog(line);
+                #endif
                 }
             #endif
                 s_physW = static_cast<u16>(s_hidpi ? cfg::FramebufferWidth  * 3u / 2u : cfg::FramebufferWidth);
@@ -9257,6 +9412,7 @@ namespace tsl {
                 std::free(s_ounceSdFont);
                 s_ounceSdFont = nullptr;
                 uhBackendReclaimFrame();   // (the host thread reads it while a frame is held)
+                ounceFreeAdj8();           // (the live preview's adjusted wallpaper, if any)
                 free(this->m_linearFb);
                 this->m_linearFb = nullptr;
                 this->m_currentFramebuffer = nullptr;
@@ -9309,6 +9465,7 @@ namespace tsl {
         #ifdef ULTRAHAND_OUNCE_BACKEND
             static inline u8* s_ounceSdFont = nullptr;   // sdmc font, only when pl:u has no standard face
 
+        #if VI_LOGGING
             [[gnu::format(printf, 1, 2)]] static void ounceFontLog(const char* fmt, ...) {
                 char line[192];
                 va_list ap;
@@ -9317,6 +9474,9 @@ namespace tsl {
                 va_end(ap);
                 uhBackendLog(line);
             }
+        #else
+            #define ounceFontLog(...) ((void)0)   // (the VI2 log: VI_LOGGING=1 only)
+        #endif
 
             // Inits a face from font bytes. Also accepts the data with the 8-byte BFTTF header
             // still in front (Switch 1's pl skips it; Switch 2's record offset may not).
@@ -9326,6 +9486,7 @@ namespace tsl {
                     const u8* f = data + skip;
                     const int off = stbtt_GetFontOffsetForIndex(f, 0);
                     if (off >= 0 && stbtt_InitFont(out, f, off)) {
+                    #if VI_LOGGING
                         // Vertical metrics: notifications centre their text with these (the
                         // menu uses fixed baselines), so a face shaped unlike Switch 1's moves it.
                         int asc = 0, desc = 0, gap = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -9335,6 +9496,7 @@ namespace tsl {
                         ounceFontLog("[ultrahand] font %s: ok (%u bytes%s) units/em %d, ascent %d, descent %d, gap %d, 'A' height %d\n",
                                      name, size, skip ? ", BFTTF header skipped" : "",
                                      static_cast<int>(upem + 0.5f), asc, desc, gap, y1);
+                    #endif
                         return true;
                     }
                 }
@@ -9409,6 +9571,7 @@ namespace tsl {
                         this->m_extFont = this->m_stdFont;
                     else {
                         tsl::ounceExtData = this->m_extFont.data;
+                    #if VI_LOGGING
                         int x0 = 0, y0 = 0, x1 = 0, y1 = 0;   // (the A button, against Switch 1's)
                         const float upem = 1.0f / stbtt_ScaleForMappingEmToPixels(&this->m_extFont, 1.0f);
                         if (stbtt_GetCodepointBox(&this->m_extFont, 0xE0E0, &x0, &y0, &x1, &y1)) {
@@ -9417,6 +9580,7 @@ namespace tsl {
                                          x0, y0, x1, y1, static_cast<int>(upem + 0.5f),
                                          a ? a->x0 : 0, a ? a->y0 : 0, a ? a->x1 : 0, a ? a->y1 : 0);
                         }
+                    #endif
                     }
                     const bool haveCN = ounceLoadSharedFont(&this->m_localFontCN, PlSharedFontType_ChineseSimplified, "chinese simplified");
                     if (!haveCN) this->m_localFontCN = this->m_stdFont;
@@ -9528,7 +9692,7 @@ namespace tsl {
             }
             
 
-        #ifdef ULTRAHAND_OUNCE_BACKEND
+        #if defined(ULTRAHAND_OUNCE_BACKEND) && VI_LOGGING
             // Switch 2, HiDPI plan phase 0 (claude/switch2-hidpi-renderer-plan.md): how long Tesla
             // itself takes to draw a frame (startFrame to the hand-over in endFrame), wall time and
             // this thread's own run time, with the free memory; one line every 10 s of drawing.
@@ -9677,8 +9841,10 @@ namespace tsl {
                 }
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 this->m_currentFramebuffer = this->m_linearFb;
+            #if VI_LOGGING
                 s_ounceDraw.start = armGetSystemTick();
                 s_ounceDraw.runStart = ounceRunTicks();
+            #endif
             #else
                 this->m_currentFramebuffer = framebufferBegin(&this->m_framebuffer, nullptr);
             #endif
@@ -9928,7 +10094,7 @@ namespace tsl {
                     const u64 tDraw = ult::glassLog ? armGetSystemTick() : 0;
                     const u64 runDraw = ult::glassLog ? threadRunTicks() : 0;
                 #endif
-                #ifdef ULTRAHAND_OUNCE_BACKEND
+                #if defined(ULTRAHAND_OUNCE_BACKEND) && VI_LOGGING
                     ounceDrawEnd();                          // (drawn: before the wait for the backend)
                 #endif
                     if (s_moveReady) applyLayerMove();       // see s_moveLayerX
@@ -10414,7 +10580,7 @@ namespace tsl {
                     const float clickBlend = std::max(0.0f, std::min(1.0f,
                         static_cast<float>(this->m_clickAnimationProgress) / static_cast<float>(tsl::style::ListItemHighlightLength)));
                     const Switch2Wheel w2 = blendSwitch2Wheels(makeSwitch2Wheel(), makeSwitch2WheelAlt(), clickBlend);
-                    renderer->drawBorderedRoundedRect(this->getX() + x - 8, this->getY() + y - 5, this->getWidth() + 16, this->getHeight() + 11, 5, 12, a(s_highlightColor), &w2);
+                    renderer->drawBorderedRoundedRect(this->getX() + x - 8+1, this->getY() + y - 5+1, this->getWidth() + 16-1, this->getHeight() + 11-2, 4, 12, a(s_highlightColor), &w2);
                 } else {
                     renderer->drawBorderedRoundedRect(this->getX() + x - 1, this->getY() + y - 5, this->getWidth() + 2, this->getHeight() + 11, 5, 5, a(s_highlightColor));
                 }
@@ -10596,7 +10762,7 @@ namespace tsl {
                         // Command in progress (interpreter running) cross-fades to the
                         // alternate wheel palette; the normal cursor uses the default.
                         const Switch2Wheel w2 = buildSwitch2Wheel(lastInterpreterState, S2_WHEEL_SLOT_HANDLE);
-                        renderer->drawBorderedRoundedRect(this->getX() + x - 8, this->getY() + y - 5, this->getWidth() + 16, this->getHeight() + 11, 5, 12, a(s_highlightColor), &w2);
+                        renderer->drawBorderedRoundedRect(this->getX() + x - 8+1, this->getY() + y - 5+1, this->getWidth() + 16-1, this->getHeight() + 11-2, 4, 12, a(s_highlightColor), &w2);
                     } else {
                         renderer->drawBorderedRoundedRect(this->getX() + x - 1, this->getY() + y - 5, this->getWidth() + 2, this->getHeight() + 11, 5, 5, a(s_highlightColor));
                     }
@@ -16521,7 +16687,7 @@ namespace tsl {
                     } else {
                         renderer->drawCircle(xPos + x + handlePos, yPos + y, 16, true, a(s_highlightColor));
                     }
-                    renderer->drawCircle(xPos + x + handlePos, yPos + y, 12, true, a(isEffectivelyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
+                    renderer->drawCircle(xPos + x + handlePos, yPos + y, ult::useSwitch2Style ? 13 : 12, true, a(isEffectivelyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
                 }
             
                 // Draw icon (always if provided), then label + value (V2 style)
@@ -16629,7 +16795,7 @@ namespace tsl {
                         } else {
                             w2 = buildSwitch2Wheel(!isUnlocked, S2_WHEEL_SLOT_BORDER);
                         }
-                        renderer->drawBorderedRoundedRect(this->getX() + x + 11, this->getY() + y - 5, this->getWidth() + 1, this->getHeight() + 11, 5, 12, a(s_highlightColor), &w2);
+                        renderer->drawBorderedRoundedRect(this->getX() + x + 11+1, this->getY() + y - 5+1, this->getWidth() + 1-1, this->getHeight() + 11-2, 4, 12, a(s_highlightColor), &w2);
                     } else {
                         renderer->drawBorderedRoundedRect(this->getX() + x + 18, this->getY() + y - 5, this->getWidth() - 13, this->getHeight() + 11, 5, 5, a(s_highlightColor));
                     }
@@ -17163,7 +17329,7 @@ namespace tsl {
                     } else {
                         renderer->drawCircle(xPos + x + handlePos, yPos + y, 16, true, a(s_highlightColor));
                     }
-                    renderer->drawCircle(xPos + x + handlePos, yPos + y, 12, true, a(isEffectivelyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
+                    renderer->drawCircle(xPos + x + handlePos, yPos + y, ult::useSwitch2Style ? 13 : 12, true, a(isEffectivelyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
                 }
             
                 if (m_useV2Style) {
@@ -17704,7 +17870,7 @@ namespace tsl {
                     } else {
                         renderer->drawCircle(xPos + x + handlePos, yPos + y, 16, true, a(highlightColor));
                     }
-                    renderer->drawCircle(xPos + x + handlePos, yPos + y, 12, true, a(focusedVisuallyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
+                    renderer->drawCircle(xPos + x + handlePos, yPos + y, ult::useSwitch2Style ? 13 : 12, true, a(focusedVisuallyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
                 }
                  
                 if (!this->m_icon.empty())
@@ -17842,7 +18008,7 @@ namespace tsl {
                         } else {
                             w2 = buildSwitch2Wheel(!isUnlocked_v2, S2_WHEEL_SLOT_BORDER);
                         }
-                        renderer->drawBorderedRoundedRect(this->getX() + x + 11, this->getY() + y - 5, this->getWidth() + 1, this->getHeight() + 11, 5, 12, a(highlightColor), &w2);
+                        renderer->drawBorderedRoundedRect(this->getX() + x + 11+1, this->getY() + y - 5+1, this->getWidth() + 1-1, this->getHeight() + 11-2, 4, 12, a(highlightColor), &w2);
                     } else {
                         renderer->drawBorderedRoundedRect(this->getX() + x + 18, this->getY() + y - 5, this->getWidth() - 13, this->getHeight() + 11, 5, 5, a(highlightColor));
                     }
@@ -21203,12 +21369,16 @@ namespace tsl {
             // a --foregroundFix 1 from the previous overlay has nothing to do.
             ult::resetForegroundCheck.store(false, std::memory_order_release);
             if (ult::useSoundEffects) {
+            #if VI_LOGGING
                 if (!ult::Audio::initialize())
                     uhBackendLog("[ultrahand] audio: could not start audout\n");
                 else if (!ult::Audio::allSoundsExist())
                     uhBackendLog("[ultrahand] audio: files missing in /config/ultrahand/sounds\n");
                 else
                     uhBackendLog("[ultrahand] audio: ready\n");
+            #else
+                (void)ult::Audio::initialize();
+            #endif
             }
             tsl::hlp::loadEntryKeyCombos();   // the overlays' and packages' launch combos (overlays.ini, packages.ini)
             u64 prevButtons = 0;
@@ -23243,11 +23413,15 @@ extern "C" {
     void uhOunceInitServices(void) {
         {
             const Result plRc = plInitialize(PlServiceType_User);   // font data
+        #if VI_LOGGING
             if (R_FAILED(plRc)) {
                 char line[64];
                 std::snprintf(line, sizeof(line), "[ultrahand] plInitialize failed rc=0x%08x\n", plRc);
                 uhBackendLog(line);
             }
+        #else
+            (void)plRc;
+        #endif
         }
         (void)setsysInitialize();
         (void)spsmInitialize();
@@ -23258,8 +23432,12 @@ extern "C" {
         #if USING_WIDGET_DIRECTIVE
         ult::powerInit();
         const Result tsRc = tsInitialize();   // the widget's temperatures
+    #if VI_LOGGING
         if (R_FAILED(tsRc))
             uhBackendLog("[ultrahand] tsInitialize failed\n");
+    #else
+        (void)tsRc;
+    #endif
         #endif
         (void)fsdevMountSdmc();
         eventCreate(&tsl::notificationEvent, false);

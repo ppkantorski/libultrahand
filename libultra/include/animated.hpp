@@ -83,4 +83,13 @@ namespace ult::anim {
      */
     void frame();
 
+    /**
+     * @brief The picture rectangle the last frame() changed, if its decode set
+     * wallpaperGeneration to gen (render thread, as frame()).
+     *
+     * True with [x0, x1) x [y0, y1) when nothing else changed the picture since generation
+     * gen - 1, so a renderer that drew gen - 1 needs to draw again only that. False: all of it.
+     */
+    bool changedRect(u32 gen, u32& x0, u32& x1, u32& y0, u32& y1);
+
 } // namespace ult::anim

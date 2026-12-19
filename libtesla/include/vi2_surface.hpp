@@ -42,6 +42,7 @@ namespace ult {
 
         // The surface's size (before initialize).
         void setResolution(uint32_t w, uint32_t h) { m_w = w; m_h = h; }
+
         // Memory set aside for the buffers whatever the resolution (and kept through shutdown()
         // for the next initialize()): the same in every mode, so the overlay's own share does not
         // depend on handheld or docked, and a change between them needs no new allocation.
@@ -66,6 +67,7 @@ namespace ult {
 
         uint32_t frameWidth()  const { return m_w; }
         uint32_t frameHeight() const { return m_h; }
+        
         // Bytes of one buffer (all of it is cleared before each frame).
         uint32_t bufferBytes() const { return m_buf_bytes; }
 
@@ -77,11 +79,14 @@ namespace ult {
 
         // Buffer of frameWidth() x frameHeight() pixels, *out_stride_px apart.
         uint32_t* beginFrame(uint32_t* out_stride_px);
+
         // flush: clean the whole buffer from the data cache first. Pass false when the
         // caller flushed what it wrote itself.
         Result    presentFrame(bool flush = true);
+
         // Index (0 / 1) of the buffer the next beginFrame returns.
         uint32_t  nextBufferIndex() const { return m_cur_buf; }
+
         // Buffer idx (0 / 1) as beginFrame returns it, to read the one not being drawn.
         const uint32_t* bufferAt(uint32_t idx) const {
             return (m_ready && m_fb_mem) ? reinterpret_cast<const uint32_t*>(m_fb_mem + static_cast<size_t>(idx & 1u) * m_buf_bytes)
