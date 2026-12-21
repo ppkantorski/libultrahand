@@ -99,4 +99,46 @@ namespace ult {
 
 
     void pushNotificationJson(const std::string& appID, const std::string& text, size_t fontSize=28);
+
+    /**
+     * @brief A live notification kept in a .notify file ("update": true): shown by whichever
+     * libultrahand overlay is running, carried on from one overlay to the next, changed in
+     * place, with no time-out while live. Works from any process with the SD card (an
+     * overlay, a sysmodule, an app). See NOTIFICATIONS.md.
+     *
+     *   ult::LiveNotification n("MyApp", "MyApp");
+     *   n.update("Downloading · 0%");        // shown (the first call posts it)
+     *   n.update("Downloading · 42%");       // changed in place (call it at most ~3 times a second)
+     *   n.finish("Download complete");       // its last text; then it times out, with the sound
+     *
+     * update returns false once the user has dismissed it: stop updating then. Destroyed
+     * while still live (neither finished nor cancelled), it is taken down.
+     */
+    class LiveNotification {
+    public:
+        /// appID: names the icon (assets/notifications/<appID>.rgba) and the mute flag; no '-'.
+        explicit LiveNotification(std::string appID, std::string title = {}, size_t fontSize = 26,
+                                  u32 finalDurationMs = 4000, bool scroll = true);
+        ~LiveNotification();
+        LiveNotification(const LiveNotification&) = delete;
+        LiveNotification& operator=(const LiveNotification&) = delete;
+
+        bool update(const std::string& text);
+        bool finish(const std::string& text, bool sound = true);
+        void cancel();
+        [[nodiscard]] bool shown() const { return !path_.empty() && !gone_; }
+
+    private:
+        enum class Written { Yes, Busy, Gone };
+        std::string makeJson(const std::string& text, bool live, bool silent) const;
+        bool post(const std::string& json);
+        Written rewrite(const std::string& json) const;
+
+        std::string appID_, title_, path_, lastText_;
+        size_t fontSize_;
+        u32 durationMs_;
+        bool scroll_;
+        bool gone_ = false;
+        bool finished_ = false;
+    };
 }

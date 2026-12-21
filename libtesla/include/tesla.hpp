@@ -18438,6 +18438,11 @@ namespace tsl {
             bool hasIcon             = false;
             bool iconPending         = false;
             bool silent              = false;   // no notification sound
+            bool update              = false;   // "update": its file is read again while shown
+            bool scroll              = false;   // "scroll": a line too wide scrolls, not wraps
+            u32  liveId              = 0;       // a direct live one (showLive): its id
+            u32  liveTimeoutMs       = 0;       // "live_timeout": live, unchanged this long: left behind
+            u64  lastChangeNs        = 0;       // when its text last changed (live)
             Alignment alignment      = Alignment::Center;
             SplitType splitType      = SplitType::Auto;
         };
@@ -18482,7 +18487,11 @@ namespace tsl {
                   std::string_view alignment = {},
                   std::string_view splitType = {},
                   std::string_view timestamp = {},
-                  bool silent = false) {
+                  bool silent = false,
+                  bool update = false,
+                  bool scroll = false,
+                  u32 liveId = 0,
+                  u32 liveTimeoutMs = 0) {
 
             if (msg.empty()) return;
             if (isStale()) return;
@@ -18511,6 +18520,12 @@ namespace tsl {
             data.priority     = static_cast<u8>(immediately ? 0u : priority);
             data.showTime     = showTime;
             data.silent       = silent;
+            // Live: a file's (re-read while shown) or a direct one's (showLive); without
+            // either nothing would ever end it, so "update" alone is ignored
+            data.update       = (update && !fileName.empty()) || liveId != 0;
+            data.liveId       = liveId;
+            data.liveTimeoutMs = data.update ? liveTimeoutMs : 0;
+            data.scroll       = scroll;
             data.alignment    = parseAlignment(alignment, !title.empty());
             // "char" / "word" explicit; anything else (including unset) = auto
             data.splitType    = splitType.empty()     ? SplitType::Auto
@@ -18518,6 +18533,7 @@ namespace tsl {
                               : (splitType[0] == 'w') ? SplitType::Word
                                                       : SplitType::Auto;
             data.arrivalNs    = ult::nowNs();
+            data.lastChangeNs = data.arrivalNs;
             if (!timestamp.empty()) {
                 const size_t n = std::min(timestamp.size(), sizeof(data.timestamp) - 1);
                 std::memcpy(data.timestamp, timestamp.data(), n);
@@ -18586,6 +18602,37 @@ namespace tsl {
         }
 
         [[nodiscard]] bool hasActiveFile(std::string_view fname) const;
+
+        // ── Direct live notifications ──────────────────────────────────────────────
+        // A live notification shown by this overlay itself, changed in place by its id:
+        // no fade, no sound, the same spot, and no time-out while live (the user can still
+        // dismiss it). finishLive shows its last text, after which its time (finalDurationMs)
+        // starts, with the sound unless sound is false. These live in this overlay only and
+        // end with it; for one that carries on across overlays, or from a sysmodule or app,
+        // use a .notify file with "update" (ult::LiveNotification, NOTIFICATIONS.md).
+        //   const u32 id = tsl::notification->showLive("Downloading · 0%", "MyOverlay");
+        //   tsl::notification->updateLive(id, "Downloading · 42%");
+        //   tsl::notification->finishLive(id, "Download complete");
+        // Each returns false once the notification is gone (dismissed, or not shown).
+        // An empty title keeps the one it has. Thread-safe.
+        u32  showLive(const std::string& text, const std::string& title = {}, size_t fontSize = 26,
+                      u32 finalDurationMs = 4000, bool silent = true, bool scroll = true);
+        bool updateLive(u32 id, const std::string& text, const std::string& title = {});
+        bool finishLive(u32 id, const std::string& text, const std::string& title = {}, bool sound = true);
+        bool dismissLive(u32 id);
+        [[nodiscard]] bool isLiveShown(u32 id) const;
+
+        // Notifications written with "update": true (a progress report, say) are live: shown
+        // again with the new text when their file changes, in place (no fade, no sound, the
+        // same spot), and they don't time out while live (the user can still dismiss one).
+        // Rewritten with "update" false or left out, the last text is shown and its time
+        // ("duration") starts; with its sound, unless "silent". Their file gone (its writer
+        // is done with it), they fade out. updatableFiles: the file names of the live ones
+        // shown now (up to max); applyUpdate: a new text and title for one (live: still live;
+        // sound: the final one's sound), or nullptr when its file is gone.
+        int updatableFiles(std::string* out, int max) const;
+        void applyUpdate(const std::string& fname, const std::string* text, const std::string* title,
+                         bool live = true, bool sound = false);
 
         void draw(gfx::Renderer* renderer, bool promptOnly = false);
         void update();
@@ -18658,6 +18705,14 @@ namespace tsl {
             }
             return hasTitle ? Alignment::Left : Alignment::Center;
         }
+
+        // A live one's new text (live: still live; else its final text, its time starting
+        // now, with the sound when sound). Caller holds state_mutex_.
+        void applyLiveText_NoLock(Slot& slot, const std::string& text, const std::string* title,
+                                  bool live, bool sound, u64 now);
+        // showLive's ones: what to do with one by id, shown or waiting
+        enum class LiveOp { Update, Finish, Dismiss };
+        bool liveOp(u32 id, LiveOp op, const std::string* text, const std::string* title, bool sound);
 
         void evictSlot_NoLock(int i) {
             if (!slots_[i].data.fileName.empty())
@@ -20682,6 +20737,24 @@ namespace tsl {
         
         static auto currentUnderscanPixels = std::make_pair(0, 0);
 
+        // Whether a file is listed in its folder. Unlike stat (fs opens the file for its size),
+        // this holds while another process has it open to write it, which locks it.
+        static bool isListed(const std::string& dir, const std::string& name) {
+            DIR* d = opendir(dir.c_str());
+            if (!d) return false;
+            bool found = false;
+            while (const struct dirent* e = readdir(d)) {
+                if (name == e->d_name) { found = true; break; }
+            }
+            closedir(d);
+            return found;
+        }
+
+        // A JSON true, or the string "true"
+        static bool isJsonTrue(const cJSON* o) {
+            return cJSON_IsTrue(o) || (cJSON_IsString(o) && o->valuestring && strcmp(o->valuestring, ult::TRUE_STR.c_str()) == 0);
+        }
+
         // The system tick in a .notify file's name ("<app>-<tick>.notify", as pushNotificationJson
         // writes it): when it was written, shared by every process and unaffected by clock changes
         static bool notifyTick(const char* fname, u64& tick) {
@@ -20722,8 +20795,27 @@ namespace tsl {
         // pushNotificationJson writes it): shared by every process, unaffected by clock changes; a
         // tick past now is from before this boot. Without one, the file's time on time()'s clock
         // (seconds; see fsTimeOffset).
-        [[gnu::noinline]] static bool notificationIsStale(const cJSON* liveObj, const char* fname, u64 watchTick,
-                                                          time_t watchTime, bool haveTime, time_t mtimeSec) {
+        // One with "update" (live, or a live one's final text) is timed by its last write, not
+        // its name: its writer rewrites it, so it carries on from one overlay to the next. Live,
+        // it is dropped only when unchanged for 2 minutes (its writer gone).
+        [[gnu::noinline]] static bool notificationIsStale(const cJSON* liveObj, const cJSON* updateObj, const char* fname,
+                                                          u64 watchTick, time_t watchTime, bool haveTime, time_t mtimeSec) {
+            if (updateObj) {
+                if (u64 tick; notifyTick(fname, tick) && tick > armGetSystemTick()) return true;   // before this boot
+                if (!haveTime || mtimeSec >= watchTime) return false;
+                u64 windowMs = 120000;
+                if (!isJsonTrue(updateObj)) {
+                    windowMs = 3000;
+                    if (cJSON_IsNumber(liveObj)) {
+                        if (liveObj->valuedouble <= 0) return false;
+                        windowMs = static_cast<u64>(std::clamp(liveObj->valuedouble, 500.0, 60000.0));
+                    } else if (cJSON_IsFalse(liveObj) ||
+                               (cJSON_IsString(liveObj) && liveObj->valuestring && strcmp(liveObj->valuestring, ult::FALSE_STR.c_str()) == 0)) {
+                        return false;
+                    }
+                }
+                return static_cast<u64>(watchTime - mtimeSec) * 1000ULL > windowMs + 2999;   // FAT times: 2 s steps, 1 s slack
+            }
             u64 graceMs = 3000;
             if (cJSON_IsNumber(liveObj)) {
                 if (liveObj->valuedouble <= 0) return false;
@@ -21086,6 +21178,37 @@ namespace tsl {
                 if (!powerOffPending.load(std::memory_order_acquire)) {
                     lastNotifCheck = nowTick;
 
+                    // Shown notifications whose file may change ("update"): their file read
+                    // again (only these: a progress report or two, a few hundred bytes)
+                    if (ult::useNotifications && notification) {
+                        static std::string updFiles[NotificationPrompt::MAX_VISIBLE];
+                        const int updCount = notification->updatableFiles(updFiles, NotificationPrompt::MAX_VISIBLE);
+                        for (int i = 0; i < updCount; ++i) {
+                            const std::string updPath = ult::NOTIFICATIONS_PATH + updFiles[i];
+                            std::unique_ptr<ult::json_t, ult::JsonDeleter> uj(ult::readJsonFromFile(updPath), ult::JsonDeleter());
+                            if (!uj) {
+                                // Gone: done with. Unreadable (being written: its writer has it open,
+                                // so fs won't open it, nor stat it): the next time.
+                                if (!isListed(ult::NOTIFICATIONS_PATH, updFiles[i]))
+                                    notification->applyUpdate(updFiles[i], nullptr, nullptr);
+                                continue;
+                            }
+                            const cJSON* uc      = reinterpret_cast<const cJSON*>(uj.get());
+                            const cJSON* uText   = cJSON_GetObjectItemCaseSensitive(uc, "text");
+                            const cJSON* uTitle  = cJSON_GetObjectItemCaseSensitive(uc, "title");
+                            const cJSON* uLive   = cJSON_GetObjectItemCaseSensitive(uc, "update");
+                            const cJSON* uSilent = cJSON_GetObjectItemCaseSensitive(uc, "silent");
+                            if (!cJSON_IsString(uText) || !uText->valuestring || !uText->valuestring[0])
+                                continue;
+                            const std::string newText  = uText->valuestring;
+                            const std::string newTitle = (cJSON_IsString(uTitle) && uTitle->valuestring) ? uTitle->valuestring : "";
+                            // "update" false or gone: its last text, and its time starts
+                            const bool live   = isJsonTrue(uLive);
+                            const bool silent = isJsonTrue(uSilent);
+                            notification->applyUpdate(updFiles[i], &newText, &newTitle, live, !live && !silent);
+                        }
+                    }
+
                     DIR* dir = opendir(ult::NOTIFICATIONS_PATH.c_str());
                     if (dir) {
 
@@ -21110,6 +21233,9 @@ namespace tsl {
                                     int duration = 0;
                                     bool showTime;
                                     bool silent = false;   // "silent": no sound
+                                    bool update = false;   // "update": shown again when its file changes
+                                    bool scroll = false;   // "scroll": a line too wide scrolls, not wraps
+                                    u32  liveTimeoutMs = 0; // "live_timeout": see NotifEntry
                                     std::string alignment;
                                     std::string splitTypeStr; // "char"/"word" explicit, empty = auto
                                     char timestamp[10] = {}; 
@@ -21184,7 +21310,8 @@ namespace tsl {
                                         continue;
 
                                     // Waited unseen past its grace (live, the default): dropped
-                                    if (notificationIsStale(cJSON_GetObjectItemCaseSensitive(cr, "live"), fname,
+                                    if (notificationIsStale(cJSON_GetObjectItemCaseSensitive(cr, "live"),
+                                                            cJSON_GetObjectItemCaseSensitive(cr, "update"), fname,
                                                             notifWatchTick, notifWatchTime, haveTime, fileTime)) {
                                         remove(fullPath.c_str());
                                         continue;
@@ -21208,6 +21335,9 @@ namespace tsl {
                                     const cJSON* alignmentObj = cJSON_GetObjectItemCaseSensitive(cr, "alignment");
                                     const cJSON* splitTypeObj = cJSON_GetObjectItemCaseSensitive(cr, "split_type");
                                     const cJSON* silentObj    = cJSON_GetObjectItemCaseSensitive(cr, "silent");
+                                    const cJSON* updateObj    = cJSON_GetObjectItemCaseSensitive(cr, "update");
+                                    const cJSON* scrollObj    = cJSON_GetObjectItemCaseSensitive(cr, "scroll");
+                                    const cJSON* liveTimeoutObj = cJSON_GetObjectItemCaseSensitive(cr, "live_timeout");
 
                                     // Shown time: when the file was written (like a phone's post time), so one
                                     // that waited keeps its own time: its time on time()'s clock, in the local
@@ -21219,6 +21349,12 @@ namespace tsl {
                                     // "silent": "true" (or true): shown without the notification sound
                                     nd.silent   = cJSON_IsTrue(silentObj) ||
                                                   (cJSON_IsString(silentObj) && silentObj->valuestring && strcmp(silentObj->valuestring, ult::TRUE_STR.c_str()) == 0);
+                                    nd.update   = cJSON_IsTrue(updateObj) ||
+                                                  (cJSON_IsString(updateObj) && updateObj->valuestring && strcmp(updateObj->valuestring, ult::TRUE_STR.c_str()) == 0);
+                                    nd.liveTimeoutMs = cJSON_IsNumber(liveTimeoutObj) && liveTimeoutObj->valuedouble > 0
+                                                     ? static_cast<u32>(std::clamp(liveTimeoutObj->valuedouble, 1000.0, 600000.0)) : 0;
+                                    nd.scroll   = cJSON_IsTrue(scrollObj) ||
+                                                  (cJSON_IsString(scrollObj) && scrollObj->valuestring && strcmp(scrollObj->valuestring, ult::TRUE_STR.c_str()) == 0);
                                     nd.fname    = fname;
                                     nd.text     = textObj->valuestring;
                                     nd.title    = (cJSON_IsString(titleObj) && titleObj->valuestring) ? titleObj->valuestring : "";
@@ -21265,7 +21401,11 @@ namespace tsl {
                                                            nd.alignment,
                                                            nd.splitTypeStr,
                                                            nd.timestamp,
-                                                           nd.silent);
+                                                           nd.silent,
+                                                           nd.update,
+                                                           nd.scroll,
+                                                           0,
+                                                           nd.liveTimeoutMs);
                                     }
                                 }
 

@@ -16,6 +16,16 @@
  ********************************************************************************/
 
 #include "json_funcs.hpp"
+#include <dirent.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <cstring>
+
+// POSIX, hidden by a strict -std=c++ (newlib has them)
+extern "C" {
+    int fileno(FILE*);
+    int ftruncate(int, off_t);
+}
 
 
 namespace ult {
@@ -333,5 +343,121 @@ namespace ult {
         
         cJSON_free(rendered);
         cJSON_Delete(notif);
+    }
+
+    // ── LiveNotification ──────────────────────────────────────────────────────────────
+
+    LiveNotification::LiveNotification(std::string appID, std::string title, size_t fontSize,
+                                       u32 finalDurationMs, bool scroll)
+        : appID_(std::move(appID)), title_(std::move(title)), fontSize_(fontSize),
+          durationMs_(finalDurationMs), scroll_(scroll) {}
+
+    LiveNotification::~LiveNotification() {
+        if (!finished_) cancel();
+    }
+
+    std::string LiveNotification::makeJson(const std::string& text, bool live, bool silent) const {
+        cJSON* n = cJSON_CreateObject();
+        if (!n) return {};
+        if (!title_.empty()) cJSON_AddStringToObject(n, "title", title_.c_str());
+        cJSON_AddStringToObject(n, "text", text.c_str());
+        cJSON_AddNumberToObject(n, "font_size", static_cast<double>(fontSize_));
+        cJSON_AddNumberToObject(n, "duration", static_cast<double>(durationMs_));
+        cJSON_AddBoolToObject(n, "update", live);
+        if (scroll_) cJSON_AddBoolToObject(n, "scroll", true);
+        if (silent)  cJSON_AddBoolToObject(n, "silent", true);
+        char* rendered = cJSON_PrintUnformatted(n);
+        std::string out = rendered ? rendered : "";
+        if (rendered) cJSON_free(rendered);
+        cJSON_Delete(n);
+        return out;
+    }
+
+    // Written under another name, then renamed, so Ultrahand never reads half a file; named
+    // <appID>-<system tick>.notify (Ultrahand reads the tick to tell a fresh one).
+    bool LiveNotification::post(const std::string& json) {
+        static u64 s_lastTick = 0;
+        u64 tick = armGetSystemTick();
+        if (tick <= s_lastTick) tick = s_lastTick + 1;
+        s_lastTick = tick;
+        const std::string base = NOTIFICATIONS_PATH + appID_ + "-" + std::to_string(tick);
+        const std::string tmp  = base + ".tmp";
+        const std::string path = base + ".notify";
+        FILE* f = fopen(tmp.c_str(), "wb");
+        if (!f) return false;
+        const bool ok = fwrite(json.data(), 1, json.size(), f) == json.size();
+        fclose(f);
+        if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+            remove(tmp.c_str());
+            return false;
+        }
+        path_ = path;
+        return true;
+    }
+
+    // In place. r+ writes no further than the file's end, so its size is set first. When it
+    // won't open: still listed in its folder (not stat: fs opens the file for that too), it
+    // is being read (only one process can have it open while it is written): Busy.
+    LiveNotification::Written LiveNotification::rewrite(const std::string& json) const {
+        FILE* f = fopen(path_.c_str(), "r+b");
+        if (!f) {
+            const size_t slash = path_.rfind('/');
+            bool listed = false;
+            if (DIR* d = opendir(path_.substr(0, slash + 1).c_str())) {
+                const char* name = path_.c_str() + slash + 1;
+                while (const struct dirent* e = readdir(d))
+                    if (strcmp(e->d_name, name) == 0) { listed = true; break; }
+                closedir(d);
+            }
+            return listed ? Written::Busy : Written::Gone;
+        }
+        setvbuf(f, nullptr, _IONBF, 0);
+        if (ftruncate(fileno(f), static_cast<off_t>(json.size())) == 0)
+            fwrite(json.data(), 1, json.size(), f);
+        fclose(f);
+        return Written::Yes;
+    }
+
+    bool LiveNotification::update(const std::string& text) {
+        if (gone_ || finished_ || text.empty()) return false;
+        if (text == lastText_) return true;
+        const std::string json = makeJson(text, true, true);
+        if (json.empty()) return true;
+        if (path_.empty()) {
+            if (!post(json)) return true;   // (not written: tried again next time)
+        } else {
+            const Written w = rewrite(json);
+            if (w == Written::Gone) { gone_ = true; return false; }
+            if (w == Written::Busy) return true;   // (lastText_ kept: written next time)
+        }
+        lastText_ = text;
+        return true;
+    }
+
+    bool LiveNotification::finish(const std::string& text, bool sound) {
+        if (finished_ || text.empty()) return false;
+        finished_ = true;
+        const std::string json = makeJson(text, false, !sound);
+        if (path_.empty() || gone_) {
+            // Never shown, or dismissed: the last text as a notification of its own
+            if (json.empty()) return false;
+            path_.clear();
+            return post(json);
+        }
+        Written w = rewrite(json);
+        for (int tries = 0; w == Written::Busy && tries < 10; ++tries) {
+            svcSleepThread(30'000'000);   // (Ultrahand reads it in a moment)
+            w = rewrite(json);
+        }
+        if (w == Written::Yes) return true;
+        if (w == Written::Busy) remove(path_.c_str());
+        path_.clear();
+        return post(json);
+    }
+
+    void LiveNotification::cancel() {
+        if (!path_.empty() && !gone_) remove(path_.c_str());
+        gone_ = true;
+        finished_ = true;
     }
 }

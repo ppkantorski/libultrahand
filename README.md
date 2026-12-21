@@ -58,6 +58,9 @@ An enhanced fork of [**libtesla**](https://github.com/WerWolv/libtesla) (origina
 - Per-app notification filtering via flag files; API toggle hotkey for live enable/disable
 - `tsl::notification->show` and `tsl::notification->showNow` for queued and immediate display
 - Optional Switch 2 style notifications with their own outline color (`notification_border_color`)
+- Live notifications that change in place while shown, e.g. progress: `.notify` files with `"update": true` (or `ult::LiveNotification`), carried across overlays; or directly in an overlay with `tsl::notification->showLive` / `updateLive` / `finishLive` / `dismissLive`
+- Scrolling lines (`"scroll": true`): a line too wide slides sideways instead of wrapping
+- Full `.notify` file reference for any homebrew: [NOTIFICATIONS.md](NOTIFICATIONS.md)
 
 ### Input
 - Full touch support alongside controller input: tap, hold, swipe, drag, and fling

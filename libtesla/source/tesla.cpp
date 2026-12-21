@@ -1428,6 +1428,136 @@ bool NotificationPrompt::hasActiveFile(std::string_view fname) const {
     return false;
 }
 
+int NotificationPrompt::updatableFiles(std::string* out, int max) const {
+    if (isStale()) return 0;
+    std::lock_guard<std::mutex> lg(state_mutex_);
+    int n = 0;
+    for (int i = 0; i < maxNotifications && n < max; ++i)
+        if ((slots_[i].flags & SLOT_ACTIVE) && slots_[i].data.update && !slots_[i].data.fileName.empty())
+            out[n++] = slots_[i].data.fileName;
+    return n;
+}
+
+void NotificationPrompt::applyUpdate(const std::string& fname, const std::string* text, const std::string* title,
+                                     bool live, bool sound) {
+    if (fname.empty() || isStale()) return;
+    std::lock_guard<std::mutex> lg(state_mutex_);
+    const u64 now = ult::nowNs();
+    for (int i = 0; i < maxNotifications; ++i) {
+        Slot& slot = slots_[i];
+        if (!(slot.flags & SLOT_ACTIVE) || !slot.data.update || slot.data.fileName != fname) continue;
+
+        if (!text) {
+            // Its writer is done with it
+            if (slot.data.state != PromptState::FadingOut) startFadeOut(slot.data, now);
+            return;
+        }
+        applyLiveText_NoLock(slot, *text, title, live, sound, now);   // (sound: the final text's own "silent")
+        return;
+    }
+}
+
+void NotificationPrompt::applyLiveText_NoLock(Slot& slot, const std::string& text, const std::string* title,
+                                              bool live, bool sound, u64 now) {
+    if (!live) {
+        // Its final text: no longer live, and its time starts now
+        slot.data.update   = false;
+        slot.data.expireNs = slot.data.durationMs == 0 ? UINT64_MAX
+                           : now + static_cast<u64>(slot.data.durationMs) * 1'000'000ULL;
+        if (sound) {
+            triggerNotificationSound.store(true, std::memory_order_release);
+            signalSound();
+        }
+    }
+    if (text == slot.data.text && (!title || *title == slot.data.title)) return;
+
+    slot.data.lastChangeNs = now;
+    slot.data.text = text;
+    if (title) slot.data.title = *title;
+    // Measured and wrapped again; the ones below move if its height changed
+    slot.height  = 0;
+    slot.linesOk = false;
+    repackSlots_NoLock(now);
+}
+
+u32 NotificationPrompt::showLive(const std::string& text, const std::string& title, size_t fontSize,
+                                 u32 finalDurationMs, bool silent, bool scroll) {
+    static std::atomic<u32> s_nextId{1};
+    u32 id = s_nextId.fetch_add(1, std::memory_order_relaxed);
+    if (id == 0) id = s_nextId.fetch_add(1, std::memory_order_relaxed);   // (0: none)
+    show(text, fontSize, 20, {}, title, finalDurationMs, false, false, true, {}, {}, {},
+         silent, true, scroll, id);
+    return id;
+}
+
+bool NotificationPrompt::liveOp(u32 id, LiveOp op, const std::string* text, const std::string* title, bool sound) {
+    if (id == 0 || isStale()) return false;
+    if (title && title->empty()) title = nullptr;   // (empty: keeps its title)
+    std::lock_guard<std::mutex> lg(state_mutex_);
+    const u64 now = ult::nowNs();
+
+    for (int i = 0; i < maxNotifications; ++i) {
+        Slot& slot = slots_[i];
+        if (!(slot.flags & SLOT_ACTIVE) || slot.data.liveId != id) continue;
+        if (slot.data.state == PromptState::FadingOut) return false;   // (dismissed)
+        if (op == LiveOp::Dismiss) {
+            startFadeOut(slot.data, now);
+        } else if (slot.data.update) {   // (finished: no more changes)
+            applyLiveText_NoLock(slot, *text, title, op == LiveOp::Update, sound, now);
+        }
+        return true;
+    }
+
+    // Waiting for a slot: changed there (at most MAX_NOTIFS of them)
+    bool found = false;
+    std::vector<NotifEntry> waiting;
+    waiting.reserve(pending_queue_.size());
+    while (!pending_queue_.empty()) {
+        waiting.push_back(std::move(const_cast<NotifEntry&>(pending_queue_.top())));
+        pending_queue_.pop();
+    }
+    for (auto it = waiting.begin(); it != waiting.end(); ++it) {
+        if (it->liveId != id) continue;
+        found = true;
+        if (op == LiveOp::Dismiss) { waiting.erase(it); break; }
+        if (!it->update) break;
+        it->text = *text;
+        if (title) it->title = *title;
+        if (op == LiveOp::Finish) {
+            it->update = false;   // (its time and sound start when it is shown)
+            it->silent = !sound;
+        }
+        break;
+    }
+    for (auto& e : waiting) pending_queue_.push(std::move(e));
+    return found;
+}
+
+bool NotificationPrompt::updateLive(u32 id, const std::string& text, const std::string& title) {
+    return !text.empty() && liveOp(id, LiveOp::Update, &text, &title, false);
+}
+
+bool NotificationPrompt::finishLive(u32 id, const std::string& text, const std::string& title, bool sound) {
+    return !text.empty() && liveOp(id, LiveOp::Finish, &text, &title, sound);
+}
+
+bool NotificationPrompt::dismissLive(u32 id) {
+    return liveOp(id, LiveOp::Dismiss, nullptr, nullptr, false);
+}
+
+bool NotificationPrompt::isLiveShown(u32 id) const {
+    if (id == 0 || isStale()) return false;
+    std::lock_guard<std::mutex> lg(state_mutex_);
+    for (int i = 0; i < maxNotifications; ++i)
+        if ((slots_[i].flags & SLOT_ACTIVE) && slots_[i].data.liveId == id)
+            return slots_[i].data.state != PromptState::FadingOut;
+    // Waiting for a slot (a copy of the queue: at most MAX_NOTIFS)
+    auto waiting = pending_queue_;
+    for (; !waiting.empty(); waiting.pop())
+        if (waiting.top().liveId == id) return true;
+    return false;
+}
+
 int NotificationPrompt::findHitSlot_NoLock(s32 tx, s32 ty) const {
     // In windowed mode the layer is offset in touch space; layerEdge already
     // accounts for X.  Subtract layerEdgeY to bring ty into framebuffer-local space.
@@ -1486,7 +1616,7 @@ void NotificationPrompt::update() {
                                > static_cast<s32>(tsl::cfg::FramebufferHeight);
         if (outOfBounds) {
             slot.data.stateStartNs = now;
-            if (slot.data.durationMs != 0)
+            if (slot.data.durationMs != 0 && !slot.data.update)
                 slot.data.expireNs = now + static_cast<u64>(slot.data.durationMs) * 1'000'000ULL
                                    + FADE_DURATION_MS * 1'000'000ULL;
         } else if (slot.flags & SLOT_SOUND_PENDING) {
@@ -1583,6 +1713,11 @@ void NotificationPrompt::update() {
             case PromptState::Visible:
                 if (now >= slot.data.expireNs)
                     startFadeOut(slot.data, now);
+                // Live, but its text hasn't changed for its "live_timeout": its writer stopped
+                // (a transfer cut off, say). It goes, and its file with it.
+                else if (slot.data.update && slot.data.liveTimeoutMs != 0 &&
+                         now - slot.data.lastChangeNs >= static_cast<u64>(slot.data.liveTimeoutMs) * 1'000'000ULL)
+                    startFadeOut(slot.data, now);
                 break;
             case PromptState::FadingOut:
                 if (elapsedMs >= FADE_DURATION_MS) {
@@ -1666,6 +1801,43 @@ bool NotificationPrompt::dismissFront() {
     return true;
 }
 
+// "scroll" notifications: a wrap width no line reaches, so each line of the text is one line
+static constexpr float kNoWrapWidth = 1.0e6f;
+
+// How far a scrolling line is moved left, `ns` after its notification came up: the same motion
+// as a focused list item's long label (ListItem::handleScrolling): 2 s at the start, then it
+// eases up to 166 px/s (0.5 s), runs, eases to a stop (0.5 s) one loop width along, where the
+// copy drawn after it sits where it began, and rests 1 s; over and over. loopW: the line's
+// width plus the gap before its copy.
+static s32 scrollOffset(u64 ns, s32 loopW) {
+    if (loopW <= 0) return 0;
+    constexpr double kDelay = 2.0, kPause = 1.0, kMaxV = 166.0, kAccel = 0.5, kDecel = 0.5;
+    const double dist      = static_cast<double>(loopW);
+    const double accelDist = 0.5 * kMaxV * kAccel;
+    const double decelDist = 0.5 * kMaxV * kDecel;
+    const double constDist = std::max(0.0, dist - accelDist - decelDist);
+    const double constTime = constDist / kMaxV;
+    const double scrollDur = kAccel + constTime + kDecel;
+    const double t = std::fmod(static_cast<double>(ns) * 1e-9, kDelay + scrollDur + kPause);
+    if (t < kDelay) return 0;
+    if (t >= kDelay + scrollDur) return 0;   // = loopW: its copy where it began
+    const double st = t - kDelay;
+    double d;
+    if (st <= kAccel) {
+        const double u = st / kAccel;
+        d = u * u * accelDist;
+    } else if (st <= kAccel + constTime) {
+        d = accelDist + (st - kAccel) * kMaxV;
+    } else {
+        const double u = (st - kAccel - constTime) / kDecel;
+        d = accelDist + constDist + (1.0 - (1.0 - u) * (1.0 - u)) * (dist - accelDist - constDist);
+    }
+    return static_cast<s32>(std::min(d, dist));
+}
+
+// The gap between a scrolling line and its copy: 8 spaces, as a list item's
+static constexpr const char* kScrollGap = "        ";
+
 NotificationPrompt::Lines
 NotificationPrompt::getWrappedLines(const std::string& text, float pixelWidth,
                                     size_t fontSize, u8 maxLines,
@@ -1730,6 +1902,8 @@ s32 NotificationPrompt::measureHeight(const Slot& slot) const {
         wrapMax = 9;
     }
 
+    // "scroll": one line per line of the text, however wide (drawSlot scrolls the wide ones)
+    if (slot.data.scroll) wrapW = kNoWrapWidth;
     const Lines lines = getWrappedLines(slot.data.text, wrapW, slot.data.fontSize, wrapMax,
                                         slot.data.splitType);
     if (lines.count <= 1) return NOTIF_HEIGHT;
@@ -1753,7 +1927,8 @@ void NotificationPrompt::placeInSlot_NoLock(int idx, NotifEntry&& e,
     slot.linesOk           = false;
     slot.data.state        = skipFadeIn ? PromptState::Visible : PromptState::FadingIn;
     slot.data.stateStartNs = now;
-    slot.data.expireNs     = (slot.data.durationMs == 0) ? UINT64_MAX
+    slot.data.lastChangeNs = now;   // ("live_timeout" counts from when it is shown)
+    slot.data.expireNs     = (slot.data.durationMs == 0 || slot.data.update) ? UINT64_MAX   // live: until its final text
                            : now
                              + (skipFadeIn ? 0ULL : FADE_DURATION_MS * 1'000'000ULL)
                              + slot.data.durationMs * 1'000'000ULL;
@@ -1895,8 +2070,12 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
         // alignment box (titleInnerWf) itself is left untouched.
         const float titleWrapWf = titleInnerWf - NOTIF_WRAP_MARGIN;
         if (!linesKept) {
-            lines = getWrappedLines(slot.data.text, titleWrapWf, fontSize, 5, slot.data.splitType);
-            applyEllipsis(lines, 4, titleWrapWf, fontSize, renderer);
+            if (slot.data.scroll) {
+                lines = getWrappedLines(slot.data.text, kNoWrapWidth, fontSize, 4, slot.data.splitType);
+            } else {
+                lines = getWrappedLines(slot.data.text, titleWrapWf, fontSize, 5, slot.data.splitType);
+                applyEllipsis(lines, 4, titleWrapWf, fontSize, renderer);
+            }
         }
         if (lines.count > 1) {
             const auto fm = tsl::gfx::FontManager::getFontMetricsForCharacter('A', fontSize);
@@ -1905,8 +2084,12 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
     } else if (!slot.data.text.empty() && g.textAreaW > 0) {
         const float bodyWrapWf = static_cast<float>(g.textAreaW - 4 - NOTIF_WRAP_MARGIN);
         if (!linesKept) {
-            lines = getWrappedLines(slot.data.text, bodyWrapWf, fontSize, 9, slot.data.splitType);
-            applyEllipsis(lines, 8, bodyWrapWf, fontSize, renderer);
+            if (slot.data.scroll) {
+                lines = getWrappedLines(slot.data.text, kNoWrapWidth, fontSize, 9, slot.data.splitType);
+            } else {
+                lines = getWrappedLines(slot.data.text, bodyWrapWf, fontSize, 9, slot.data.splitType);
+                applyEllipsis(lines, 8, bodyWrapWf, fontSize, renderer);
+            }
         }
         if (lines.count > 1) {
             const auto fm = tsl::gfx::FontManager::getFontMetricsForCharacter('A', fontSize);
@@ -2018,7 +2201,29 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
                         tsX, titleY, TITLE_FONT, fadeTimeColor);
             }
 
+            // "scroll": cropped at the timestamp's right edge (where it is right-aligned)
+            const s32 scrollW = (g.boxX + g.boxW - g.baseIconPad - 2) - titleTextAreaX;
             for (s32 li = 0; li < lineCount; ++li) {
+                // "scroll": a line wider than the text area, drawn in it, moving
+                if (slot.data.scroll) {
+                    const s32 lw = renderer->getNotificationTextDimensions(lines[li], false, fontSize).first;
+                    if (lw > scrollW) {
+                        const s32 lineY = messageY + li * lineStep;
+                        renderer->enableScissoring(static_cast<u32>(std::max(0, titleTextAreaX)),
+                                                   static_cast<u32>(std::max(0, lineY - messageFm.ascent - 2)),
+                                                   static_cast<u32>(scrollW),
+                                                   static_cast<u32>(messageFm.lineHeight + 6));
+                        const s32 loopW = lw + renderer->getNotificationTextDimensions(kScrollGap, false, fontSize).first;
+                        const s32 x = titleTextAreaX - scrollOffset(ult::nowNs() - slot.data.arrivalNs, loopW);
+                        renderer->drawNotificationString(lines[li], false, x, lineY,
+                            fontSize, fadedTextColor, 0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
+                        if (x + loopW < titleTextAreaX + scrollW)   // its copy, coming in
+                            renderer->drawNotificationString(lines[li], false, x + loopW, lineY,
+                                fontSize, fadedTextColor, 0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
+                        renderer->disableScissoring();
+                        continue;
+                    }
+                }
                 s32 msgX;
                 if (alignment == Alignment::Left) {
                     msgX = titleTextAreaX;
@@ -2069,12 +2274,30 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
                 } else
                 #endif
                 {
-                    const s32 lw = needsLineWidth
+                    const s32 lw = (needsLineWidth || slot.data.scroll)
                         ? renderer->getNotificationTextDimensions(line, false, fontSize).first
                         : 0;
-                    renderer->drawNotificationString(line, false,
-                        alignedX(lw), lineY, fontSize, fadedTextColor,
-                        0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
+                    const s32 scrollW = g.textAreaW - 4 - NOTIF_WRAP_MARGIN - padAdjust;
+                    if (slot.data.scroll && lw > scrollW) {
+                        // "scroll": drawn in the text area, moving
+                        const s32 left = g.textAreaX + 2;
+                        renderer->enableScissoring(static_cast<u32>(std::max(0, left)),
+                                                   static_cast<u32>(std::max(0, lineY - fm.ascent - 2)),
+                                                   static_cast<u32>(scrollW),
+                                                   static_cast<u32>(fm.lineHeight + 6));
+                        const s32 loopW = lw + renderer->getNotificationTextDimensions(kScrollGap, false, fontSize).first;
+                        const s32 x = left - scrollOffset(ult::nowNs() - slot.data.arrivalNs, loopW);
+                        renderer->drawNotificationString(line, false, x, lineY, fontSize, fadedTextColor,
+                            0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
+                        if (x + loopW < left + scrollW)   // its copy, coming in
+                            renderer->drawNotificationString(line, false, x + loopW, lineY, fontSize, fadedTextColor,
+                                0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
+                        renderer->disableScissoring();
+                    } else {
+                        renderer->drawNotificationString(line, false,
+                            alignedX(lw), lineY, fontSize, fadedTextColor,
+                            0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
+                    }
                 }
             }
         }
