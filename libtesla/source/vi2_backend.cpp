@@ -9,7 +9,7 @@
  *   A host thread owns the surface, HID and the open combo. Tesla draws its 448x720
  *   RGBA4444 frames as on Switch 1 and hands each one over (uhBackendSubmitFrame);
  *   the host thread scales it to the surface and presents it.
- *     - The surface is 1920x1080 when the heap has room (the loader asks for 32 MiB),
+ *     - The surface is 1920x1080 when the heap has room (the loader asks for 48 MiB),
  *       so the overlay is scaled smoothly here rather than by the overlay plane;
  *       else 1280x720.
  *     - Handheld, the frame is rotated: the overlay plane is scanned out on the
@@ -25,16 +25,18 @@
  *       closed per read, as Switch 1's consoleIsDocked).
  *     - Quick settings (a HOME hold) is drawn by the system's own composition, which the
  *       route replaces: while it is open, everything (overlays and notifications) is taken
- *       off the screen, and put back as it closes (see kQsPanelLeft).
+ *       off the screen, and put back as it closes (see kQsPanelLeft). The power menu (power
+ *       held for 3 s) the same (see kPowerMenuMs).
  *     - Everything is torn down before the NRO returns: nx-ovlloader reuses the heap.
  *
  *   config.ini [ultrahand], all optional:
  *     ounce_rotation        = auto | 0 | 90 | 270  (the angle the panel turns the plane)
  *     ounce_resolution      = auto | 720 | 1080
  *     ounce_touch_space     = auto | 720 | 1080    (the space HID reports touches in)
- *     ounce_handheld_square = 1 (0 = off)          (handheld: a 1080x1080 image, see hostStart)
+ *     ounce_handheld_square = 1 (0 = off)          (handheld, pitch-linear image only: 1080x1080, see hostStart)
  *     ounce_alpha_gamma     = 2.1 (1 = off)        (the frame background's alpha, see g_alphaGamma)
- *     ounce_chat_hold_ms    = 500 (0 = off)        (holding C opens / closes as the combo, see kChatLifoOffset)
+ *     ounce_chat_hold_ms    = 500 (0 = off)        (holding C opens / closes as the combo, see kChatLifoOffset;
+ *                                                   Input Settings' Hold C to Open)
  *     ounce_hid_probe       = 0 (1 = on)           (logs HID shared memory changes, see HidProbe)
  *     on_lock_screen        = false | true         (Feature Settings' On Lock Screen, see lockScreenUp)
  *   Log: sdmc:/kaihen/vi2.log, kept across restarts (up to 64 KB); only in a build made with
@@ -69,6 +71,7 @@
 #include <utility>
 
 #include "ounce_backend.h"
+#include "plugin_cores.h"   // which cores the threads go on
 #include "vi2_surface.hpp"
 #include "global_vars.hpp"   // ult::ULTRAHAND_CONFIG_INI_PATH, ULTRAHAND_PROJECT_NAME
 #include "ini_funcs.hpp"     // ult::getKeyValuePairsFromSection
@@ -200,6 +203,7 @@ namespace {
     // changed waits in g_dirty for the next frame. Saves the frame's linear copy (1.4 MB at
     // 672x1080). Under g_stateLock.
     const u16* g_src      = nullptr;    // the submitted frame (Tesla's buffer)
+    const u32* g_src8     = nullptr;    // the same when it is RGBA8888 (g_src null then)
     u32        g_srcOwv   = 0;          // its block-linear stride (OWV)
     bool       g_frameHeld = false;
     
@@ -233,6 +237,7 @@ namespace {
     bool  g_visible = false;
     bool  g_inputClaimed = false;        // the overlay holds input (hlp::requestForeground), see the host loop
     u64   g_promptUntilMs = 0;           // a notification is shown (hidden overlay) until then
+    bool  g_promptOnSubmit = false;      // from the next frame handed over (the last one is older than it)
     bool  g_handheldNpad = false;        // Joy-Con attached to the console (handheld fallback)
 #if VI_LOGGING
     u32   g_loggedTouches = 0;           // touch-downs logged (raw position), the first few
@@ -321,6 +326,13 @@ namespace {
         s32 rowOff = 0;
         const u8* cutTop = nullptr; const u8* cutBot = nullptr;
         u32 cutTopN = 0, cutBotN = 0;
+
+        // The window it belongs to, inside a whole-screen frame (uhBackendFrameWindow; winW 0:
+        // the frame itself). Everything above is in the window's pixels.
+        u32 winX = 0, winY = 0, winW = 0, winH = 0;
+        bool sameWindow(const FrameWall& o) const {
+            return winX == o.winX && winY == o.winY && winW == o.winW && winH == o.winH;
+        }
         
         // Key changedFrom (0: none) with only the picture's [chgX0, chgX1) x [chgY0, chgY1)
         // changed (not compared: see sameButKey)
@@ -329,12 +341,12 @@ namespace {
         
         // The same wallpaper, place and fade as o except its picture (key)
         bool sameButKey(const FrameWall& o) const {
-            return px == o.px && w == o.w && h == o.h && op8 == o.op8 && bgA8 == o.bgA8 &&
+            return px == o.px && w == o.w && h == o.h && op8 == o.op8 && bgA8 == o.bgA8 && sameWindow(o) &&
                    clipY0 == o.clipY0 && clipY1 == o.clipY1 && rowOff == o.rowOff &&
                    cutTop == o.cutTop && cutBot == o.cutBot && cutTopN == o.cutTopN && cutBotN == o.cutBotN;
         }
         bool operator==(const FrameWall& o) const {
-            return px == o.px && w == o.w && h == o.h && op8 == o.op8 && bgA8 == o.bgA8 && key == o.key &&
+            return px == o.px && w == o.w && h == o.h && op8 == o.op8 && bgA8 == o.bgA8 && key == o.key && sameWindow(o) &&
                    clipY0 == o.clipY0 && clipY1 == o.clipY1 && rowOff == o.rowOff &&
                    cutTop == o.cutTop && cutBot == o.cutBot && cutTopN == o.cutTopN && cutBotN == o.cutBotN;
         }
@@ -474,6 +486,16 @@ namespace {
     // layer is gone (the surface is made again).
     constexpr u64 kDockSettleMs    = 2000;
     constexpr u32 kPresentFailLimit = 5;
+
+    // Presents taken but no buffer given back (see kSlotWaitMs): this many timeouts in a row, over
+    // at least this long, mean the layer is dead as well. The time is past the mode check (1 s), so
+    // docking is seen first and closes the surface its own way. Made again at most every
+    // kStuckRemakeGapMs. A gap between passes of kPassGapMs (the console slept) starts it over.
+    constexpr u32 kStuckSlotLimit   = 5;
+    constexpr u64 kStuckSlotMs      = 2000;
+    constexpr u64 kStuckRemakeGapMs = 5000;
+    constexpr u64 kPassGapMs        = 500;
+    constexpr u64 kPromptShowMs     = 300;   // a notification stays this long after its last frame
     constexpr u64 kCaptureOffMs    = 600;   // the overlay off the screen for a screenshot (see the host loop)
     constexpr u64 kFocusPollHomeMs = 250;   // the play-event log read while shown over the Home Menu,
     constexpr u64 kFocusPollMs     = 1000;  // and over the game (see the host loop)
@@ -489,6 +511,19 @@ namespace {
     // the buttons missed). The open combo (or holding C) also brings the overlays back.
     constexpr u32 kQsPanelLeft     = 797;
     constexpr u64 kQsLogPollMs     = 1000;
+
+    // The power menu (Sleep Mode, Restart, Power Off, Close): the system opens it once power has
+    // been held for 3 s, and the overlays go off the screen then. It closes on B, on A whatever
+    // is selected (Close closes it, the others sleep, restart or shut down), and on a tap on
+    // Close (a touch anywhere else doesn't close it). No call says whether it is open, so this
+    // follows those, as for quick settings, and the console's sleep (sleptSince). After A they
+    // come back a little later, so they don't flash before the console sleeps. Close's row is
+    // from a docked screenshot, in pollTouch's 1280x720 space.
+    constexpr u64 kPowerMenuMs     = 3000;
+    constexpr u64 kPowerMenuEndMs  = 700;
+    constexpr u32 kPowerCloseLeft  = 456, kPowerCloseRight  = 824;
+    constexpr u32 kPowerCloseTop   = 483, kPowerCloseBottom = 558;
+    constexpr u64 kChatCarryMs     = 200;   // C down this soon after the start: held since the previous overlay
     constexpr u64 kInputClaimMs    = 250;   // the game's input taken again while the overlay holds it  // screen0 kept after HOME while shown, at most (see the host loop)
     bool  g_togglePending = false;
     bool  g_toggleFromChat = false;      // the pending toggle came from a C button hold
@@ -619,7 +654,13 @@ namespace {
         return (((x >> 5u) << 3u) << 9u) + ((x & 16u) << 3u) + ((x & 8u) << 1u) + (x & 7u);
     }
 
-    inline u16 srcPx(u32 x, u32 y) { return g_src[srcYPart(y) + srcXPart(x)]; }
+    // A pixel as RGBA8888 straight (an RGBA4444 one's channels x 17)
+    inline u32 srcPx(u32 x, u32 y) {
+        const u32 off = srcYPart(y) + srcXPart(x);
+        if (g_src8) return g_src8[off];
+        const u32 p = g_src[off];
+        return ((p & 0xFu) | (p & 0xF0u) << 4 | (p & 0xF00u) << 8 | (p & 0xF000u) << 12) * 17u;
+    }
 
     // The same for 8 pixels: the first four in *lo, the last four in *hi.
     inline void premul8(uint16x8_t p, uint32x4_t* lo, uint32x4_t* hi) {
@@ -640,6 +681,25 @@ namespace {
         *hi = vreinterpretq_u32_u16(vzip2q_u16(rg, ba));
     }
 
+    // The same for an RGBA8888 frame (straight): the same rounding, so channels that are 4-bit
+    // steps x 17 come out as premul1 / premul8 give them.
+    inline u32 premul1(u32 p) {
+        const u32 a = p >> 24;
+        return premulDiv((p & 0xFFu) * a + 127u) | (premulDiv((p >> 8 & 0xFFu) * a + 127u) << 8) |
+               (premulDiv((p >> 16 & 0xFFu) * a + 127u) << 16) | (a << 24);
+    }
+    inline void premul8(const u32* p, uint32x4_t* lo, uint32x4_t* hi) {
+        uint8x8x4_t v = vld4_u8(reinterpret_cast<const u8*>(p));
+        const auto mul = [&](uint8x8_t c) {
+            const uint16x8_t t = vmull_u8(c, v.val[3]);
+            return vrshrq_n_u16(vrsraq_n_u16(t, t, 8), 8);
+        };
+        const uint16x8_t rg = vorrq_u16(mul(v.val[0]), vshlq_n_u16(mul(v.val[1]), 8));
+        const uint16x8_t ba = vorrq_u16(mul(v.val[2]), vshll_n_u8(v.val[3], 8));
+        *lo = vreinterpretq_u32_u16(vzip1q_u16(rg, ba));
+        *hi = vreinterpretq_u32_u16(vzip2q_u16(rg, ba));
+    }
+
     // ---- Full colour: the frame over the 8-bit wallpaper (see g_wall) ----
     // The wallpaper as the copy reads it: its pixels at the frame's size, either the picture
     // itself (1:1) or rows of it upscaled 1.5x (kept below, a few at a time).
@@ -651,6 +711,7 @@ namespace {
         u32 fh = 0;               // the frame's height (the wallpaper's rows at its size)
         u32 clipY0 = 0, clipY1 = 0;
         s32 rowOff = 0;
+        u32 x0 = 0, x1 = 0;       // the frame columns it shows in (its column 0 at x0)
     };
 
     // Frame row y: whether it shows the wallpaper, and which of its rows (at the frame's size)
@@ -768,19 +829,38 @@ namespace {
         *hi = vreinterpretq_u32_u16(vzip2q_u16(rg, ba));
     }
 
-    // One pixel of the same; cov (255: whole) scales the wallpaper and its alpha (a rounded
+    // The same for 8 RGBA8888 frame pixels
+    inline void compose8(const u32* p, uint8x8x3_t w, const WallSrc& ws, uint32x4_t* lo, uint32x4_t* hi) {
+        const uint8x8x4_t v = vld4_u8(reinterpret_cast<const u8*>(p));
+        const uint8x8_t k = vmvn_u8(v.val[3]);        // 255 - alpha
+        if (ws.op8 < 255u) {                          // fading with the overlay
+            const uint8x8_t op = vdup_n_u8(ws.op8);
+            for (u32 c = 0; c < 3; ++c) w.val[c] = vmovn_u16(div255x8(vmull_u8(w.val[c], op)));
+        }
+        const auto over = [&](uint8x8_t uc, uint8x8_t wc) { return vqadd_u8(uc, vmovn_u16(div255x8(vmull_u8(wc, k)))); };
+        const uint8x8_t a8 = over(v.val[3], vdup_n_u8(ws.bgA8));
+        const uint16x8_t r = div255x8(vmull_u8(over(v.val[0], w.val[0]), a8));
+        const uint16x8_t g = div255x8(vmull_u8(over(v.val[1], w.val[1]), a8));
+        const uint16x8_t b = div255x8(vmull_u8(over(v.val[2], w.val[2]), a8));
+        const uint16x8_t rg = vorrq_u16(r, vshlq_n_u16(g, 8));
+        const uint16x8_t ba = vorrq_u16(b, vshll_n_u8(a8, 8));
+        *lo = vreinterpretq_u32_u16(vzip1q_u16(rg, ba));
+        *hi = vreinterpretq_u32_u16(vzip2q_u16(rg, ba));
+    }
+
+    // One pixel of the same (p: RGBA8888 straight, see srcPx); cov (255: whole) scales the wallpaper and its alpha (a rounded
     // corner's edge: the frame's pixel stays whole)
-    inline u32 compose1(u16 p, const WallSrc& ws, const u8* row, u32 x, u32 cov = 255u) {
+    inline u32 compose1(u32 p, const WallSrc& ws, const u8* row, u32 x, u32 cov = 255u) {
         const u32 f = cov < 255u ? div255(static_cast<u32>(ws.op8) * cov) : ws.op8;
         u32 wc[3];
         for (u32 c = 0; c < 3; ++c) {
             const u32 v = ws.up ? row[c * kWallUpStride + x] : row[x * 3u + c];
             wc[c] = f < 255u ? div255(v * f) : v;
         }
-        const u32 ua = p >> 12, k = (15u - ua) * 17u;
-        const auto over = [&](u32 uc, u32 g) { const u32 s = uc * 17u + div255(g * k); return s > 255u ? 255u : s; };
+        const u32 ua = p >> 24, k = 255u - ua;
+        const auto over = [&](u32 uc, u32 g) { const u32 s = uc + div255(g * k); return s > 255u ? 255u : s; };
         const u32 a = over(ua, cov < 255u ? div255(static_cast<u32>(ws.bgA8) * cov) : ws.bgA8);
-        const u32 r = over(p & 0xFu, wc[0]), g = over((p >> 4) & 0xFu, wc[1]), b = over((p >> 8) & 0xFu, wc[2]);
+        const u32 r = over(p & 0xFFu, wc[0]), g = over(p >> 8 & 0xFFu, wc[1]), b = over(p >> 16 & 0xFFu, wc[2]);
         return div255(r * a) | (div255(g * a) << 8) | (div255(b * a) << 16) | (a << 24);
     }
 
@@ -817,6 +897,13 @@ namespace {
     std::atomic<u32> s_bgAlpha4{0};
     std::atomic<u32> s_lutGen{0};      // bumped when s_alphaOut changes
 
+    // The surface in 16Bx2 block-linear order, premultiplied. The display turns such an image to
+    // the handheld panel itself, as a game's, so handheld is drawn as docked is: upright, all of
+    // 1920x1080. False only once the display has refused it (hostStart, the host loop): then
+    // pitch-linear and straight, which has to be drawn turned in handheld, and gets 1080 rows for
+    // the screen's width.
+    std::atomic<bool> g_blockLinear{true};
+
     void buildAlphaLut(u32 a4) {
         const u32 A = a4 * 17u;
         u32 T = A;
@@ -838,12 +925,13 @@ namespace {
             }
             lut[a] = static_cast<u8>(o);
         }
+        const bool premul = g_blockLinear.load(std::memory_order_relaxed);   // (colours by lut[a] / a too)
         alignas(16) u32 factors[256][4];
         for (u32 a = 0; a < 256; ++a) {
             const u32 c = a ? (255u << 16) / a : 0u;
             // a x f3 is within a / 2 of lut[a] << 16, so the rounding shift gives lut[a] exactly
             const u32 f3 = a ? ((static_cast<u32>(lut[a]) << 16) + a / 2u) / a : 0u;
-            factors[a][0] = factors[a][1] = factors[a][2] = c;
+            factors[a][0] = factors[a][1] = factors[a][2] = premul ? f3 : c;
             factors[a][3] = f3;
         }
         std::memcpy(s_alphaOut, lut, sizeof(lut));
@@ -851,7 +939,7 @@ namespace {
         s_lutGen.fetch_add(1, std::memory_order_relaxed);   // (every pixel drawn again)
     }
 
-    // One output pixel (straight RGBA8888) from blended premultiplied channels x 65536.
+    // One output pixel (RGBA8888, straight or premultiplied: s_outFactor) from blended premultiplied channels x 65536.
     inline uint32_t outPixel(uint32x4_t acc) {
         const uint32x4_t q = vrshrq_n_u32(acc, 16);   // premultiplied, 0..255
         const uint32x4_t u = vmulq_u32(q, vld1q_u32(s_outFactor[vgetq_lane_u32(q, 3)]));
@@ -897,7 +985,7 @@ namespace {
     u16      s_perW[3];
     u32      s_lenA = 0, s_lenB = 0;             // frame length along A / B
     u32      s_aMin = 0, s_aEnd = 0;             // A positions the rectangle reads
-    u16      s_lines[1][kFbMaxW * 4 + 32];   // the first pass's line (see drawRows)
+    u16      s_lines[2][kFbMaxW * 4 + 32];   // the first pass's line: the host thread's, the row worker's (see drawRows)
     struct LayoutKey {
         u32 surfW, surfH, fw, fh;
         s32 lx, ly, rot;
@@ -1037,7 +1125,7 @@ namespace {
         const bool turned = (rot != 0);
 
         mutexLock(&g_stateLock);
-        if ((take && g_frameHeld && g_src) || !s_pmPlaceSet) {   // (a frame read now, below)
+        if ((take && g_frameHeld && (g_src || g_src8)) || !s_pmPlaceSet) {   // (a frame read now, below)
             s_pmPlace    = LayerPlace{ g_layerX, g_layerY, g_layerW, g_layerH };
             s_pmPlaceSet = true;
         }
@@ -1054,7 +1142,7 @@ namespace {
         // The frame's pixels are read only while it is held (see g_frameHeld). Taken back
         // before this (Tesla drawing again): nothing is copied, and what changed stays in g_dirty
         // for the next frame (presented again for it).
-        const bool held = take && g_frameHeld && g_src;
+        const bool held = take && g_frameHeld && (g_src || g_src8);
         s_lastTook = held;
         BoxList dl;
         if (held) {
@@ -1096,82 +1184,110 @@ namespace {
         WallSrc ws{};
         if (held && fw && fh && g_wall.px) {
             const FrameWall& gw = g_wall;
-            const bool same = gw.w == fw && gw.h == fh;
-            const bool up   = gw.w * 3u == fw * 2u && gw.h * 3u == fh * 2u &&
+            // (its window's size and place: the whole frame, or a part of it)
+            const u32 ww = gw.winW ? gw.winW : fw, wh = gw.winW ? gw.winH : fh;
+            const bool fits = gw.winX + ww <= fw && gw.winY + wh <= fh;
+            const bool same = gw.w == ww && gw.h == wh;
+            const bool up   = gw.w * 3u == ww * 2u && gw.h * 3u == wh * 2u &&
                               gw.w <= kWallUpMaxW && (gw.w % 16u) == 0;
-            if (same || up) {
-                ws = WallSrc{ gw.px, gw.w, gw.h, up, gw.op8, gw.bgA8, fh,
-                              std::min(gw.clipY0, fh), std::min(gw.clipY1, fh), gw.rowOff };
+            if (fits && (same || up)) {
+                ws = WallSrc{ gw.px, gw.w, gw.h, up, gw.op8, gw.bgA8, wh,
+                              gw.winY + std::min(gw.clipY0, wh), gw.winY + std::min(gw.clipY1, wh),
+                              gw.rowOff - static_cast<s32>(gw.winY), gw.winX, gw.winX + ww };
                 if (up && !(s_wUpFor == gw)) {   // other pixels: the upscaled rows made again
                     for (s32& t : s_wUpTag) t = -1;
                     s_wUpFor = gw;
                 }
             }
         }
-        for (u32 bi = 0; bi < dl.n; ++bi) {
-            const Box d = dl.b[bi];
-            if (d.empty()) continue;
-            if (!turned) {   // lines = frame rows: 8 pixels at a time
-                for (u32 y = d.y0; y < d.y1; ++y) {
-                    const u16* src = g_src + srcYPart(y);
-                    u32* dst = g_pm + static_cast<size_t>(y) * fw;
-                    u32 x = d.x0;
-                    if (wallOnRow(ws, y)) {
-                        const u8* const wrow = wallRow(ws, wallRowIndex(ws, y));
-                        for (; x + 8u <= d.x1; x += 8u) {
+        // (one body for both frame formats; load8: 8 pixels as its premul8 / compose8 take them)
+        const auto copyOut = [&](const auto* frame, const auto& load8) {
+            // 8 pixels of row y from x (a multiple of 8), the wallpaper's row wrow under those in
+            // its columns; and one pixel
+            const auto wall8 = [&](const auto* src, const u8* wrow, u32 x, u32 y, uint32x4_t* lo, uint32x4_t* hi) {
+                if (x >= ws.x0 && x + 8u <= ws.x1) {
+                    compose8(load8(src), wallLoad8(ws, wrow, x - ws.x0), ws, lo, hi);
+                } else if (x >= ws.x1 || x + 8u <= ws.x0) {
+                    premul8(load8(src), lo, hi);
+                } else {                             // across the window's edge
+                    u32 t[8];
+                    for (u32 i = 0; i < 8; ++i)
+                        t[i] = x + i >= ws.x0 && x + i < ws.x1 ? compose1(srcPx(x + i, y), ws, wrow, x + i - ws.x0)
+                                                               : premul1(srcPx(x + i, y));
+                    *lo = vld1q_u32(t);
+                    *hi = vld1q_u32(t + 4);
+                }
+            };
+            const auto wall1 = [&](const u8* wrow, u32 x, u32 y) {
+                return x >= ws.x0 && x < ws.x1 ? compose1(srcPx(x, y), ws, wrow, x - ws.x0) : premul1(srcPx(x, y));
+            };
+            for (u32 bi = 0; bi < dl.n; ++bi) {
+                const Box d = dl.b[bi];
+                if (d.empty()) continue;
+                if (!turned) {   // lines = frame rows: 8 pixels at a time
+                    for (u32 y = d.y0; y < d.y1; ++y) {
+                        const auto* src = frame + srcYPart(y);
+                        u32* dst = g_pm + static_cast<size_t>(y) * fw;
+                        u32 x = d.x0;
+                        if (wallOnRow(ws, y)) {
+                            const u8* const wrow = wallRow(ws, wallRowIndex(ws, y));
+                            for (; x + 8u <= d.x1; x += 8u) {
+                                uint32x4_t lo, hi;
+                                wall8(src + srcXPart(x), wrow, x, y, &lo, &hi);
+                                vst1q_u32(dst + x, lo);
+                                vst1q_u32(dst + x + 4u, hi);
+                            }
+                            for (; x < d.x1; ++x)
+                                dst[x] = wall1(wrow, x, y);
+                            continue;
+                        }
+                        for (; x + 8u <= d.x1; x += 8u) {   // (x a multiple of 8: one contiguous run)
                             uint32x4_t lo, hi;
-                            compose8(vld1q_u16(src + srcXPart(x)), wallLoad8(ws, wrow, x), ws, &lo, &hi);
+                            premul8(load8(src + srcXPart(x)), &lo, &hi);
                             vst1q_u32(dst + x, lo);
                             vst1q_u32(dst + x + 4u, hi);
                         }
                         for (; x < d.x1; ++x)
-                            dst[x] = compose1(src[srcXPart(x)], ws, wrow, x);
-                        continue;
+                            dst[x] = premul1(srcPx(x, y));
                     }
-                    for (; x + 8u <= d.x1; x += 8u) {   // (x a multiple of 8: one contiguous run)
-                        uint32x4_t lo, hi;
-                        premul8(vld1q_u16(src + srcXPart(x)), &lo, &hi);
-                        vst1q_u32(dst + x, lo);
-                        vst1q_u32(dst + x + 4u, hi);
-                    }
-                    for (; x < d.x1; ++x)
-                        dst[x] = premul1(src[srcXPart(x)]);
-                }
-            } else {         // lines = frame columns: 4 rows x 8 columns at a time, turned
-                             // (4x4 transposes) so each column gets 4 pixels in one store
-                for (u32 y0 = d.y0; y0 < d.y1; y0 += 4u) {
-                    const u32 yn = d.y1 - y0 < 4u ? d.y1 - y0 : 4u;
+                } else {         // lines = frame columns: 4 rows x 8 columns at a time, turned
+                                 // (4x4 transposes) so each column gets 4 pixels in one store
+                    for (u32 y0 = d.y0; y0 < d.y1; y0 += 4u) {
+                        const u32 yn = d.y1 - y0 < 4u ? d.y1 - y0 : 4u;
                     
-                    // (the wallpaper's rows for these 4: distinct slots of the upscaled rows)
-                    const u8* wrows[4] = {};   // (null: no wallpaper on that row)
-                    for (u32 i = 0; i < yn; ++i)
-                        if (wallOnRow(ws, y0 + i)) wrows[i] = wallRow(ws, wallRowIndex(ws, y0 + i));
-                    u32 x = d.x0;
-                    if (yn == 4u) {
-                        for (; x + 8u <= d.x1; x += 8u) {
-                            uint32x4_t lo[4], hi[4];
-                            for (u32 i = 0; i < 4; ++i) {
-                                const uint16x8_t p = vld1q_u16(g_src + srcYPart(y0 + i) + srcXPart(x));
-                                if (wrows[i]) compose8(p, wallLoad8(ws, wrows[i], x), ws, &lo[i], &hi[i]);
-                                else          premul8(p, &lo[i], &hi[i]);
-                            }
-                            transpose4(lo);
-                            transpose4(hi);
-                            for (u32 j = 0; j < 4; ++j) {
-                                vst1q_u32(g_pm + static_cast<size_t>(x + j) * fh + y0, lo[j]);
-                                vst1q_u32(g_pm + static_cast<size_t>(x + 4u + j) * fh + y0, hi[j]);
+                        // (the wallpaper's rows for these 4: distinct slots of the upscaled rows)
+                        const u8* wrows[4] = {};   // (null: no wallpaper on that row)
+                        for (u32 i = 0; i < yn; ++i)
+                            if (wallOnRow(ws, y0 + i)) wrows[i] = wallRow(ws, wallRowIndex(ws, y0 + i));
+                        u32 x = d.x0;
+                        if (yn == 4u) {
+                            for (; x + 8u <= d.x1; x += 8u) {
+                                uint32x4_t lo[4], hi[4];
+                                for (u32 i = 0; i < 4; ++i) {
+                                    const auto* const p = frame + srcYPart(y0 + i) + srcXPart(x);
+                                    if (wrows[i]) wall8(p, wrows[i], x, y0 + i, &lo[i], &hi[i]);
+                                    else          premul8(load8(p), &lo[i], &hi[i]);
+                                }
+                                transpose4(lo);
+                                transpose4(hi);
+                                for (u32 j = 0; j < 4; ++j) {
+                                    vst1q_u32(g_pm + static_cast<size_t>(x + j) * fh + y0, lo[j]);
+                                    vst1q_u32(g_pm + static_cast<size_t>(x + 4u + j) * fh + y0, hi[j]);
+                                }
                             }
                         }
-                    }
-                    for (; x < d.x1; ++x) {
-                        u32* dst = g_pm + static_cast<size_t>(x) * fh;
-                        for (u32 i = 0; i < yn; ++i)
-                            dst[y0 + i] = wrows[i] ? compose1(srcPx(x, y0 + i), ws, wrows[i], x)
-                                                   : premul1(srcPx(x, y0 + i));
+                        for (; x < d.x1; ++x) {
+                            u32* dst = g_pm + static_cast<size_t>(x) * fh;
+                            for (u32 i = 0; i < yn; ++i)
+                                dst[y0 + i] = wrows[i] ? wall1(wrows[i], x, y0 + i)
+                                                       : premul1(srcPx(x, y0 + i));
+                        }
                     }
                 }
             }
-        }
+        };
+        if (g_src8) copyOut(g_src8, [](const u32* p) { return p; });
+        else        copyOut(g_src,  [](const u16* p) { return vld1q_u16(p); });
 
         // Rounded corners (the wallpaper's region): its first and last rows' edge pixels again,
         // the wallpaper under them scaled by their coverage
@@ -1179,7 +1295,7 @@ namespace {
             const FrameWall& gw = g_wall;
             const auto cutRows = [&](const u8* cov, u32 n, bool top) {
                 if (!cov || !n || ws.clipY1 <= ws.clipY0) return;
-                const u32 nj = std::min(n, ws.clipY1 - ws.clipY0), ni = std::min(n, fw / 2u);
+                const u32 nj = std::min(n, ws.clipY1 - ws.clipY0), ni = std::min(n, (ws.x1 - ws.x0) / 2u);
                 for (u32 j = 0; j < nj; ++j) {
                     const u32 y = top ? ws.clipY0 + j : ws.clipY1 - 1u - j;
                     for (u32 bi = 0; bi < dl.n; ++bi) {
@@ -1189,10 +1305,10 @@ namespace {
                         for (u32 i = 0; i < ni; ++i) {
                             const u32 c = cov[j * n + i];
                             if (c == 255u) continue;
-                            for (const u32 x : { i, fw - 1u - i }) {
+                            for (const u32 x : { ws.x0 + i, ws.x1 - 1u - i }) {
                                 if (x < d.x0 || x >= d.x1) continue;
                                 if (!wrow) wrow = wallRow(ws, wallRowIndex(ws, y));
-                                const u32 v = compose1(srcPx(x, y), ws, wrow, x, c);
+                                const u32 v = compose1(srcPx(x, y), ws, wrow, x - ws.x0, c);
                                 if (!turned) g_pm[static_cast<size_t>(y) * fw + x] = v;
                                 else         g_pm[static_cast<size_t>(x) * fh + y] = v;
                             }
@@ -1208,12 +1324,12 @@ namespace {
         // for kept images (the RGBA4444 drawn)
         const auto shows = [&](const ImgEntry& e, s32 x, s32 y, u32 lx, u32 ly) -> bool {
             if (x < 0 || y < 0 || x >= static_cast<s32>(fw) || y >= static_cast<s32>(fh)) return false;
-            const u16 f = srcPx(static_cast<u32>(x), static_cast<u32>(y));
+            const u32 f = srcPx(static_cast<u32>(x), static_cast<u32>(y));
 
-            if ((f >> 12) != 0xFu) return false;
+            if ((f >> 24) != 0xFFu) return false;
             
             for (u32 c = 0; c < 3; ++c) {
-                const s32 fn = (f >> (4u * c)) & 0xFu;
+                const s32 fn = static_cast<s32>((f >> (8u * c + 4u)) & 0xFu);   // (its 4-bit step)
                 s32 sn;
                 if (e.px) {
                     const u32 sp = e.px[static_cast<size_t>(ly) * e.w + lx];
@@ -1535,40 +1651,224 @@ namespace {
         }
     }
 
-    // The cores this process may run threads on (its signed policy's core range, as the kernel
-    // gives it), from svcGetInfo; 0-3 if that can't be read. Logged once. (A kaiHEN plugin gets
-    // core 63 only, from the signed policy kaiHEN reuses: measured, two threads take turns.)
-    u64 processCoreMask() {
-        static u64 s_mask = 0;
-        if (!s_mask) {
-            u64 mask = 0;
-            if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || !mask)
-                mask = 0xF;
-            s_mask = mask;
-            VI_LOG("[vi2] process core mask 0x%llx (this thread on core %d)\n",
-                 static_cast<unsigned long long>(mask), static_cast<int>(svcGetCurrentProcessorNumber()));
-        }
-        return s_mask;
+    //-----------------------------------------------------------------------------
+    // Block-linear surface (g_blockLinear)
+    //-----------------------------------------------------------------------------
+    // Everything above and below draws rows of pixels. For a block-linear surface they go to a
+    // strip of up to 16 rows (one per drawing thread), and from it to their places: blocks of
+    // 16 x 16 pixels (two 512-byte GOBs), each made of 16-byte pieces of 4 pixels.
+
+    constexpr u32 kBlStripW = 1920, kBlRows = 16;
+    u32* s_blStrip[2] = {};   // the host thread's, the row worker's (kBlStripW x kBlRows each; hostStart)
+
+    // A piece's place in its block, in pixels: by its row, and by its column (0..3). Not the order
+    // of Tesla's own frame (Renderer::getPixelOffset): this one is the display's.
+    constexpr u32 blRow(u32 y) { return ((y >> 3) * 512u + ((y & 4u) << 5) + ((y & 3u) << 4)) / 4u; }
+    constexpr u32 blPiece(u32 i) { return ((i >> 1) * 0x100u + (i & 1u) * 0x40u) / 4u; }
+
+    // Pixel (0, y)'s block row, at y's place in its blocks (add 256 per 16 pixels, and the piece's)
+    inline size_t blRowStart(u32 y, u32 strideP) {
+        return static_cast<size_t>(y / kBlRows) * strideP * kBlRows + blRow(y % kBlRows);
     }
 
-    // A core other than the caller's and than avoid, of those the process may use (any of up to
-    // 64, not only Switch 1's 0-3), nearest after the caller's first; else the caller's (-2).
-    Result createOnOtherCore(Thread* t, ThreadFunc fn, size_t stack, int prio, s32* outCore, s32 avoid = -1) {
-        const u64 mask = processCoreMask();
-        const s32 cur = static_cast<s32>(svcGetCurrentProcessorNumber());
-        Result rc = 1;
-        for (s32 i = 1; i < 64; ++i) {
-            const s32 core = (cur + i) & 63;
-            if (core == avoid || core == cur || !((mask >> core) & 1)) continue;
-            rc = threadCreate(t, fn, nullptr, nullptr, stack, prio, core);
+    // Rows r of the surface from (put) or to linear rows, row r.y0 at lin
+    template <bool PUT>
+    void blMove(uint32_t* surf, u32* lin, uint32_t strideP, const BlitRect& r) {
+        for (u32 y = r.y0; y < r.y1; ++y, lin += kBlStripW) {
+            u32* const base = surf + blRowStart(y, strideP);
+            const auto at = [&](u32 x) { return base + (x >> 4) * 256u + blPiece((x >> 2) & 3u); };
+            const auto one = [&](u32 x) {
+                if constexpr (PUT) at(x)[x & 3u] = lin[x];
+                else               lin[x] = at(x)[x & 3u];
+            };
+            u32 x = r.x0;
+            for (; x < r.x1 && (x & 3u); ++x) one(x);
+            for (; x < r.x1 && (x & 15u) && x + 4u <= r.x1; x += 4u) {
+                if constexpr (PUT) vst1q_u32(at(x), vld1q_u32(lin + x));
+                else               vst1q_u32(lin + x, vld1q_u32(at(x)));
+            }
+            if (!(x & 15u)) {
+                constexpr u32 p1 = blPiece(1), p2 = blPiece(2), p3 = blPiece(3);
+                u32* b = base + (x >> 4) * 256u;
+                for (; x + 16u <= r.x1; x += 16u, b += 256u) {
+                    if constexpr (PUT) {
+                        vst1q_u32(b, vld1q_u32(lin + x));           vst1q_u32(b + p1, vld1q_u32(lin + x + 4u));
+                        vst1q_u32(b + p2, vld1q_u32(lin + x + 8u)); vst1q_u32(b + p3, vld1q_u32(lin + x + 12u));
+                    } else {
+                        vst1q_u32(lin + x, vld1q_u32(b));           vst1q_u32(lin + x + 4u, vld1q_u32(b + p1));
+                        vst1q_u32(lin + x + 8u, vld1q_u32(b + p2)); vst1q_u32(lin + x + 12u, vld1q_u32(b + p3));
+                    }
+                }
+            }
+            for (; x + 4u <= r.x1; x += 4u) {
+                if constexpr (PUT) vst1q_u32(at(x), vld1q_u32(lin + x));
+                else               vst1q_u32(lin + x, vld1q_u32(at(x)));
+            }
+            for (; x < r.x1; ++x) one(x);
+        }
+    }
+
+    // fn(part, dst) for r in strips within one row of blocks, dst such that rows are drawn in the
+    // strip as on a linear surface kBlStripW wide
+    template <typename Fn>
+    void blStrips(const BlitRect& r, u32* strip, Fn&& fn) {
+        for (u32 y = r.y0; y < r.y1;) {
+            BlitRect part = r;
+            part.y0 = y;
+            part.y1 = std::min((y / kBlRows + 1u) * kBlRows, r.y1);
+            fn(part, reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(strip) -
+                                                 static_cast<uintptr_t>(y) * kBlStripW * sizeof(u32)));
+            y = part.y1;
+        }
+    }
+
+    // drawRows to the surface in its format (worker: 0 the host thread, 1 the row worker)
+    void drawRowsTo(uint32_t* dst, uint32_t strideP, const BlitRect& r, u32 a0, u32 a1, u32 worker) {
+        if (!g_blockLinear.load(std::memory_order_relaxed)) {
+            drawRows(dst, strideP, r, a0, a1, s_lines[worker]);
+            return;
+        }
+        if (r.x0 >= r.x1 || a0 >= a1) return;
+        blStrips(r, s_blStrip[worker], [&](const BlitRect& part, uint32_t* lin) {
+            drawRows(lin, kBlStripW, part, a0, a1, s_lines[worker]);
+            blMove<true>(dst, s_blStrip[worker], strideP, part);
+        });
+    }
+
+    // Rectangle r from the other buffer (whole 4-pixel pieces: around r both hold the same)
+    void copySurfaceRect(uint32_t* dst, const uint32_t* src, uint32_t strideP, const BlitRect& r) {
+        if (!g_blockLinear.load(std::memory_order_relaxed)) {
+            const size_t rowBytes = static_cast<size_t>(r.x1 - r.x0) * 4u;
+            for (u32 y = r.y0; y < r.y1; ++y) {
+                const size_t off = static_cast<size_t>(y) * strideP + r.x0;
+                std::memcpy(dst + off, src + off, rowBytes);
+            }
+            return;
+        }
+        for (u32 y = r.y0; y < r.y1; ++y) {
+            const size_t base = blRowStart(y, strideP);
+            for (u32 x = r.x0 & ~3u; x < r.x1; x += 4u) {
+                const size_t off = base + (x >> 4) * 256u + blPiece((x >> 2) & 3u);
+                vst1q_u32(dst + off, vld1q_u32(src + off));
+            }
+        }
+    }
+
+    // Rectangle r out of the data cache
+    void flushSurfaceRect(uint32_t* dst, uint32_t strideP, const BlitRect& r) {
+        if (r.x0 >= r.x1) return;
+        if (!g_blockLinear.load(std::memory_order_relaxed)) {
+            for (u32 y = r.y0; y < r.y1; ++y)
+                armDCacheFlush(dst + static_cast<size_t>(y) * strideP + r.x0, (r.x1 - r.x0) * 4u);
+            return;
+        }
+        const u32 b0 = r.x0 >> 4, b1 = (r.x1 + 15u) >> 4;   // (a row of blocks: one run of memory)
+        for (u32 y = r.y0 / kBlRows; y * kBlRows < r.y1; ++y)
+            armDCacheFlush(dst + static_cast<size_t>(y) * strideP * kBlRows + b0 * 256u, (b1 - b0) * 1024u);
+    }
+
+    void blFree() {
+        for (u32*& p : s_blStrip) { std::free(p); p = nullptr; }
+    }
+
+    // A thread on one of the system's cores (6 and 7; never the game's), other than avoid where
+    // there is another; the process's default (-2) under a policy with no real core (migration's:
+    // core 63 only, where threads take turns). See plugin_cores.h.
+    Result createOnSystemCore(Thread* t, ThreadFunc fn, size_t stack, int prio, s32* outCore, s32 avoid) {
+        const u32 cores = pluginCores() & PLUGIN_SYSTEM_CORES;
+        VI_LOG("[vi2] process cores 0x%x (this thread on core %d)\n", pluginCores(),
+             static_cast<int>(svcGetCurrentProcessorNumber()));
+        prio = pluginPriority(prio);
+        for (s32 core = PLUGIN_CORE_COUNT - 1; core >= 0; --core) {
+            if (core == avoid || !((cores >> core) & 1)) continue;
+            const Result rc = threadCreate(t, fn, nullptr, nullptr, stack, prio, core);
             if (R_SUCCEEDED(rc)) { if (outCore) *outCore = core; return rc; }
         }
-        rc = threadCreate(t, fn, nullptr, nullptr, stack, prio, -2);
-        if (R_SUCCEEDED(rc) && outCore) *outCore = -2;
+        const s32 core = pluginSystemCore();
+        const Result rc = threadCreate(t, fn, nullptr, nullptr, stack, prio, core);
+        if (R_SUCCEEDED(rc) && outCore) *outCore = core;
         return rc;
     }
 
-    // The whole of s_rect. (One thread: a kaiHEN plugin gets no other core to share it with.)
+    // Row worker: shares the host thread's scaling, on the system's other core (made in hostStart
+    // only when there are two, joined in hostStop). Both take kSplitRows rows at a time until none
+    // are left, so a worker held up by something else only leaves more to the host thread.
+    constexpr u32 kSplitRows  = 16;
+    constexpr u32 kSplitMinPx = 256 * 256;   // smaller rectangles cost less than the hand-over
+    struct RowJob {
+        uint32_t* dst;
+        uint32_t  strideP;
+        BlitRect  r;
+        u32       a0, a1;
+    };
+    Thread            s_rowThread{};
+    bool              s_rowUp = false;
+    bool              s_rowQuit = false;     // (set before s_rowGo is signalled)
+    RowJob            s_rowJob{};
+    std::atomic<u32>  s_rowNext{0};
+    Semaphore         s_rowGo, s_rowDone;
+
+    void takeRows(u32 worker) {
+        const RowJob& j = s_rowJob;
+        for (;;) {
+            const u32 y = s_rowNext.fetch_add(kSplitRows, std::memory_order_relaxed);
+            if (y >= j.r.y1) return;
+            BlitRect part = j.r;
+            part.y0 = std::max(y, j.r.y0);
+            part.y1 = std::min(y + kSplitRows, j.r.y1);
+            drawRowsTo(j.dst, j.strideP, part, j.a0, j.a1, worker);
+        }
+    }
+
+    void rowWorkerMain(void*) {
+        for (;;) {
+            semaphoreWait(&s_rowGo);
+            if (s_rowQuit) return;
+            takeRows(1);
+            semaphoreSignal(&s_rowDone);
+        }
+    }
+
+    void rowWorkerStart(s32 hostCore) {
+        const u32 cores = pluginCores() & PLUGIN_SYSTEM_CORES;
+        if (s_rowUp || hostCore < 0 || !(cores & ~(1u << hostCore))) return;
+        semaphoreInit(&s_rowGo, 0);
+        semaphoreInit(&s_rowDone, 0);
+        s_rowQuit = false;
+        s32 core = -2;
+        if (R_FAILED(createOnSystemCore(&s_rowThread, rowWorkerMain, 0x2000, 0x2C, &core, hostCore))) return;
+        if (core == hostCore || R_FAILED(threadStart(&s_rowThread))) {
+            threadClose(&s_rowThread);
+            return;
+        }
+        s_rowUp = true;
+        VI_LOG("[vi2] row worker on core %d\n", core);
+    }
+
+    // After the host thread has ended
+    void rowWorkerStop() {
+        if (!s_rowUp) return;
+        s_rowQuit = true;
+        semaphoreSignal(&s_rowGo);
+        threadWaitForExit(&s_rowThread);
+        threadClose(&s_rowThread);
+        s_rowUp = false;
+    }
+
+    // drawRows, shared with the row worker when there is one and the rectangle is worth it
+    void drawRowsShared(uint32_t* dst, uint32_t strideP, const BlitRect& r, u32 a0, u32 a1) {
+        if (!s_rowUp || r.x0 >= r.x1 || r.y0 >= r.y1 || (r.x1 - r.x0) * (r.y1 - r.y0) < kSplitMinPx) {
+            drawRowsTo(dst, strideP, r, a0, a1, 0);
+            return;
+        }
+        s_rowJob = RowJob{ dst, strideP, r, a0, a1 };
+        // (block-linear: each part a row of blocks, so the two threads share no cache line)
+        s_rowNext.store(g_blockLinear.load(std::memory_order_relaxed) ? r.y0 & ~(kSplitRows - 1u) : r.y0, std::memory_order_relaxed);
+        semaphoreSignal(&s_rowGo);
+        takeRows(0);
+        semaphoreWait(&s_rowDone);
+    }
+
     // prepareBlitFrame, then the images' larger versions resized to their size on the surface
     // for this layout (once per image and layout; under the lock, from their entries)
     // Whether g_pm holds a frame of the current size and layout (rotated or not). Not so before
@@ -1617,6 +1917,7 @@ namespace {
         constexpr float kScreenH = static_cast<float>(Vi2Surface::kHeight);
         const SurfaceMap& m = s_map;
         const bool turned = m.rot != 0;
+        const bool premul = g_blockLinear.load(std::memory_order_relaxed);
         
         // Surface pixels per frame pixel along the frame's x and y, and their mean (the ring's
         // edges are smoothed over one surface pixel)
@@ -1676,14 +1977,14 @@ namespace {
                     const float a = cov * cam;
                     if (a <= 0.0f) continue;
                     
-                    // Over the pixel there (straight RGBA8888), premultiplied
+                    // Over the pixel there (RGBA8888, straight or premultiplied), premultiplied
                     const u32 p = row[cx];
                     const float pa = static_cast<float>(p >> 24) / 255.0f;
                     const float oa = a + pa * (1.0f - a);
                     if (oa <= 0.0f) continue;
                     const auto ch = [&](float c, u32 sh) {
                         const float pcv = static_cast<float>((p >> sh) & 0xFFu);
-                        const float v8 = (c * a + pcv * pa * (1.0f - a)) / oa;
+                        const float v8 = premul ? c * a + pcv * (1.0f - a) : (c * a + pcv * pa * (1.0f - a)) / oa;
                         return static_cast<u32>(std::clamp(v8 + 0.5f, 0.0f, 255.0f));
                     };
                     row[cx] = ch(cr, 0) | (ch(cg, 8) << 8) | (ch(cb, 16) << 16) |
@@ -1768,8 +2069,57 @@ namespace {
         }
     }
 
+    // Where the images and outlines are on the surface, inside r (empty: x0 >= x1)
+    BlitRect imagesRect(const BlitRect& r) {
+        constexpr float kScreenW = static_cast<float>(Vi2Surface::kWidth);
+        constexpr float kScreenH = static_cast<float>(Vi2Surface::kHeight);
+        const SurfaceMap& m = s_map;
+        BlitRect u{ r.x1, r.x0, r.y1, r.y0 };
+        const auto add = [&](float fx0, float fy0, float fx1, float fy1) {
+            const float sx0 = fx0 * m.kx + m.lx, sx1 = fx1 * m.kx + m.lx, sy0 = fy0 * m.ky + m.ly, sy1 = fy1 * m.ky + m.ly;
+            float c[4];   // x0, x1, y0, y1
+            if (m.rot == 0)       { c[0] = sx0 / m.sx; c[1] = sx1 / m.sx; c[2] = sy0 / m.sy; c[3] = sy1 / m.sy; }
+            else if (m.rot == 90) { c[0] = sy0 / m.sy; c[1] = sy1 / m.sy; c[2] = (kScreenW - sx1) / m.sx; c[3] = (kScreenW - sx0) / m.sx; }
+            else                  { c[0] = (kScreenH - sy1) / m.sy; c[1] = (kScreenH - sy0) / m.sy; c[2] = sx0 / m.sx; c[3] = sx1 / m.sx; }
+            const auto in = [](float v, u32 lo, u32 hi) {
+                return static_cast<u32>(std::clamp(v, static_cast<float>(lo), static_cast<float>(hi)));
+            };
+            u.x0 = std::min(u.x0, in(__builtin_floorf(c[0]), r.x0, r.x1)); u.x1 = std::max(u.x1, in(__builtin_ceilf(c[1]), r.x0, r.x1));
+            u.y0 = std::min(u.y0, in(__builtin_floorf(c[2]), r.y0, r.y1)); u.y1 = std::max(u.y1, in(__builtin_ceilf(c[3]), r.y0, r.y1));
+        };
+        for (u32 i = 0; i < s_himgN; ++i) {
+            const HostImage& h = s_himg[i];
+            add(static_cast<float>(h.x), static_cast<float>(h.y), static_cast<float>(h.x) + static_cast<float>(h.w),
+                static_cast<float>(h.y) + static_cast<float>(h.h));
+        }
+        for (u32 i = 0; i < s_holN; ++i) {
+            const FrameOutline& o = s_hol[i];
+            add(o.x - 1.0f, o.y - 1.0f, o.x + o.w + 1.0f, o.y + o.h + 1.0f);
+        }
+        return u;
+    }
+
+    // drawImages on the surface in its format (block-linear: its rows there read into the strip,
+    // drawn over and put back)
+    void drawImagesTo(uint32_t* dst, uint32_t strideP, const BlitRect& r) {
+        if (!g_blockLinear.load(std::memory_order_relaxed)) {
+            drawImages(dst, strideP, r);
+            return;
+        }
+        if ((!s_himgN && !s_holN) || !s_layoutValid || r.x0 >= r.x1 || r.y0 >= r.y1)
+            return;
+        const BlitRect u = imagesRect(r);
+        if (u.x0 >= u.x1) return;
+        blStrips(u, s_blStrip[0], [&](const BlitRect& part, uint32_t* lin) {
+            blMove<false>(dst, s_blStrip[0], strideP, part);
+            drawImages(lin, kBlStripW, part);
+            blMove<true>(dst, s_blStrip[0], strideP, part);
+        });
+    }
+
+    // The whole of s_rect
     void drawBlit(uint32_t* dst, uint32_t strideP) {
-        drawRows(dst, strideP, s_rect, s_aMin, s_aEnd, s_lines[0]);
+        drawRowsShared(dst, strideP, s_rect, s_aMin, s_aEnd);
     }
 
     // The part of s_rect that frame pixels in d (frame coordinates) reach through the taps,
@@ -1831,7 +2181,8 @@ namespace {
     int  g_rotSetting = -1;          // config.ini ounce_rotation: -1 auto, else 0 / 90 / 270
     int  g_resSetting = -1;          // config.ini ounce_resolution: -1 auto, 720, 1080
     bool g_squareSetting = true;     // config.ini ounce_handheld_square (default 1; 0 = off, see hostStart)
-    u32  g_chatHoldMs = 500;         // config.ini ounce_chat_hold_ms (default 500; 0 = off, see kChatLifoOffset)
+    std::atomic<u32> g_chatHoldMs{500};   // config.ini ounce_chat_hold_ms (default 500; 0 = off, see kChatLifoOffset)
+    u32  g_chatOnMs = 500;           // the time it has when switched on (uhBackendSetChatHold)
 #if VI_LOGGING
     bool g_hidProbe = false;         // config.ini ounce_hid_probe (default 0, see HidProbe)
 #endif
@@ -1843,11 +2194,17 @@ namespace {
     // (Handheld, the screen's width gets the image's 1080 rows, so the overlay's width has 378
     // image pixels for its 672 on the panel. A 1080x1920 image, tried for 1920 rows, is not taken
     // that way: the display fits buffers in its own landscape orientation, and it came out
-    // stretched and off the screen.)
+    // stretched and off the screen. A block-linear image has no rotation: 1920x1080 in both.)
     void imageSizeFor(int rot, u32* w, u32* h) {
         if (!g_hiRes)                                   { *w = Vi2Surface::kWidth; *h = Vi2Surface::kHeight; }
         else if (g_squareSetting && g_rotSetting < 0 && rot != 0) { *w = 1080; *h = 1080; }
         else                                            { *w = 1920; *h = 1080; }
+    }
+
+    // The angle to draw at (mode: 1 handheld, 0 docked)
+    int rotationFor(int mode) {
+        if (g_rotSetting >= 0) return g_rotSetting;
+        return mode == 1 && !g_blockLinear.load(std::memory_order_relaxed) ? 90 : 0;
     }
 
     // 1 handheld, 0 docked, -1 unknown. apm's performance mode, as consoleIsDocked().
@@ -1893,6 +2250,7 @@ namespace {
         if ((v = value("ounce_chat_hold_ms"))) {
             const long ms = std::strtol(v, nullptr, 10);
             g_chatHoldMs = ms <= 0 ? 0u : static_cast<u32>(std::clamp<long>(ms, 200, 3000));
+            if (ms > 0) g_chatOnMs = g_chatHoldMs;
         }
         if ((v = value("ounce_touch_space")))
             g_touchSetting = is(v, "1080") ? 1080 : (is(v, "720") ? 720 : -1);
@@ -1962,6 +2320,20 @@ namespace {
     Result activateChatButton() {
         const u64 aruid = appletGetAppletResourceUserId();
         return serviceDispatchIn(hidsysGetServiceSession(), 181, aruid, .in_send_pid = true);
+    }
+
+    // Once, as the overlay starts or when Hold C to Open is first switched on
+    void setupChatButton() {
+        static bool s_done = false;
+        if (s_done) return;
+        s_done = true;
+        const Result arc = activateChatButton();
+        if (R_FAILED(arc))
+            VI_LOG("[vi2] C button activate: 0x%x\n", arc);
+        if (g_hidOk && chatSlotsDown() == -2) {
+            VI_LOG("[vi2] C button: no lifo at 0x%zx (another layout): holding C does nothing\n", kChatLifoOffset);
+            g_chatHoldMs = 0;
+        }
     }
 
 #if VI_LOGGING
@@ -2208,11 +2580,14 @@ namespace {
         return true;
     }
 
-    void pollHid(u64* outBtns, s32* outLx, s32* outLy, s32* outRx, s32* outRy) {
+    // True when a connected controller was read (none may be for a moment after the start)
+    bool pollHid(u64* outBtns, s32* outLx, s32* outLy, s32* outRx, s32* outRy) {
         u64 btns = 0;
+        bool padRead = false;
         s32 lx = 0, ly = 0, rx = 0, ry = 0;
         bool handheldSeen = false;
         auto merge = [&](const auto& st) {
+            padRead = true;
             btns |= st.buttons;
             if (st.analog_stick_l.x || st.analog_stick_l.y) { lx = st.analog_stick_l.x; ly = st.analog_stick_l.y; }
             if (st.analog_stick_r.x || st.analog_stick_r.y) { rx = st.analog_stick_r.x; ry = st.analog_stick_r.y; }
@@ -2257,6 +2632,7 @@ namespace {
         *outLy = ly;
         *outRx = rx;
         *outRy = ry;
+        return padRead;
     }
 
     //-----------------------------------------------------------------------------
@@ -2264,6 +2640,16 @@ namespace {
     //-----------------------------------------------------------------------------
 
     Vi2Surface        g_surface;
+
+    // Back to the pitch-linear image for the rest of the session (the surface closed; the caller
+    // sets the size again and makes it)
+    void blockLinearOff(const char* why) {
+        VI_LOG("[vi2] block-linear image given up (%s): pitch-linear from here on\n", why);
+        (void)why;
+        g_blockLinear.store(false, std::memory_order_relaxed);
+        g_surface.setBlockLinear(false);
+        buildAlphaLut(s_bgAlpha4.load(std::memory_order_relaxed));   // (straight colours again)
+    }
     Thread            g_hostThread{};
     bool              g_hostRunning = false;
     std::atomic<bool> g_hostStop{false};
@@ -2487,6 +2873,7 @@ namespace {
         static s32  s_lastSeen = -1;
         static bool s_locked   = false;
         static u64  s_nextMs   = 0;
+        static u32  s_empty    = 0;   // reads in a row that gave nothing
         if (g_onLockScreen || tMs < s_nextMs)
             return !g_onLockScreen && s_locked;
         s_nextMs = tMs + 100;
@@ -2497,32 +2884,59 @@ namespace {
         }
         s32 total = 0, first = 0, last = 0;
         if (R_SUCCEEDED(pdmqryGetAvailablePlayEventRange(&total, &first, &last)) && total > 0 && last != s_lastSeen) {
-            // The new entries (all of the last 16 at the first read), newest first
+            // The new entries (the last 16 at the first read, 64 at most), oldest first: the
+            // newest one that says decides. Only what was read counts as seen, so a short read
+            // is carried on from there and can't skip the unlock.
             static PdmPlayEvent ev[16];
-            const s32 from = std::max(first, std::max(s_lastSeen + 1, last - 15));
-            s32 n = 0;
-            if (R_SUCCEEDED(pdmqryQueryPlayEvent(from, ev, 16, &n))) {
-                const bool was = s_locked;
-                for (s32 i = std::min(n, last - from + 1) - 1; i >= 0; --i) {
+            const bool was = s_locked;
+            s32 next = (s_lastSeen < 0 || last < s_lastSeen) ? last - 15 : std::max(s_lastSeen + 1, last - 63);
+            next = std::max(first, next);
+            while (next <= last) {
+                s32 n = 0;
+                if (R_FAILED(pdmqryQueryPlayEvent(next, ev, 16, &n))) break;
+                if (n <= 0) {   // (tried again for a second, then passed over)
+                    if (++s_empty >= 10) { s_empty = 0; s_lastSeen = last; }
+                    break;
+                }
+                s_empty = 0;
+                n = std::min(n, last - next + 1);
+                for (s32 i = 0; i < n; ++i) {
                     const PdmPlayEvent& e = ev[i];
                     if (e.play_event_type == PdmPlayEventType_PowerStateChange &&
                         (e.event_data.power_state_change.value == kPowerStateSleep ||
-                         e.event_data.power_state_change.value == kPowerStateAwake)) {
+                         e.event_data.power_state_change.value == kPowerStateAwake))
                         s_locked = true;
-                        break;
-                    }
-                    if (e.play_event_type == PdmPlayEventType_Applet &&
-                        e.event_data.applet.event_type == PdmAppletEventType_InFocus) {
+                    else if (e.play_event_type == PdmPlayEventType_Applet &&
+                             e.event_data.applet.event_type == PdmAppletEventType_InFocus)
                         s_locked = false;
-                        break;
-                    }
                 }
-                if (s_locked != was)
-                    VI_LOG("[vi2] lock screen %s\n", s_locked ? "up or going to sleep: overlays hidden and closed to input until it is passed (On Lock Screen off)" : "passed");
-                s_lastSeen = last;
+                next += n;
+                s_lastSeen = next - 1;
             }
+            if (s_locked != was)
+                VI_LOG("[vi2] lock screen %s\n", s_locked ? "up or going to sleep: overlays hidden and closed to input until it is passed (On Lock Screen off)" : "passed");
         }
         return s_locked;
+    }
+
+    // Whether the console went to sleep or woke after sec (wall clock), from the same log. Read
+    // only while the power menu is taken to be open, whatever On Lock Screen is.
+    bool sleptSince(s64 sec) {
+        if (R_FAILED(pdmqryInitialize()))
+            return false;
+        static PdmPlayEvent ev[16];
+        bool slept = false;
+        s32 total = 0, first = 0, last = 0, n = 0;
+        if (R_SUCCEEDED(pdmqryGetAvailablePlayEventRange(&total, &first, &last)) && total > 0 &&
+            R_SUCCEEDED(pdmqryQueryPlayEvent(std::max(first, last - 15), ev, 16, &n))) {
+            for (s32 i = 0; i < n && !slept; ++i)
+                slept = ev[i].play_event_type == PdmPlayEventType_PowerStateChange &&
+                        (ev[i].event_data.power_state_change.value == kPowerStateSleep ||
+                         ev[i].event_data.power_state_change.value == kPowerStateAwake) &&
+                        static_cast<s64>(ev[i].timestamp_user) > sec;
+        }
+        pdmqryExit();
+        return slept;
     }
 
     void hostThreadEntry(void*) {
@@ -2532,6 +2946,7 @@ namespace {
         u64  appLaunchGraceUntil = 0;
         u64  lastAppPid          = 0;
         bool prevCombo           = false;
+        bool comboSeeded         = false;   // prevCombo was set from the first read of a controller
         bool chatDown            = false;   // the C button (see kChatLifoOffset)
         bool chatFired           = false;   // this hold has opened / closed the overlay (or let go)
         bool chatAll             = false;   // all 17 slots were set during this press
@@ -2539,6 +2954,8 @@ namespace {
         bool inputActive         = false;   // a button or touch at the last poll (HidProbe)
     #endif
         u64  chatDownMs          = 0;
+        bool chatOff             = g_chatHoldMs == 0;
+        const u64 hostStartMs    = armTicksToNs(armGetSystemTick()) / 1000000ULL;
         bool prevHomeDown        = false;
         bool prevPowerDown       = false;
         bool prevCaptureDown     = false;
@@ -2557,10 +2974,18 @@ namespace {
         bool qsTouchDown         = false;   // a touch since it opened
         bool qsTouchOutside      = false;   //   put down outside the panel, and not in it since
         bool qsPrevB             = false;
+        
+        // The power menu instead of quick settings (see kPowerMenuMs): qsOpen is set for both
+        bool powerMenu           = false;
+        u64  powerDownMs         = 0;       // 0 once this hold has opened it
+        u64  powerMenuEndMs      = 0;       // A pressed: over at this time
+        bool powerTouchClose     = false;   // a touch put down on Close, and not off it since
+        bool powerPrevA          = false;
         const auto closeQs = [&](const char* why) {
             if (!qsOpen) return;
             qsOpen = false;
-            VI_LOG("[vi2] quick settings closed (%s): overlays back\n", why);
+            VI_LOG("[vi2] %s closed (%s): overlays back\n", powerMenu ? "power menu" : "quick settings", why);
+            powerMenu = false;
         };
         bool holdRoute           = false;   // HOME while shown: screen0 kept until the route is off,
         u64  holdRouteUntilMs    = 0;       // or the overlay stays shown (uhBackendOverlayStays), or then
@@ -2587,6 +3012,11 @@ namespace {
         u64  dockSettleUntilMs   = 0;
         bool dockRemake          = false;   // the surface is closed for docking and made again then
         u32  presentFails        = 0;       // presents failed in a row (the layer gone: made again)
+        u32  stuckSlots          = 0;       // buffers not given back in a row (see kStuckSlotLimit)
+        u64  stuckSinceMs        = 0;       //   since the first of them
+        u64  nextStuckRemakeMs   = 0;
+        u64  lastPassMs          = 0;
+        bool layerRemake         = false;   // the surface was closed for either, and is not back yet
         
     #if VI_LOGGING
         // One-time diagnostics
@@ -2652,6 +3082,8 @@ namespace {
             const u64 loopStartNs = armTicksToNs(armGetSystemTick());
             const u64 tMs = loopStartNs / 1000000ULL;
             waitingSlot = false;
+            if (tMs - lastPassMs >= kPassGapMs) stuckSlots = 0;
+            lastPassMs = tMs;
 
             if (!g_hidOk && tMs >= nextHidRetryMs) {
                 g_hidOk = initOverlayHid();
@@ -2667,6 +3099,7 @@ namespace {
                          g_surface.frameWidth(), g_surface.frameHeight());
                 }
             }
+            if (g_surface.isReady()) layerRemake = false;
 
             // HOME while an app runs: switch screen0 between Home Menu and the app,
             // so the overlay stays visible over Home Menu.
@@ -2682,7 +3115,15 @@ namespace {
         #if VI_LOGGING
             g_probe.poll(tMs, inputActive);
         #endif
-            if (g_chatHoldMs && g_hidOk) {
+            const u32 chatHoldMs = g_chatHoldMs.load(std::memory_order_acquire);
+            if (chatOff != (chatHoldMs == 0)) {
+                chatOff = !chatOff;
+                if (!chatOff) {   // switched on (Hold C to Open): a C already held doesn't count
+                    if (g_hidsysOk) setupChatButton();
+                    chatDown = chatFired = true;
+                }
+            }
+            if (chatHoldMs && g_hidOk) {
                 // Idle until a slot is set: the press is timed from then. It fires once, when all 17
                 // are set and g_chatHoldMs has passed. Slots clearing after all 17 were set is the
                 // release: that press is over (chatDown stays until none is set).
@@ -2690,10 +3131,12 @@ namespace {
                 if (n <= 0) {
                     chatDown = false;
                 } else {
-                    if (!chatDown) { chatDown = true; chatDownMs = tMs; chatFired = false; chatAll = false; }
+                    // Down as the overlay starts: the hold that closed the previous one (a Status
+                    // Monitor mode, an UltraGB game), still held. It has fired already.
+                    if (!chatDown) { chatDown = true; chatDownMs = tMs; chatFired = tMs - hostStartMs < kChatCarryMs; chatAll = false; }
                     if (n == 17) chatAll = true;
                     else if (chatAll) chatFired = true;   // (releasing: this press is over)
-                    if (n == 17 && !chatFired && tMs - chatDownMs >= g_chatHoldMs) {
+                    if (n == 17 && !chatFired && tMs - chatDownMs >= chatHoldMs) {
                         chatFired = true;
                         chatHoldEdge = true;
                     }
@@ -2713,11 +3156,23 @@ namespace {
                     const bool down = (sb.buttons != 0);
                     if (down && !prevPowerDown) {
                         closeQs("power");
+                        powerDownMs = tMs;
                         mutexLock(&g_stateLock);
                         g_hidePending  = true;
                         g_powerPending = true;
                         mutexUnlock(&g_stateLock);
                         systemButtonHide = true;
+                    }
+                    if (down && powerDownMs && tMs - powerDownMs >= kPowerMenuMs) {
+                        powerDownMs = 0;
+                        qsOpen = powerMenu = true;
+                        powerMenuEndMs = 0;
+                        qsOpenSec = wallSec();
+                        qsNextLogMs = tMs + kQsLogPollMs;
+                        qsTouchDown = false;
+                        powerTouchClose = false;
+                        qsPrevB = powerPrevA = true;    // (already down doesn't count)
+                        VI_LOG("[vi2] power held (power menu): overlays off the screen until it closes\n");
                     }
                     prevPowerDown = down;
                 }
@@ -2894,7 +3349,7 @@ namespace {
                 const bool fromApm = mode >= 0;
                 if (!fromApm)
                     mode = g_handheldNpad ? 1 : 0;
-                const int rot = (g_rotSetting >= 0) ? g_rotSetting : (mode == 1 ? 90 : 0);
+                const int rot = rotationFor(mode);
                 if (mode != lastMode || rot != rotation) {
                     const int lastModeBefore = lastMode;
 
@@ -2926,6 +3381,7 @@ namespace {
                         dockSettleUntilMs = tMs + (checkedLate ? 0 : kDockSettleMs);
                         nextViRetryMs     = 0;
                         presentFails      = 0;
+                        stuckSlots        = 0;
 
                         VI_LOG("[vi2] display changed: surface closed, made again in %llu ms at %ux%u\n",
                              static_cast<unsigned long long>(dockSettleUntilMs - tMs), wantW, wantH);
@@ -2961,12 +3417,25 @@ namespace {
             if (g_surface.isReady()) {
                 u64 btns = 0;
                 s32 lx = 0, ly = 0, rx = 0, ry = 0;
-                pollHid(&btns, &lx, &ly, &rx, &ry);
+                const bool padRead = pollHid(&btns, &lx, &ly, &rx, &ry);
                 
                 // Ultrahand's configured open combo (okaihen's own two, L+Down+R3 and
                 // Right+ZR, are not: Right+ZR fired in games)
                 const u64 userCombo = tsl::cfg::launchCombo;
                 const bool comboNow = userCombo && (btns & userCombo) == userCombo;
+                
+                // Held since before the overlay started (it closed the previous one: a Status
+                // Monitor mode, an UltraGB game): not a new press, as on Switch 1, where the
+                // poller clears it. Its buttons are held back until released.
+                if (!comboSeeded && padRead) {
+                    comboSeeded = true;
+                    prevCombo = comboNow;
+                    if (comboNow) {
+                        mutexLock(&g_stateLock);
+                        g_waitRelease = true;
+                        mutexUnlock(&g_stateLock);
+                    }
+                }
                 const bool comboEdge = comboNow && !prevCombo;
                 const bool toggleEdge = !lockedOut && (comboEdge || chatHoldEdge);
                 prevCombo = comboNow;
@@ -2975,7 +3444,39 @@ namespace {
             #if VI_LOGGING
                 inputActive = btns != 0 || touching;
             #endif
-                if (qsOpen) {
+                if (powerMenu) {
+                    const bool aDown = (btns & HidNpadButton_A) != 0;
+                    const bool bDown = (btns & HidNpadButton_B) != 0;
+                    const char* over = nullptr;
+                    if (bDown && !qsPrevB)
+                        over = "B";
+                    if (aDown && !powerPrevA && !powerMenuEndMs)
+                        powerMenuEndMs = tMs + kPowerMenuEndMs;
+                    
+                    // A tap on Close: put down and lifted on it
+                    if (touching) {
+                        const bool onClose = tx >= kPowerCloseLeft && tx <= kPowerCloseRight &&
+                                             ty >= kPowerCloseTop  && ty <= kPowerCloseBottom;
+                        if (!qsTouchDown) { qsTouchDown = true; powerTouchClose = onClose; }
+                        else if (!onClose) powerTouchClose = false;
+                    } else if (qsTouchDown) {
+                        qsTouchDown = false;
+                        if (powerTouchClose)
+                            over = "Close tapped";
+                    }
+                    qsPrevB    = bDown;
+                    powerPrevA = aDown;
+                    if (powerMenuEndMs && tMs >= powerMenuEndMs)
+                        over = "A";
+                    if (toggleEdge) {
+                        closeQs(chatHoldEdge ? "C held" : "open combo");
+                    } else if (over) {
+                        closeQs(over);
+                        mutexLock(&g_stateLock);
+                        g_waitRelease = true;   // (the B that closed it doesn't act in the overlay)
+                        mutexUnlock(&g_stateLock);
+                    }
+                } else if (qsOpen) {
                     const bool bDown = (btns & HidNpadButton_B) != 0;
                     if (bDown && !qsPrevB)
                         closeQs("B");
@@ -2998,6 +3499,8 @@ namespace {
                 // no swipe or touch opens one either
                 if (lockedOut)
                     publishInput(0, 0, 0, 0, 0, false, false, false, 0, 0);
+                else if (powerMenu)   // (its buttons and touches are the menu's)
+                    publishInput(0, 0, 0, 0, 0, false, false, false, 0, 0);
                 else
                     publishInput(btns, lx, ly, rx, ry, toggleEdge, chatHoldEdge && !comboEdge, touching, tx, ty);
             #if VI_LOGGING
@@ -3012,7 +3515,9 @@ namespace {
                     VI_LOG("[vi2] %s, visible=%d\n", chatHoldEdge ? "C held" : "combo pressed", isVisible() ? 1 : 0);
             } else {
                 prevCombo = false;
-                if (dockRemake)   // (closed for docking: no button left held for the overlay)
+                if (layerRemake)
+                    comboSeeded = false;   // (a combo held until the surface is back is no new press)
+                if (dockRemake || layerRemake)   // (closed: no button left held for the overlay)
                     publishInput(0, 0, 0, 0, 0, false, false, false, 0, 0);
             }
 
@@ -3031,6 +3536,8 @@ namespace {
                     if (appInFocus(g_surface.activeAppPid(), &evSec, true) == 1 && evSec > qsOpenSec)
                         closeQs("game in focus again");
                 }
+                if (powerMenu && sleptSince(qsOpenSec))
+                    closeQs("sleep");
             }
             const bool needDisplay = (ovlVisible || promptShown) && !lockedOut && !qsOpen &&
                                      tMs >= appLaunchGraceUntil && tMs >= captureUntilMs;
@@ -3122,14 +3629,30 @@ namespace {
                 }
             }
 
-            // The layer no longer takes frames (its display was made again under it): made again
-            if (g_surface.isReady() && presentFails >= kPresentFailLimit) {
-                VI_LOG("[vi2] %u presents failed in a row: surface made again\n", presentFails);
+            // The layer no longer takes frames (its display was made again under it), or takes them
+            // and gives no buffer back: made again. The second on the next pass, before the input
+            // is read, so nothing held is let go or counted twice.
+            const bool layerStuck = needDisplay && stuckSlots >= kStuckSlotLimit &&
+                                    tMs - stuckSinceMs >= kStuckSlotMs && tMs >= nextStuckRemakeMs;
+            if (g_surface.isReady() && (presentFails >= kPresentFailLimit || layerStuck)) {
+                VI_LOG("[vi2] %u presents failed, %u buffers not given back in a row: surface made again\n",
+                     presentFails, stuckSlots);
                 if (g_surface.isRouteEnabled())
                     g_surface.setRouteEnabled(false);
                 g_surface.shutdown();
-                presentFails  = 0;
-                nextViRetryMs = tMs + 500;
+                if (presentFails >= kPresentFailLimit && g_blockLinear.load(std::memory_order_relaxed)) {
+                    blockLinearOff("the display refuses it");
+                    rotation = rotationFor(lastMode);
+                    u32 w = 0, h = 0;
+                    imageSizeFor(rotation, &w, &h);
+                    g_surface.setResolution(w, h);
+                }
+                nextViRetryMs = presentFails >= kPresentFailLimit ? tMs + 500 : 0;
+                nextStuckRemakeMs = tMs + kStuckRemakeGapMs;
+                presentFails    = 0;
+                stuckSlots      = 0;
+                slotWaitSinceMs = 0;
+                layerRemake     = true;
                 bufClean[0] = bufClean[1] = false;
                 wasDisplaying = false;
                 s_layoutValid = false;
@@ -3166,13 +3689,15 @@ namespace {
                     if (due) {
                         // Still on screen: wait for VI2 to reclaim it (checked again next pass)
                         if (!slotWaitSinceMs) slotWaitSinceMs = tMs;
-                        if (g_surface.nextBufferFree() == 0) {
-                            if (tMs - slotWaitSinceMs < kSlotWaitMs) {
-                                due = false;
-                                waitingSlot = true;
-                            }
+                        if (g_surface.nextBufferFree() != 0) {
+                            stuckSlots = 0;
+                        } else if (tMs - slotWaitSinceMs < kSlotWaitMs) {
+                            due = false;
+                            waitingSlot = true;
+                        } else {
+                            if (stuckSlots++ == 0) stuckSinceMs = tMs;
                         #if VI_LOGGING
-                            else if (slotTimeouts++ < 3) {   // (the first few: what VI2 said)
+                            if (slotTimeouts++ < 3) {   // (the first few: what VI2 said)
                                 VI_LOG("[vi2] buffer %u not reclaimed after %llu ms (slots 0x%llx, %u presents), presenting anyway\n",
                                      g_surface.nextBufferIndex(), static_cast<unsigned long long>(kSlotWaitMs),
                                      static_cast<unsigned long long>(g_surface.lastSlots()), g_surface.presentCount());
@@ -3239,7 +3764,7 @@ namespace {
                             // (transparent: nothing drawn)
                         } else if (fullDraw) {
                             drawBlit(fb, stridePx);
-                            drawImages(fb, stridePx, r);
+                            drawImagesTo(fb, stridePx, r);
                             drawn[nDrawn++] = r;
                         } else {
                             // The other buffer holds the frame presented just before this one, drawn
@@ -3258,11 +3783,7 @@ namespace {
                                     BlitRect cr;
                                     u32 a0 = 0, a1 = 0;
                                     if (!changedRect(bufStale[bi].b[i], &cr, &a0, &a1)) continue;
-                                    const size_t rowBytes = static_cast<size_t>(cr.x1 - cr.x0) * 4u;
-                                    for (u32 y = cr.y0; y < cr.y1; ++y) {
-                                        const size_t off = static_cast<size_t>(y) * stridePx + cr.x0;
-                                        std::memcpy(fb + off, other + off, rowBytes);
-                                    }
+                                    copySurfaceRect(fb, other, stridePx, cr);
                                 #if VI_LOGGING
                                     statCopiedPx += static_cast<u64>(cr.x1 - cr.x0) * (cr.y1 - cr.y0);
                                 #endif
@@ -3275,8 +3796,8 @@ namespace {
                             for (u32 i = 0; i < scale.n; ++i) {
                                 u32 a0 = 0, a1 = 0;
                                 if (changedRect(scale.b[i], &drawn[nDrawn], &a0, &a1)) {
-                                    drawRows(fb, stridePx, drawn[nDrawn], a0, a1, s_lines[0]);
-                                    drawImages(fb, stridePx, drawn[nDrawn]);
+                                    drawRowsShared(fb, stridePx, drawn[nDrawn], a0, a1);
+                                    drawImagesTo(fb, stridePx, drawn[nDrawn]);
                                     ++nDrawn;
                                 }
                             }
@@ -3297,10 +3818,8 @@ namespace {
 
                         for (u32 i = 0; i < nDrawn; ++i) {
                             const BlitRect& dr = drawn[i];
-                            if (!fullClear) {
-                                for (u32 y = dr.y0; y < dr.y1; ++y)
-                                    armDCacheFlush(fb + static_cast<size_t>(y) * stridePx + dr.x0, (dr.x1 - dr.x0) * 4u);
-                            }
+                            if (!fullClear)
+                                flushSurfaceRect(fb, stridePx, dr);
                         #if VI_LOGGING
                             if (i >= firstScaled)
                                 statDrawnPx += static_cast<u64>(dr.x1 - dr.x0) * (dr.y1 - dr.y0);
@@ -3366,6 +3885,8 @@ namespace {
                     #endif
                     }
                 } else if (wasDisplaying) {
+                    stuckSlots      = 0;   // (counted afresh when shown again)
+                    slotWaitSinceMs = 0;
                     // Present one clean transparent frame before disabling the route.
                     uint32_t stridePx = 0;
                     uint32_t* fb = g_surface.beginFrame(&stridePx);
@@ -3380,6 +3901,7 @@ namespace {
                 #endif
                     g_surface.setRouteEnabled(false);
                     wasDisplaying = false;
+                    earlyTaken    = false;   // (not presented: the next showing starts from the newest frame)
                 }
             }
 
@@ -3412,21 +3934,47 @@ namespace {
 
         if (inputBlocked)
             setBackgroundInputBlocked(false);
+
+        // Told to stop with a frame still on screen: an overlay that closes quickly (a Status
+        // Monitor mode left by another overlay's combo) gets here before the pass that would have
+        // seen it hidden. The same goodbye as there: a transparent frame, on screen once the
+        // buffer before it is given back, then the route off.
+        if (wasDisplaying && g_surface.isReady()) {
+            uint32_t stridePx = 0;
+            if (uint32_t* fb = g_surface.beginFrame(&stridePx)) {
+                std::memset(fb, 0, g_surface.bufferBytes());
+                if (R_SUCCEEDED(g_surface.presentFrame())) {
+                    for (int i = 0; i < 20 && g_surface.nextBufferFree() == 0; ++i)
+                        svcSleepThread(2'000'000);
+                }
+            }
+            g_surface.setRouteEnabled(false);
+        }
     }
 
     void hostStart() {
         g_rotSetting = readRotationSetting();
         VI_LOG("[vi2] ounce_rotation = %d, ounce_resolution = %d, ounce_touch_space = %d (-1 = auto), ounce_alpha_gamma = %.2f, "
              "ounce_chat_hold_ms = %u, ounce_hid_probe = %d, on_lock_screen = %d\n",
-             g_rotSetting, g_resSetting, g_touchSetting, static_cast<double>(g_alphaGamma), g_chatHoldMs, g_hidProbe ? 1 : 0,
+             g_rotSetting, g_resSetting, g_touchSetting, static_cast<double>(g_alphaGamma), g_chatHoldMs.load(), g_hidProbe ? 1 : 0,
              g_onLockScreen ? 1 : 0);
 
+        // Block-linear: the strips it is drawn through
+        for (u32*& p : s_blStrip)
+            if (!p) p = static_cast<u32*>(std::aligned_alloc(64, kBlStripW * kBlRows * sizeof(u32)));
+        if (s_blStrip[0] && s_blStrip[1]) {
+            g_surface.setBlockLinear(true);
+        } else {
+            blFree();
+            blockLinearOff("no memory");
+        }
+
         // 1080p surface when the heap has room for it and still leaves Ultrahand its share
-        // (the loader gives 32 MiB when the system allows it), else 720p.
+        // (the loader gives 48 MiB when the system allows it), else 720p.
         {
             constexpr u64 kKeepForUltrahand = 10ull * 1024 * 1024;
             const u64 heap = envHasHeapOverride() ? envGetHeapOverrideSize() : 0;
-            const u64 hiBytes = Vi2Surface::bufferBytesFor(1920, 1080);
+            const u64 hiBytes = Vi2Surface::bufferBytesFor(1920, 1080, g_surface.blockLinear());
             const bool fits = heap >= hiBytes + kKeepForUltrahand;
             const bool hiRes = (g_resSetting == 1080) || (g_resSetting < 0 && fits);
             g_hiRes = hiRes;
@@ -3442,7 +3990,8 @@ namespace {
                  static_cast<unsigned long long>(heap / 1024), static_cast<unsigned long long>(hiBytes / 1024),
                  hiRes ? "1080p" : "720p", g_resSetting);
             
-            // Handheld, the plane is scanned out on the portrait panel's own axes: a 1920x1080
+            // Pitch-linear only (block-linear, the display turns the image itself, all 1920x1080):
+            // handheld, the plane is scanned out on the portrait panel's own axes: a 1920x1080
             // image goes to its 1080 x 1920, the overlay's height drawn 2.7x over in 1920 columns
             // that the panel then takes 1080 of. A 1080x1080 image gives that axis the panel's
             // own 1080 (1.5 per overlay pixel, as docked) and leaves the other as it is: the
@@ -3451,7 +4000,7 @@ namespace {
             // turns it off. Docked (the
             // TV's own landscape 1920x1080, nothing turned) at the start: 1920x1080.
             // (Docking or undocking later makes the image again: the host thread's mode check.)
-            if (hiRes && g_squareSetting && g_rotSetting < 0 && detectHandheld() == 1) {
+            if (hiRes && g_squareSetting && g_rotSetting < 0 && !g_surface.blockLinear() && detectHandheld() == 1) {
                 u32 w = 0, h = 0;
                 imageSizeFor(90, &w, &h);
                 g_surface.setResolution(w, h);
@@ -3469,26 +4018,27 @@ namespace {
             g_powerEventOk = R_SUCCEEDED(hidsysAcquireSleepButtonEventHandle(&g_powerEvent, false));
             if (g_powerEventOk)
                 eventClear(&g_powerEvent);   // (a press from before the overlay started)
-            if (g_chatHoldMs) {
-                const Result arc = activateChatButton();
-                if (R_FAILED(arc))
-                    VI_LOG("[vi2] C button activate: 0x%x\n", arc);
-                if (g_hidOk && chatSlotsDown() == -2) {
-                    VI_LOG("[vi2] C button: no lifo at 0x%zx (another layout): holding C does nothing\n", kChatLifoOffset);
-                    g_chatHoldMs = 0;
-                }
-            }
+            if (g_chatHoldMs)
+                setupChatButton();
         #if VI_LOGGING
             if (g_hidProbe && g_hidOk && !g_probe.start(armTicksToNs(armGetSystemTick()) / 1000000ULL))
                 VI_LOG("[vi2] hid probe: no memory for it\n");
         #endif
             VI_LOG("[vi2] HOME event %d, power event %d, C hold %u ms\n", g_homeEventOk ? 1 : 0,
-                 g_powerEventOk ? 1 : 0, g_chatHoldMs);
+                 g_powerEventOk ? 1 : 0, g_chatHoldMs.load());
         }
 
         // Before Ultrahand starts, so its allocations cannot fragment the heap
         // ahead of the framebuffers. The host thread retries on failure (at 720p).
-        if (R_FAILED(g_surface.initialize(VI_SURFACE_LOG, nullptr))) {
+        Result surfaceRc = g_surface.initialize(VI_SURFACE_LOG, nullptr);
+        if (R_FAILED(surfaceRc) && g_surface.blockLinear()) {
+            blockLinearOff("not made");
+            u32 w = 0, h = 0;
+            imageSizeFor(rotationFor(detectHandheld()), &w, &h);
+            g_surface.setResolution(w, h);
+            surfaceRc = g_surface.initialize(VI_SURFACE_LOG, nullptr);
+        }
+        if (R_FAILED(surfaceRc)) {
             g_surface.setResolution(Vi2Surface::kWidth, Vi2Surface::kHeight);
             g_surface.setReserve(0);
             g_hiRes = false;
@@ -3498,18 +4048,23 @@ namespace {
 
         g_hostStop.store(false, std::memory_order_release);
 
-        // Off the core Tesla (the overlay) draws on when the process has another, so the two
-        // need not take turns (kaiHEN has given plugins none so far: core -2, the same one).
+        // Off the core Tesla (the overlay) draws on when the process has the system's other core,
+        // so the two need not take turns (migration's policy: none, the same one).
         s32 hostCore = -2;
-        Result rc = createOnOtherCore(&g_hostThread, hostThreadEntry, 0x4000, 0x2C, &hostCore);
-        if (R_SUCCEEDED(rc))
+        Result rc = createOnSystemCore(&g_hostThread, hostThreadEntry, 0x4000, 0x2C, &hostCore,
+                                       static_cast<s32>(svcGetCurrentProcessorNumber()));
+        if (R_SUCCEEDED(rc)) {
             VI_LOG("[vi2] host thread on core %d\n", hostCore);
+            rowWorkerStart(hostCore);   // (before the host thread runs: it reads s_rowUp)
+        }
         if (R_SUCCEEDED(rc)) {
             rc = threadStart(&g_hostThread);
             if (R_SUCCEEDED(rc))
                 g_hostRunning = true;
-            else
+            else {
                 threadClose(&g_hostThread);
+                rowWorkerStop();
+            }
         }
     #if VI_LOGGING
         if (R_FAILED(rc))
@@ -3524,11 +4079,16 @@ namespace {
             g_hostStop.store(true, std::memory_order_release);
             threadWaitForExit(&g_hostThread);
             threadClose(&g_hostThread);
+            rowWorkerStop();
             g_hostRunning = false;
             saveFront();   // for the next overlay process (this one ends with the close)
         }
+        // The buffers go back to the heap below, and the heap to the next overlay: not while the
+        // display can still read them (a white frame, now and then, between two overlays)
+        g_surface.waitRouteOff();
         g_surface.shutdown();
         g_surface.releaseMemory();
+        blFree();
         if (g_homeEventOk) {
             eventClose(&g_homeEvent);
             g_homeEventOk = false;
@@ -3557,9 +4117,9 @@ namespace {
 // Backend interface used by tesla.hpp / tesla.cpp
 //-----------------------------------------------------------------------------
 
-extern "C" {
-
-void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t height) {
+// Px: u16 (RGBA4444) or u32 (RGBA8888)
+template<typename Px>
+static void submitFrame(const Px* swizzled, uint16_t width, uint16_t height) {
     if (!swizzled || width == 0 || height == 0)
         return;
 
@@ -3572,7 +4132,7 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
     mutexLock(&g_stateLock);
 
     // Every pixel counts as changed when the frame size changes (or is new)
-    bool whole = (w != g_frameW || h != g_frameH);
+    bool whole = (w != g_frameW || h != g_frameH || (sizeof(Px) == 4) != (g_src8 != nullptr));
     const u32 gw = (w + 7u) / 8u;   // 8-pixel runs per row
     if (static_cast<size_t>(gw) * h > g_runHashCap) {   // a larger frame than before
         whole = true;
@@ -3596,11 +4156,17 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
     // CRC-32C where the CPU has it (two instructions a run, against three multiplies and the
     // mixing between them): a CRC never misses a change confined to 32 neighbouring bits, so
     // one or two changed pixels in a run are always seen.
-    const auto runHash = [](u64 lo, u64 hi) -> u32 {
+    // (v: a run's 16 bytes, or 32 of an RGBA8888 frame)
+    constexpr u32 kRunWords = sizeof(Px);
+    const auto runHash = [](const u64* v) -> u32 {
     #if defined(__ARM_FEATURE_CRC32)
-        return __crc32cd(__crc32cd(0xFFFFFFFFu, lo), hi);
+        u32 c = 0xFFFFFFFFu;
+        for (u32 i = 0; i < kRunWords; ++i) c = __crc32cd(c, v[i]);
+        return c;
     #else
-        u64 m = (lo * 0x9E3779B97F4A7C15ull) ^ ((hi ^ (hi >> 29)) * 0xC2B2AE3D27D4EB4Full);
+        u64 m = 0;
+        for (u32 i = 0; i < kRunWords; i += 2u)
+            m = (m * 31u) ^ (v[i] * 0x9E3779B97F4A7C15ull) ^ ((v[i + 1u] ^ (v[i + 1u] >> 29)) * 0xC2B2AE3D27D4EB4Full);
         m ^= m >> 31;
         m *= 0xBF58476D1CE4E5B9ull;
         return static_cast<u32>(m ^ (m >> 32));
@@ -3634,17 +4200,14 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
         for (u32 g = 0; g < gw; ++g) {
             const u32 x = g * 8u;
             const u32 off = yHi + ((g >> 2u) << 12u) + ((g & 2u) << 6u) + ((g & 1u) << 4u);   // (x = 8g)
-            u64 lo, hi;
+            u64 v[kRunWords] = {};
+            static_assert(sizeof(v) == 8 * sizeof(Px));
             if (x + 8u <= w) {
-                std::memcpy(&lo, swizzled + off, 8);
-                std::memcpy(&hi, swizzled + off + 4, 8);
+                std::memcpy(v, swizzled + off, sizeof(v));
             } else {   // (a last run shorter than 8)
-                u16 t[8] = {};
-                for (u32 i = 0; x + i < w; ++i) t[i] = swizzled[off + i];
-                std::memcpy(&lo, t, 8);
-                std::memcpy(&hi, t + 4, 8);
+                std::memcpy(v, swizzled + off, (w - x) * sizeof(Px));
             }
-            const u32 hv = runHash(lo, hi);
+            const u32 hv = runHash(v);
             if (whole || hrow[g] != hv) {
                 hrow[g] = hv;
                 const u32 xe = std::min(x + 8u, w);
@@ -3689,7 +4252,8 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
     while (nOpen) closeBand(nOpen - 1);
 
     // The host thread reads this frame from Tesla's buffer (see g_frameHeld)
-    g_src       = swizzled;
+    if constexpr (sizeof(Px) == 4) { g_src8 = swizzled; g_src = nullptr; }
+    else                           { g_src = swizzled; g_src8 = nullptr; }
     g_srcOwv    = owv;
     g_frameHeld = true;
 
@@ -3755,6 +4319,13 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
     // with some of its rows changed): only the frame rows that show those.
     if (!(g_wallBuild == g_wall)) {
         const FrameWall& nw = g_wallBuild;
+        // (its window's size and place: the whole frame, or a part of it)
+        const s32 winX = nw.winW ? static_cast<s32>(nw.winX) : 0, winY = nw.winW ? static_cast<s32>(nw.winY) : 0;
+        const s32 winW = static_cast<s32>(nw.winW ? nw.winW : w), winH = static_cast<s32>(nw.winW ? nw.winH : h);
+        const auto addWindow = [&](const FrameWall& o) {   // where o shows
+            const u32 x1 = std::min(o.winX + o.winW, w), y1 = std::min(o.winY + o.winH, h);
+            if (o.px && o.winX < x1 && o.winY < y1) boxListAdd(changed, Box{ o.winX, x1, o.winY, y1 });
+        };
         if (!whole && g_wall.px && nw.changedFrom && nw.changedFrom == g_wall.key && nw.sameButKey(g_wall) &&
             nw.chgY0 < nw.chgY1 && nw.chgX0 < nw.chgX1 && nw.h) {
             
@@ -3762,7 +4333,7 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
             // so a row either side) -> frame rows (less the row offset; clamped rows repeat the
             // first / last: to the frame's edge there). Columns likewise (no offset; past the
             // picture's last column the frame repeats it).
-            const bool up = nw.h != h;
+            const bool up = static_cast<s32>(nw.h) != winH;
             const s32 fh = static_cast<s32>(up ? nw.h * 3u / 2u : nw.h);
             const s32 fw = static_cast<s32>(up ? nw.w * 3u / 2u : nw.w);
             const auto scaled = [up](u32 a, u32 b, s32& o0, s32& o1) {
@@ -3773,14 +4344,20 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
             scaled(nw.chgY0, nw.chgY1, r0, r1);
             scaled(nw.chgX0, nw.chgX1, c0, c1);
             s32 y0 = r0 <= 0  ? 0 : r0 - nw.rowOff;
-            s32 y1 = r1 >= fh ? static_cast<s32>(h) : r1 - nw.rowOff;
+            s32 y1 = r1 >= fh ? winH : r1 - nw.rowOff;
             if (y0 < 0) y0 = 0;
-            if (y1 > static_cast<s32>(h)) y1 = static_cast<s32>(h);
+            if (y1 > winH) y1 = winH;
             s32 x0 = c0 <= 0  ? 0 : c0;
-            s32 x1 = c1 >= fw ? static_cast<s32>(w) : c1;
-            if (x1 > static_cast<s32>(w)) x1 = static_cast<s32>(w);
+            s32 x1 = c1 >= fw ? winW : c1;
+            if (x1 > winW) x1 = winW;
+            x0 += winX; y0 += winY;
+            x1 = std::min(x1 + winX, static_cast<s32>(w));
+            y1 = std::min(y1 + winY, static_cast<s32>(h));
             if (y0 < y1 && x0 < x1)
                 boxListAdd(changed, Box{ static_cast<u32>(x0), static_cast<u32>(x1), static_cast<u32>(y0), static_cast<u32>(y1) });
+        } else if ((!nw.px || nw.winW) && (!g_wall.px || g_wall.winW)) {
+            addWindow(g_wall);   // in a window: only there, where it was and where it is
+            addWindow(nw);
         } else {
             whole = true;
         }
@@ -3802,6 +4379,11 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
         news = true;
     }
 
+    if (g_promptOnSubmit) {
+        g_promptOnSubmit = false;
+        g_promptUntilMs = armTicksToNs(armGetSystemTick()) / 1000000ULL + kPromptShowMs;
+    }
+
     if (news)
         ++g_frameSeq;   // (an unchanged frame is only taken: see the host loop)
 
@@ -3811,6 +4393,16 @@ void uhBackendSubmitFrame(const uint16_t* swizzled, uint16_t width, uint16_t hei
 #endif
     mutexUnlock(&g_stateLock);
     ueventSignal(&g_frameSubmitted);
+}
+
+extern "C" {
+
+void uhBackendSubmitFrame(const uint16_t* rgba4444, uint16_t width, uint16_t height) {
+    submitFrame(rgba4444, width, height);
+}
+
+void uhBackendSubmitFrame8888(const uint32_t* rgba8888, uint16_t width, uint16_t height) {
+    submitFrame(rgba8888, width, height);
 }
 
 // (under g_stateLock) This frame shows image key at x, y
@@ -3920,6 +4512,15 @@ void uhBackendFrameWallpaper(const uint8_t* rgb, uint16_t w, uint16_t h, uint8_t
     mutexUnlock(&g_stateLock);
 }
 
+void uhBackendFrameWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+    mutexLock(&g_stateLock);
+    if (g_wallBuild.px) {
+        g_wallBuild.winX = x; g_wallBuild.winY = y;
+        g_wallBuild.winW = w; g_wallBuild.winH = h;
+    }
+    mutexUnlock(&g_stateLock);
+}
+
 void uhBackendWallpaperGone(void) {
     mutexLock(&g_stateLock);   // (waits for a copy in progress: none reads it after this)
     if (g_wall.px || g_wallBuild.px) {
@@ -3973,8 +4574,22 @@ void uhBackendSetBackgroundAlpha(uint8_t alpha4) {
 }
 
 void uhBackendSetPromptVisible(bool visible) {
+    // Told just before the frame that has it is handed over. Nothing on screen yet: shown from that
+    // frame on, as the last one read can be the overlay as it closed (seen again for a moment).
+    const u64 nowMs = armTicksToNs(armGetSystemTick()) / 1000000ULL;
     mutexLock(&g_stateLock);
-    g_promptUntilMs = visible ? armTicksToNs(armGetSystemTick()) / 1000000ULL + 300ULL : 0;
+    const bool shown = g_visible || nowMs < g_promptUntilMs;
+    g_promptOnSubmit = visible && !shown;
+    if (!visible)   g_promptUntilMs = 0;
+    else if (shown) g_promptUntilMs = nowMs + kPromptShowMs;
+    mutexUnlock(&g_stateLock);
+}
+
+void uhBackendHoldPrompt(uint32_t ms) {
+    const u64 nowMs = armTicksToNs(armGetSystemTick()) / 1000000ULL;
+    mutexLock(&g_stateLock);
+    if (nowMs < g_promptUntilMs)
+        g_promptUntilMs = std::max(g_promptUntilMs, nowMs + ms);
     mutexUnlock(&g_stateLock);
 }
 
@@ -3991,12 +4606,15 @@ void uhBackendSetInputClaimed(bool claimed) {
 }
 
 void uhBackendSetLayerPos(int16_t x, int16_t y) {
+    uhBackendSetLayerPlace(x, y, tsl::cfg::LayerWidth, tsl::cfg::LayerHeight);
+}
+
+void uhBackendSetLayerPlace(int16_t x, int16_t y, uint16_t w, uint16_t h) {
     // Tesla positions layers in vi's 1920x1080 space; the surface is 1280x720.
     mutexLock(&g_stateLock);
-    if (tsl::cfg::LayerWidth != g_nextLayer.w || tsl::cfg::LayerHeight != g_nextLayer.h)
-        VI_LOG("[vi2] layer %ux%u at %d,%d (vi 1920x1080)\n", tsl::cfg::LayerWidth, tsl::cfg::LayerHeight, x, y);
-    g_nextLayer = LayerPlace{ static_cast<s32>(x), static_cast<s32>(y),
-                              tsl::cfg::LayerWidth, tsl::cfg::LayerHeight };
+    if (w != g_nextLayer.w || h != g_nextLayer.h)
+        VI_LOG("[vi2] layer %ux%u at %d,%d (vi 1920x1080)\n", w, h, x, y);
+    g_nextLayer = LayerPlace{ static_cast<s32>(x), static_cast<s32>(y), w, h };
     if (!g_frameW) {   // nothing shown yet: at once
         applyLayerPlace();
     } else {
@@ -4045,6 +4663,12 @@ bool uhBackendHidReady(void) {
 
 bool uhBackendLockScreenUp(void) {
     return g_lockedOut.load(std::memory_order_acquire);
+}
+
+uint32_t uhBackendSetChatHold(bool on) {
+    const u32 ms = on ? g_chatOnMs : 0;
+    g_chatHoldMs.store(ms, std::memory_order_release);
+    return ms;
 }
 
 #if VI_LOGGING

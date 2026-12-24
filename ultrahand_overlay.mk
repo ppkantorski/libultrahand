@@ -18,6 +18,8 @@
 #
 # Optional, in the Makefile before the include:
 #   OUT_EXTRA       := config       files or folders copied into out/ as they are
+#   OUT_FILES       := lang/*.json:config/tetris/lang    files copied into a folder of out/
+#                                  (one file can be renamed: a-2x.rgba:config/x:a.rgba)
 #   EXCLUDE_SOURCES := a.c b.cpp    source files left out of the build (by file name)
 #---------------------------------------------------------------------------------
 ULTRA_BUILD_BASE := $(patsubst %_switch2,%,$(BUILD))
@@ -103,6 +105,9 @@ all: $(BUILD)
 	@mkdir -p out/switch/.overlays
 	@cp $(CURDIR)/$(TARGET).ovl out/switch/.overlays/$(TARGET).ovl
 	$(if $(strip $(OUT_EXTRA)),@cp -a $(addprefix $(CURDIR)/,$(OUT_EXTRA)) out/)
+	$(if $(strip $(OUT_FILES)),@set -e; for f in $(foreach f,$(OUT_FILES),"$(f)"); do \
+		to="$${f#*:}"; dir="$${to%%:*}"; name="$${to#"$$dir"}"; \
+		mkdir -p "out/$$dir"; cp $${f%%:*} "out/$$dir/$${name#:}"; done)
 	@echo "built ... out/ ($(if $(filter 1,$(SWITCH2)),Switch 2,Switch 1))"
 
 # ovl: the .ovl alone, without out/, for a project that lays out its own (sys-tune)

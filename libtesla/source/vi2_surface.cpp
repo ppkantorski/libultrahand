@@ -156,6 +156,21 @@ namespace ult {
             std::memcpy(desc + 0x20, &plane0_q1, 8);
         }
 
+        // The same image in 16Bx2 block-linear order (Kind=8, blocks of two GOBs: 16 rows), its
+        // blending set to premultiplied (bits 14..15 = 2). The pitch is in 64-byte GOBs.
+        void fillBlockLinearRgba8888Desc(u8 desc[128], u32 width, u32 height,
+                                         u32 pitch_bytes, u32 image_stride, u8 color_fam = 1) {
+            fillPitchLinearRgba8888Desc(desc, width, height, pitch_bytes, image_stride, color_fam);
+            u64 hdr;
+            std::memcpy(&hdr, desc + 0x00, 8);
+            hdr |= 2ULL << 14;
+            std::memcpy(desc + 0x00, &hdr, 8);
+            const u64 plane0_q0 = 0xE4030608ULL;
+            const u64 plane0_q1 = static_cast<u64>(pitch_bytes / 64u) | (1ULL << 32);   // log2 of the block's GOBs
+            std::memcpy(desc + 0x18, &plane0_q0, 8);
+            std::memcpy(desc + 0x20, &plane0_q1, 8);
+        }
+
         Result grvRegisterImages241(TipcService* grv, const GrvRegisterImages241In& in) {
             return tipcDispatchIn(grv, 241, in);
         }
@@ -301,10 +316,10 @@ namespace ult {
         if (m_ready)
             return 0;
 
-        const uint32_t totalBytes = bufferBytesFor(m_w, m_h);
+        const uint32_t totalBytes = bufferBytesFor(m_w, m_h, m_block_linear);
         m_buf_bytes = totalBytes / kNumBufs;
-        VI2S_LOG("[vi2] init (%ux%u, total=0x%x)\n",
-             m_w, m_h, totalBytes);
+        VI2S_LOG("[vi2] init (%ux%u, %s, total=0x%x)\n",
+             m_w, m_h, m_block_linear ? "block-linear" : "pitch-linear", totalBytes);
 
         Result rc = openTipcService("vi2:v", &m_vi2v_root);
         if (R_FAILED(rc)) {
@@ -370,7 +385,8 @@ namespace ult {
         GrvRegisterImages241In reg{};
         reg.slot          = m_uqs_slot;
         reg.base_image_id = 1;
-        fillPitchLinearRgba8888Desc(reg.image_desc, m_w, m_h, pitch(), m_buf_bytes, 1);
+        if (m_block_linear) fillBlockLinearRgba8888Desc(reg.image_desc, m_w, m_h, pitch(), m_buf_bytes, 1);
+        else                fillPitchLinearRgba8888Desc(reg.image_desc, m_w, m_h, pitch(), m_buf_bytes, 1);
         reg.flags         = 0;
         reg.count         = kNumBufs;
         reg.base_addr     = static_cast<u64>(m_nvmap_handle) << 32;
@@ -595,6 +611,16 @@ namespace ult {
         const Result rc = m2SetEnabled(&m_vi2m2, enable);
         if (R_SUCCEEDED(rc))
             m_vi2m2_enabled = enable;
+        if (!enable)
+            m_route_off_ns = armTicksToNs(armGetSystemTick());
+    }
+
+    void Vi2Surface::waitRouteOff() const {
+        constexpr u64 kTwoRefreshesNs = 34'000'000ULL;   // (60 Hz)
+        if (!m_route_off_ns) return;
+        const u64 since = armTicksToNs(armGetSystemTick()) - m_route_off_ns;
+        if (since < kTwoRefreshesNs)
+            svcSleepThread(static_cast<s64>(kTwoRefreshesNs - since));
     }
 
     int Vi2Surface::nextBufferFree() {

@@ -53,6 +53,8 @@ typedef struct UltrahandBackendInput {
 
 // Implemented by vi2_backend.cpp.
 void uhBackendSubmitFrame(const uint16_t* rgba4444, uint16_t width, uint16_t height);
+// The same frame at 8 bits per channel (straight, R in the low byte), its pixels in the same order
+void uhBackendSubmitFrame8888(const uint32_t* rgba8888, uint16_t width, uint16_t height);
 
 // A full-colour image drawn in the frame being made (a notification icon): x, y, w, h in
 // frame pixels; rgba8888 straight (R, G, B, A bytes), w x h, as drawn; hires (optional, null
@@ -127,7 +129,16 @@ void uhBackendSetBackgroundAlpha(uint8_t alpha4);
 // A notification is drawn while the overlay is hidden: show the frames (input stays with
 // the game). Called for every such frame; lapses on its own 300 ms after the last.
 void uhBackendSetPromptVisible(bool visible);
+/* The notification on screen stays there for up to ms with no new frame (a page being built);
+ * uhBackendSetPromptVisible ends it. Nothing on screen: does nothing. */
+void uhBackendHoldPrompt(uint32_t ms);
 void uhBackendSetLayerPos(int16_t x, int16_t y);
+// The same with the layer's size given (vi's 1920x1080 space) instead of tsl::cfg's
+void uhBackendSetLayerPlace(int16_t x, int16_t y, uint16_t w, uint16_t h);
+// The frame being made is a whole screen with the overlay's window (what it drew, w x h) at
+// x, y in it: this frame's wallpaper (uhBackendFrameWallpaper) belongs to that window, its size
+// and region are the window's, and it shows there only. Called after the wallpaper's call.
+void uhBackendFrameWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
 void uhBackendGetInput(UltrahandBackendInput* out);
 
 // HOME (hide_pressed) left the overlay shown (a game session that keeps it): what is behind
@@ -149,6 +160,10 @@ bool uhBackendHidReady(void);
 // True while the lock screen is up and Feature Settings' On Lock Screen is off: nothing is
 // shown and no notification is taken up until it is passed.
 bool uhBackendLockScreenUp(void);
+
+// Input Settings' Hold C to Open, at once: on (the config's time, else 500 ms) or off. Returns
+// the value to save as config.ini ounce_chat_hold_ms, which every overlay reads as it starts.
+uint32_t uhBackendSetChatHold(bool on);
 #if VI_LOGGING
 void uhBackendLog(const char* msg);
 #else

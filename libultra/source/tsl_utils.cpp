@@ -939,6 +939,9 @@ namespace ult {
     std::string BUTTON_HAPTICS;
     std::string TOUCH_HAPTICS;
     #if IS_LAUNCHER_DIRECTIVE
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+    std::string HOLD_C_TO_OPEN;
+    #endif
     std::string HOME_SHORTCUT;
     std::string NO_CONTROLLER_SLOT;
     #endif
@@ -2518,7 +2521,7 @@ namespace ult {
         }
     #ifdef ULTRAHAND_OUNCE_BACKEND
 
-        // Switch 2: heap_size.bin sizes nx-ovlloader's whole heap (26-44 MB), not the
+        // Switch 2: heap_size.bin sizes nx-ovlloader's whole heap (32-64 MB), not the
         // overlay's own, which is what is left of it. The memory Ultrahand really has is
         // what is free now: the loader's heap less the display buffers, which the
         // backend took before Ultrahand started. Its features follow that, rounded down

@@ -1358,7 +1358,7 @@ constexpr u32 kNotifIconMaxSide = 128;
 
 // RGBA8888 (straight) resized: an area average where it shrinks, bilinear where it grows, each
 // axis on its own; blended premultiplied, so transparent pixels don't darken the edges.
-static void resampleRGBA8888(const u8* src, u32 sw, u32 sh, u8* dst, u32 dw, u32 dh) {
+void gfx::resampleRGBA8888(const u8* src, u32 sw, u32 sh, u8* dst, u32 dw, u32 dh) {
     if (!sw || !sh || !dw || !dh) return;
     struct Tap { u32 i; float w; };
     // The taps of output position j (of m) from n inputs; at most kMaxTaps
@@ -1561,10 +1561,16 @@ bool NotificationPrompt::isLiveShown(u32 id) const {
 int NotificationPrompt::findHitSlot_NoLock(s32 tx, s32 ty) const {
     // In windowed mode the layer is offset in touch space; layerEdge already
     // accounts for X.  Subtract layerEdgeY to bring ty into framebuffer-local space.
-    ty -= layerEdgeY;
+    // (Not where they are drawn on the whole screen: Renderer::s_wantScreenFrame.)
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    const bool onScreen = gfx::Renderer::screenFrame();
+#else
+    constexpr bool onScreen = false;
+#endif
+    if (!onScreen) ty -= layerEdgeY;
     const s32 sx = (ult::useRightAlignment
-        ? static_cast<s32>(tsl::cfg::FramebufferWidth) - NOTIF_WIDTH
-        : 0) + static_cast<s32>(ult::layerEdge);
+        ? (onScreen ? 1280 : static_cast<s32>(tsl::cfg::FramebufferWidth)) - NOTIF_WIDTH
+        : 0) + (onScreen ? 0 : static_cast<s32>(ult::layerEdge));
     for (int i = 0; i < maxNotifications; ++i) {
         const Slot& slot = slots_[i];
         if (!(slot.flags & SLOT_ACTIVE) || slot.data.state == PromptState::Inactive) continue;
@@ -1665,7 +1671,7 @@ void NotificationPrompt::update() {
                 } else if (side) {
                     boxed.reset(new (std::nothrow) u8[kDim8888]);
                     if (boxed)
-                        resampleRGBA8888(file.get(), side, side, boxed.get(), NOTIF_ICON_DIM, NOTIF_ICON_DIM);
+                        gfx::resampleRGBA8888(file.get(), side, side, boxed.get(), NOTIF_ICON_DIM, NOTIF_ICON_DIM);
                 }
                 if (boxed) {
                     const u8* s8 = boxed.get();

@@ -22,6 +22,7 @@
 #include <tsl_utils.hpp>
 #include <glass.hpp>
 #include <image_fx.hpp>
+#include <plugin_cores.h>
 #include <cstdio>
 #include <sys/stat.h>
 #include <cstring>
@@ -644,12 +645,9 @@ namespace ult::anim {
             s_backState.store(kBackFree, std::memory_order_release);
             s_decQuit.store(false, std::memory_order_release);
 
-            // Lowest priority, like the reader: it only uses time nothing else wants. On Switch 2
-            // the overlay has a single core, shared with the render thread and its row helpers
-            // (0x3B), which must never wait behind a decode. Prefers core 2 where there is one.
-            bool created = R_SUCCEEDED(threadCreate(&s_decThread, decoderMain, nullptr, nullptr, 0x4000, 0x3F, 2));
-            if (created) svcSetThreadCoreMask(s_decThread.handle, 2, 0xF);
-            else created = R_SUCCEEDED(threadCreate(&s_decThread, decoderMain, nullptr, nullptr, 0x4000, 0x3F, -2));
+            // Lowest priority, like the reader: it only uses time nothing else wants, on any core
+            // (the render thread and its row helpers, 0x3B, must never wait behind a decode).
+            const bool created = R_SUCCEEDED(pluginIdleThreadCreate(&s_decThread, decoderMain, nullptr, nullptr, 0x4000));
             if (!created || R_FAILED(threadStart(&s_decThread))) {
                 if (created) threadClose(&s_decThread);
                 free(s_back);
@@ -1023,11 +1021,9 @@ namespace ult::anim {
         }
         s_quit.store(false, std::memory_order_release);
 
-        // Lowest priority, preferring core 2 like the glass worker: it mostly waits on the
-        // SD card, and the ring holds a few hundred ms of frames.
-        bool created = R_SUCCEEDED(threadCreate(&s_thread, readerMain, nullptr, nullptr, 0x4000, 0x3F, 2));
-        if (created) svcSetThreadCoreMask(s_thread.handle, 2, 0xF);
-        else created = R_SUCCEEDED(threadCreate(&s_thread, readerMain, nullptr, nullptr, 0x4000, 0x3F, -2));
+        // Lowest priority, on any core (preferring core 2 on Switch 1, like the glass worker): it
+        // mostly waits on the SD card, and the ring holds a few hundred ms of frames.
+        const bool created = R_SUCCEEDED(pluginIdleThreadCreate(&s_thread, readerMain, nullptr, nullptr, 0x4000));
 
         if (!created || R_FAILED(threadStart(&s_thread))) {
             if (created) threadClose(&s_thread);

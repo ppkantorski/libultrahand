@@ -73,6 +73,9 @@ LANG(SWIPE_TO_OPEN,               "Swipe to Open")
 LANG(BUTTON_HAPTICS,              "Button Haptics")
 LANG(TOUCH_HAPTICS,               "Touch Haptics")
 #if IS_LAUNCHER_DIRECTIVE
+#ifdef ULTRAHAND_OUNCE_BACKEND
+LANG(HOLD_C_TO_OPEN,              "Hold C to Open")
+#endif
 LANG(HOME_SHORTCUT,               "Home Shortcut")
 LANG(NO_CONTROLLER_SLOT,          "No free controller slot.")
 #endif

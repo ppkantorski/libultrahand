@@ -3,6 +3,7 @@
  * Author: ppkantorski
  * Description:
  *   Switch 2 (ULTRAHAND_OUNCE_BACKEND): a global transparent pitch-linear RGBA8888
+ *   (or 16Bx2 block-linear, premultiplied: setBlockLinear)
  *   overlay surface through vi2:v (IGrvisorSession sel=7) and vi2:m2 (sel=0x8001), used
  *   by the VI2 backend (vi2_backend.cpp). 1280x720 by default, or 1920x1080
  *   (setResolution), so the overlay is scaled to the output by the backend, smoothly,
@@ -36,9 +37,17 @@ namespace ult {
         static constexpr uint32_t kNumBufs        = 2;
 
         // Bytes the two buffers take at a resolution.
-        static uint32_t bufferBytesFor(uint32_t w, uint32_t h) {
+        static uint32_t bufferBytesFor(uint32_t w, uint32_t h, bool blockLinear = false) {
+            if (blockLinear) h = (h + 15u) & ~15u;   // (whole blocks of 16 rows)
             return ((alignPitch(w * 4) * h + 0xFFFu) & ~0xFFFu) * kNumBufs;
         }
+
+        // The image's format (before initialize). Block-linear (blocks of 16 rows, the caller
+        // writes the pixels in that order) and marked as premultiplied: the display turns it to
+        // the handheld panel itself, as it does games, and the system's own compositor (video
+        // capture) blends it as the screen does. Pitch-linear, it does neither.
+        void setBlockLinear(bool on) { m_block_linear = on; }
+        bool blockLinear() const     { return m_block_linear; }
 
         // The surface's size (before initialize).
         void setResolution(uint32_t w, uint32_t h) { m_w = w; m_h = h; }
@@ -59,6 +68,10 @@ namespace ult {
         // Kept OFF at idle so screen0 stays 100% under am's control; turned ON
         // while the overlay (or a notification) is shown.
         void setRouteEnabled(bool enable, bool prefer_home = false);
+
+        // Until the display is done with the buffers after the route went off (it follows at its
+        // next refresh, not in the call). Before they are freed for good.
+        void waitRouteOff() const;
         void refreshScreen0(bool prefer_home = false);
         bool hasActiveApp() const   { return m_last_app_pid != 0; }
         u64  screen0Pid() const     { return m_last_s0_id; }   // what screen0 was last routed to (0: nothing yet)
@@ -125,12 +138,14 @@ namespace ult {
         u64  m_s0_fail_id    = 0;
         u64  m_last_app_pid  = 0;
         u64  m_app_seen_ms   = 0;   // when the application's pid was last read
+        u64  m_route_off_ns  = 0;   // when the route was last turned off
         u8   m_cur_buf       = 0;
         u32  m_present_count = 0;
         u64  m_last_slots    = 0;   // availability as last read
         LogFn m_log_fn   = nullptr;
         void* m_log_user = nullptr;
         bool  m_ready    = false;
+        bool  m_block_linear = false;   // see setBlockLinear()
         uint32_t m_w          = kWidth;            // landscape image size
         uint32_t m_h          = kHeight;
         uint32_t m_buf_bytes  = 0;                 // per buffer (set by initialize)

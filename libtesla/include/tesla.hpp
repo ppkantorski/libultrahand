@@ -65,6 +65,7 @@
 #include <ultra.hpp>
 #include <image_fx.hpp>   // wallpaper adjustments (composeFullColor live preview)
 #include <switch.h>
+#include <plugin_cores.h>   // which cores the threads go on
 #include <arm_neon.h>
 #ifdef ULTRAHAND_OUNCE_BACKEND
 #include <cstdarg>
@@ -274,6 +275,8 @@ inline void signalSound()    { leventSignal(&soundEvent); }
 inline void signalFeedback() { leventSignal(&hapticsEvent); leventSignal(&soundEvent); }
 
 inline std::atomic<bool> feedbackPollerStop{false};
+// The input thread has tried to start audio (the sound thread's first sound waits for it)
+inline std::atomic<bool> soundStartupDone{false};
 //inline std::atomic<bool> hidReinitInProgress{false};
 
 // ─── Shallow-sleep coordination ───────────────────────────────────────────────
@@ -372,7 +375,9 @@ inline bool feedbackFromTouch() {
 __attribute__((noinline)) static void triggerFeedbackImpl(
         std::atomic<bool>& rumble, std::atomic<bool>& sound) {
     rumble.store(true, std::memory_order_release);
-    sound.store(true, std::memory_order_release);
+    // (once the next overlay is on its way, the feedback is that one's: no second sound from here)
+    if (!ult::launchingOverlay.load(std::memory_order_acquire))
+        sound.store(true, std::memory_order_release);
     signalFeedback();
 }
 // Steps made while a direction is held play the lighter hold sound.
@@ -577,6 +582,55 @@ namespace tsl {
         constexpr inline Color() : rgba(0) {}
         constexpr inline Color(u16 raw) : rgba(raw) {}
         constexpr inline Color(u8 r, u8 g, u8 b, u8 a) : r(r), g(g), b(b), a(a) {}
+    };
+
+    // The frame the UI is drawn into is RGBA8888 instead of RGBA4444 (Switch 2, when the memory
+    // allows: see Renderer::init). Colours are still given as tsl::Color (each 4-bit step x 17), but
+    // edges, blends, fades and gradients get 256 levels instead of 16. Same pixel order in both
+    // (Renderer::getPixelOffset), 4 bytes a pixel instead of 2.
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    inline bool g_canvas8 = false;
+#else
+    constexpr bool g_canvas8 = false;
+#endif
+
+    // RGBA8888 blending (R in the low byte)
+    namespace px8 {
+        constexpr inline u32 expand(const u16 c) {   // each channel x 17
+            const u32 v = (c & 0xFu) | (c & 0xF0u) << 4 | (c & 0xF00u) << 8 | (c & 0xF000u) << 12;
+            return v * 17u;
+        }
+        constexpr inline u32 pack(u32 r, u32 g, u32 b, u32 a) { return r | g << 8 | b << 16 | a << 24; }
+        // The nearest tsl::Color (what an RGBA4444 frame draws)
+        constexpr inline u16 nearest4(const u32 c) {
+            const auto n = [](u32 v) { return (v + 8u) / 17u; };
+            return static_cast<u16>(n(c & 255u) | n(c >> 8 & 255u) << 4 | n(c >> 16 & 255u) << 8 | n(c >> 24) << 12);
+        }
+        inline u64 __attribute__((always_inline)) spread(u64 v) {   // 4 bytes -> 4 x 16 bits
+            v = (v | v << 16) & 0x0000FFFF0000FFFFull;
+            return (v | v << 8) & 0x00FF00FF00FF00FFull;
+        }
+        // rgb over dst at alpha a (0..255): each channel round((dst (255 - a) + colour a) / 255), the
+        // alpha a + round(dst.a (255 - a) / 255), as the 4-bit blends. A lane stays below 2^16.
+        inline u32 __attribute__((always_inline)) blend(const u32 dst, const u32 rgb, const u32 a) {
+            const u64 t = spread(dst) * (255u - a) + spread(rgb | 0xFF000000u) * a + 0x0080008000800080ull;
+            u64 q = (t + (t >> 8 & 0x00FF00FF00FF00FFull)) >> 8 & 0x00FF00FF00FF00FFull;
+            q |= q >> 8;
+            return static_cast<u32>((q & 0xFFFFu) | (q >> 16 & 0xFFFF0000u));
+        }
+        // The same rounding for 8 lanes
+        inline uint8x8_t __attribute__((always_inline)) div255(const uint16x8_t t) {
+            return vrshrn_n_u16(vrsraq_n_u16(t, t, 8), 8);
+        }
+    }
+
+    // A colour with its 8-bit value when it has one (c8 != 0: the colour wheel's): opaque
+    struct Ink {
+        Color c;
+        u32   c8 = 0;
+        constexpr inline Ink(const Color& c) : c(c) {}
+        constexpr inline Ink(const Color& c, u32 c8) : c(c), c8(c8) {}
+        constexpr inline operator Color() const { return c; }
     };
     
     struct TempGradientRange {
@@ -818,7 +872,11 @@ namespace tsl {
         base[2] = c0[2] + (c1[2] - c0[2]) * f;
     }
 
-    static inline Color switch2WheelDither(const float base[3], s32 px, s32 py) noexcept {
+    static inline Ink switch2WheelDither(const float base[3], s32 px, s32 py) noexcept {
+        if (g_canvas8) {   // 256 levels: no dithering needed
+            const auto q = [](float v) { return static_cast<u32>(std::max(0.0f, std::min(255.0f, v * 17.0f + 0.5f))); };
+            return Ink(Color(0xFFFFu), px8::pack(q(base[0]), q(base[1]), q(base[2]), 255u));
+        }
         // --- Ordered (Bayer 4x4) dither for smooth gradients -----------------
         // RGBA4444 has only 16 levels per channel; without dithering, a 200px
         // gradient produces a visible band every ~11px. The Bayer matrix shifts
@@ -843,7 +901,7 @@ namespace tsl {
         return Color(r, g, b, 0xF);
     }
 
-    static Color switch2WheelColorFromS(const Switch2Wheel& w, float s, s32 px, s32 py) noexcept {
+    static Ink switch2WheelColorFromS(const Switch2Wheel& w, float s, s32 px, s32 py) noexcept {
         float base[3];
         switch2WheelBaseFromS(w, s, base);
         return switch2WheelDither(base, px, py);
@@ -969,7 +1027,7 @@ namespace tsl {
         return s;
     }
 
-    static inline Color switch2WheelColorAt(
+    static inline Ink switch2WheelColorAt(
             const Switch2Wheel& w,
             s32 px, s32 py,
             s32 cxL, s32 cxR, s32 ccyT, s32 ccyB, s32 Ri) noexcept {
@@ -981,7 +1039,7 @@ namespace tsl {
     // matching the same phase convention (s=0 at 225deg UL diagonal) as the rect
     // sampler -- so the circle handle and the surrounding rounded-rect border
     // share one Switch2Wheel and their colour crosshairs stay in sync.
-    static inline Color switch2WheelColorAtCircle(
+    static inline Ink switch2WheelColorAtCircle(
             const Switch2Wheel& w, s32 px, s32 py, s32 cx, s32 cy) noexcept {
         const float dx = static_cast<float>(px - cx);
         const float dy = static_cast<float>(py - cy);
@@ -1072,7 +1130,7 @@ namespace tsl {
         return s;
     }
 
-    static inline Color switch2WheelColorAtPill(
+    static inline Ink switch2WheelColorAtPill(
             const Switch2Wheel& w,
             s32 px, s32 py,
             s32 cxL, s32 cxR, s32 ccyT, s32 ccyB) noexcept {
@@ -1733,6 +1791,10 @@ namespace tsl {
 
         // Forward declarations
         class Renderer;
+
+        // RGBA8888 (straight alpha) resized to dw x dh: an area average where it shrinks, bilinear
+        // where it grows. dst: dw * dh * 4 bytes. (Slow: for when an image is loaded.)
+        void resampleRGBA8888(const u8* src, u32 sw, u32 sh, u8* dst, u32 dw, u32 dh);
 
         inline static std::shared_mutex s_translationCacheMutex;
 
@@ -2438,6 +2500,99 @@ namespace tsl {
             }
 
         #ifdef ULTRAHAND_OUNCE_BACKEND
+            // A whole-screen frame for an overlay that draws a movable window (UltraGB's players).
+            // The overlay draws its window as ever, in a frame of the window's size, and places it
+            // with setLayerPos; the window is then copied to that place in a frame as large as the
+            // screen (composeScreenFrame), which is the one shown. So notifications are drawn on the
+            // screen, in its corner and at their full width, not in the window. Set s_wantScreenFrame
+            // before tsl::loop; init() makes it if it fits with s_screenKeepFree left (for what the
+            // overlay loads later), else the window's own frame is shown, as without it.
+            // The screen has the window's pixels: 1920x1080 for one shown pixel for pixel (HiDPI,
+            // ult::windowedLayerPixelPerfect), 1280x720 for one shown at 1.5x.
+            static inline bool s_wantScreenFrame = false;
+            static inline u64  s_screenKeepFree  = 8ull * 1024 * 1024;
+            static inline u16* s_screenFb = nullptr;       // as the window's frame (g_canvas8: u32s), block-linear (null: not used)
+            static inline u16  s_screenW = 0, s_screenH = 0;
+            static inline bool s_screenDone = false;       // this frame's window is in it
+            static bool screenFrame() { return s_screenFb != nullptr; }
+
+            // The layer to the backend: the window's place, or once the whole screen
+            static void ouncePlaceLayer() {
+                if (!s_screenFb)
+                    uhBackendSetLayerPos(static_cast<int16_t>(cfg::LayerPosX), static_cast<int16_t>(cfg::LayerPosY));
+            }
+
+            // Copies a w x h block-linear image (P: u16 or u32 pixels) into another, sw wide, at (x, y); what is
+            // left and right of it in the groups of 8 it touches is cleared.
+            template <typename P>
+            static void copyWindow(const P* src, u32 w, u32 h, P* dst, u32 sw, u32 x, u32 y) {
+                const auto copy8 = [](P* d, const P* s) __attribute__((always_inline)) {
+                    if constexpr (sizeof(P) == 2) vst1q_u16(d, vld1q_u16(s));
+                    else { vst1q_u32(d, vld1q_u32(s)); vst1q_u32(d + 4, vld1q_u32(s + 4)); }
+                };
+                const u32 owvS = ((w / 2u) >> 4) << 3, owvD = ((sw / 2u) >> 4) << 3;
+                const u32 pad = x & 7u, g0 = x >> 3, gn = (pad + w + 7u) >> 3;
+                alignas(16) P line[1920 + 24] = {};
+                for (u32 r = 0; r < h; ++r) {
+                    const P* const s = src + blockLinearYPart(r, owvS);
+                    P* const d = dst + blockLinearYPart(y + r, owvD);
+                    for (u32 i = 0; i < w; i += 8u)
+                        copy8(line + pad + i, s + blockLinearOffset(i, 0u));
+                    for (u32 g = 0; g < gn; ++g)
+                        copy8(d + blockLinearOffset((g0 + g) * 8u, 0u), line + g * 8u);
+                }
+            }
+
+            // The window, as drawn, into the whole-screen frame at its place (once per frame, after
+            // the overlay has drawn and before a notification is). drawn false: nothing in it.
+            void composeScreenFrame(bool drawn = true) {
+                if (!s_screenFb || !this->m_linearFb || s_screenDone) return;
+                s_screenDone = true;
+                if (s_moveReady) applyLayerMove();         // (the place this frame was drawn for)
+                std::memset(s_screenFb, 0, screenFrameBytes(s_screenW, s_screenH));
+                if (!drawn) return;
+                const auto at = [](u32 vi, u32 screen, u32 win) -> u32 {   // vi's 1920x1080 -> the frame's pixels
+                    const u32 p = s_screenW == cfg::ScreenWidth ? vi : (vi * 2u + 1u) / 3u;
+                    return std::min(p, screen - win);
+                };
+                const u32 x = at(cfg::LayerPosX, s_screenW, s_physW), y = at(cfg::LayerPosY, s_screenH, s_physH);
+                if (g_canvas8) copyWindow(reinterpret_cast<const u32*>(this->m_linearFb), s_physW, s_physH,
+                                          reinterpret_cast<u32*>(s_screenFb), s_screenW, x, y);
+                else           copyWindow<u16>(this->m_linearFb, s_physW, s_physH, s_screenFb, s_screenW, x, y);
+                uhBackendFrameWindow(static_cast<u16>(x), static_cast<u16>(y), s_physW, s_physH);
+            }
+            static size_t screenFrameBytes(u32 w, u32 h) { return static_cast<size_t>(w) * ((h + 127u) & ~127u) * (g_canvas8 ? sizeof(u32) : sizeof(u16)); }
+
+            // While one exists, drawing goes to the whole-screen frame, laid out in its 1280x720
+            // logical pixels (a notification)
+            struct ScreenFrameScope {
+                Renderer& r;
+                const bool on;
+                void* const fb;
+                const u16 w = cfg::FramebufferWidth, h = cfg::FramebufferHeight, pw = s_physW, ph = s_physH;
+                const u32 owv = offsetWidthVar;
+                const bool hd = s_hidpi;
+                explicit ScreenFrameScope(Renderer& rr) : r(rr), on(s_screenFb != nullptr), fb(rr.m_currentFramebuffer) {
+                    if (!on) return;
+                    r.composeScreenFrame();
+                    r.m_currentFramebuffer = s_screenFb;
+                    cfg::FramebufferWidth = 1280; cfg::FramebufferHeight = 720;
+                    s_physW = s_screenW; s_physH = s_screenH;
+                    offsetWidthVar = ((s_screenW / 2u) >> 4) << 3;
+                    s_hidpi = s_screenW != 1280;
+                }
+                ~ScreenFrameScope() {
+                    if (!on) return;
+                    r.m_currentFramebuffer = fb;
+                    cfg::FramebufferWidth = w; cfg::FramebufferHeight = h;
+                    s_physW = pw; s_physH = ph;
+                    offsetWidthVar = owv;
+                    s_hidpi = hd;
+                }
+                ScreenFrameScope(const ScreenFrameScope&) = delete;
+                ScreenFrameScope& operator=(const ScreenFrameScope&) = delete;
+            };
+
             static inline s8 s_ounceWallA = -1;   // wallpaper alpha drawn this frame, -1 = none
             // Full colour (as Switch 1's full-colour layer above 8 MB): the wallpaper is kept at 8
             // bits (ult::fullColorWallpaper) and the backend puts it under the frame as it copies
@@ -2524,6 +2679,217 @@ namespace tsl {
             }
             
             
+            // ---- RGBA8888 frame (g_canvas8) ----
+            // Fading: the opacity at 8 bits and the 4-bit limit a() clamps alphas to (set each frame
+            // by updateFade; kNoFade: not fading)
+            static constexpr u8 kNoFade = 0xFFu;
+            static inline u8 s_fade4 = kNoFade, s_fade8 = 255u;
+            // A colour given at 8 bits (withColor8888): what s_ink4 is drawn as meanwhile
+            static inline bool s_inkOn = false;
+            static inline u16  s_ink4 = 0;
+            static inline u32  s_ink8 = 0;
+
+            static inline bool inkIs(const Color& c) { return s_inkOn && c.rgba == s_ink4; }
+            static inline u32 color8(const Color& c) { return inkIs(c) ? s_ink8 : px8::expand(c.rgba); }
+            // Alpha a4 of colour c at 8 bits. An alpha that a() clamped to the fade's limit gets the
+            // fade's own 8-bit value (not the background's own alpha, which can equal the limit).
+            static inline u32 alpha8(const Color& c, const u32 a4) {
+                if (inkIs(c)) {
+                    const u32 a = s_ink8 >> 24;
+                    return s_fade4 != kNoFade && a > s_fade8 ? s_fade8 : a;
+                }
+                if (a4 == s_fade4 && a4 && a4 != tsl::defaultBackgroundColor.a) return s_fade8;
+                return a4 * 17u;
+            }
+            u32* fb32() const { return static_cast<u32*>(this->m_currentFramebuffer); }
+
+            static void fillRowSpan8(u32* fb, const u32 rowBase, s32 xs, const s32 xe, const Color& color) {
+                const u32 a = alpha8(color, color.a), c = (color8(color) & 0xFFFFFFu) | 0xFF000000u;
+                if (xs >= xe || !a) return;
+                const uint8x8_t inv = vdup_n_u8(static_cast<u8>(255u - a));
+                const uint16x8_t add = vmull_u8(vreinterpret_u8_u32(vdup_n_u32(c)), vdup_n_u8(static_cast<u8>(a)));
+                const uint32x4_t solid = vdupq_n_u32(c);
+                const auto one = [&](s32 x) {
+                    u32& d = fb[blockLinearOffset(static_cast<u32>(x), rowBase)];
+                    d = a == 255u ? c : px8::blend(d, c, a);
+                };
+                for (; xs < xe && (xs & 7); ++xs) one(xs);
+                for (; xs + 8 <= xe; xs += 8) {   // an aligned group of 8 pixels is contiguous
+                    u32* const p = fb + blockLinearOffset(static_cast<u32>(xs), rowBase);
+                    if (a == 255u) { vst1q_u32(p, solid); vst1q_u32(p + 4, solid); continue; }
+                    for (u32 k = 0; k < 8u; k += 4u) {
+                        const uint8x16_t d = vreinterpretq_u8_u32(vld1q_u32(p + k));
+                        const uint8x8_t lo = px8::div255(vmlal_u8(add, vget_low_u8(d), inv));
+                        const uint8x8_t hi = px8::div255(vmlal_u8(add, vget_high_u8(d), inv));
+                        vst1q_u32(p + k, vreinterpretq_u32_u8(vcombine_u8(lo, hi)));
+                    }
+                }
+                for (; xs < xe; ++xs) one(xs);
+            }
+
+            // Coverage bitmaps (glyphs) at 8 bits: out = dst (1 - ring) + colour fill, the alpha
+            // accumulates by ring (fill <= ring; the same bitmap for plain text). Both w x h.
+            [[gnu::noinline]] void renderCover8(const u8* const ring, const u8* const fill, const s32 w, const s32 h,
+                                                const s32 xPos, const s32 yPos, const Color& color, bool skipAlphaLimit) {
+                s32 x0 = std::max(0, xPos), y0 = std::max(0, yPos);
+                s32 x1 = std::min(static_cast<s32>(s_physW), xPos + w), y1 = std::min(static_cast<s32>(s_physH), yPos + h);
+                if (this->m_scissorDepth != 0) [[unlikely]] {
+                    const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
+                    x0 = std::max(x0, static_cast<s32>(sc.x));     y0 = std::max(y0, static_cast<s32>(sc.y));
+                    x1 = std::min(x1, static_cast<s32>(sc.x_max)); y1 = std::min(y1, static_cast<s32>(sc.y_max));
+                }
+                if (x0 >= x1 || y0 >= y1) return;
+                const u32 lim = skipAlphaLimit ? alpha8(color, color.a) : (s_fade4 != kNoFade ? s_fade8 : 255u);
+                const u32 inkA = inkIs(color) ? s_ink8 >> 24 : 255u;   // (an 8-bit colour's own alpha)
+                const u32 c = color8(color) | 0xFF000000u;
+                u32* const fb = this->fb32();
+                const uint8x8_t vLim = vdup_n_u8(static_cast<u8>(lim)), vInk = vdup_n_u8(static_cast<u8>(inkA));
+                const uint8x8_t v255 = vdup_n_u8(255u);
+                const uint8x8_t vC[3] = { vdup_n_u8(static_cast<u8>(c)), vdup_n_u8(static_cast<u8>(c >> 8)),
+                                          vdup_n_u8(static_cast<u8>(c >> 16)) };
+                // (plain text: a fully covered pixel takes the colour's own alpha, as at 4 bits)
+                const u32 solidA = ring == fill && !inkIs(color) ? color.a * 17u : 255u;
+                const uint8x8_t vSolidA = vdup_n_u8(static_cast<u8>(solidA));
+                const uint32x4_t vSolid = vdupq_n_u32((c & 0xFFFFFFu) | solidA << 24);
+                const auto group = [&](u32* const dst, uint8x8_t o, uint8x8_t f) __attribute__((always_inline)) {
+                    if (vget_lane_u64(vreinterpret_u64_u8(o), 0) == 0u) return;
+                    if (inkA != 255u) { o = px8::div255(vmull_u8(o, vInk)); f = px8::div255(vmull_u8(f, vInk)); }
+                    o = vmin_u8(o, vLim); f = vmin_u8(f, vLim);
+                    if (vget_lane_u64(vreinterpret_u64_u8(f), 0) == ~0ull) { vst1q_u32(dst, vSolid); vst1q_u32(dst + 4, vSolid); return; }
+                    uint8x8x4_t d = vld4_u8(reinterpret_cast<const u8*>(dst));
+                    const uint8x8_t inv = vsub_u8(v255, o);
+                    for (u32 k = 0; k < 3u; ++k) d.val[k] = px8::div255(vmlal_u8(vmull_u8(d.val[k], inv), vC[k], f));
+                    d.val[3] = px8::div255(vmlal_u8(vmull_u8(d.val[3], inv), v255, o));
+                    d.val[3] = vbsl_u8(vceq_u8(f, v255), vSolidA, d.val[3]);
+                    vst4_u8(reinterpret_cast<u8*>(dst), d);
+                };
+                const auto part = [&](const u8* row, s32 x) -> uint8x8_t {   // an edge group's coverage, 0 outside
+                    u64 v = 0;
+                    for (s32 k = 0; k < 8; ++k)
+                        if (x + k >= x0 && x + k < x1) v |= static_cast<u64>(row[x + k - xPos]) << (8u * static_cast<u32>(k));
+                    return vcreate_u8(v);
+                };
+                for (s32 y = y0; y < y1; ++y) {
+                    const u32 rowBase = blockLinearYPart(static_cast<u32>(y), offsetWidthVar);
+                    const u8* const rr = ring + static_cast<size_t>(y - yPos) * w;
+                    const u8* const fr = fill + static_cast<size_t>(y - yPos) * w;
+                    for (s32 x = x0 & ~7; x < x1; x += 8) {
+                        u32* const dst = fb + blockLinearOffset(static_cast<u32>(x), rowBase);
+                        if (x >= x0 && x + 8 <= x1) group(dst, vld1_u8(rr + (x - xPos)), vld1_u8(fr + (x - xPos)));
+                        else                        group(dst, part(rr, x), part(fr, x));
+                    }
+                }
+            }
+
+            // RGBA8888 straight, w x h, blended (drawBitmap)
+            void drawBitmap8(const s32 x, const s32 y, const s32 w, const s32 h, const u8* src) {
+                s32 x0 = std::max(0, x), y0 = std::max(0, y);
+                s32 x1 = std::min(static_cast<s32>(s_physW), x + w), y1 = std::min(static_cast<s32>(s_physH), y + h);
+                if (this->m_scissorDepth != 0) [[unlikely]] {
+                    const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
+                    x0 = std::max(x0, static_cast<s32>(sc.x));     y0 = std::max(y0, static_cast<s32>(sc.y));
+                    x1 = std::min(x1, static_cast<s32>(sc.x_max)); y1 = std::min(y1, static_cast<s32>(sc.y_max));
+                }
+                const u32 lim = s_fade4 != kNoFade ? s_fade8 : 255u;
+                for (s32 py = y0; py < y1; ++py) {
+                    const u32 rowBase = blockLinearYPart(static_cast<u32>(py), offsetWidthVar);
+                    const u8* p = src + (static_cast<size_t>(py - y) * w + static_cast<size_t>(x0 - x)) * 4u;
+                    for (s32 px = x0; px < x1; ++px, p += 4) {
+                        const u32 a = std::min<u32>(p[3], lim);
+                        if (!a) continue;
+                        u32 c;
+                        std::memcpy(&c, p, 4);
+                        u32& d = this->fb32()[blockLinearOffset(static_cast<u32>(px), rowBase)];
+                        d = a == 255u ? c : px8::blend(d, c, a);
+                    }
+                }
+            }
+
+            // Rows [r0, r1) of an RGBA4444 bitmap (drawBitmapRGBA4444's bytes: R|G, B|A) at (x, y)
+            void processBMPChunk8(const s32 x, const s32 y, const s32 w, const u8* data, const s32 r0, const s32 r1,
+                                  const u8 limit4, const bool preserveAlpha) {
+                s32 x0 = std::max(0, x), x1 = std::min(static_cast<s32>(s_physW), x + w);
+                s32 y0 = std::max(0, y + r0), y1 = std::min(static_cast<s32>(s_physH), y + r1);
+                if (this->m_scissorDepth != 0) [[unlikely]] {
+                    const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
+                    x0 = std::max(x0, static_cast<s32>(sc.x));     y0 = std::max(y0, static_cast<s32>(sc.y));
+                    x1 = std::min(x1, static_cast<s32>(sc.x_max)); y1 = std::min(y1, static_cast<s32>(sc.y_max));
+                }
+                const u32 lim = limit4 >= 15u ? 255u : limit4 * 17u;
+                const uint8x8_t m4 = vdup_n_u8(0x0Fu), v17 = vdup_n_u8(17u), v255 = vdup_n_u8(255u);
+                const uint8x8_t vLim = vdup_n_u8(static_cast<u8>(lim));
+                for (s32 py = y0; py < y1; ++py) {
+                    const u32 rowBase = blockLinearYPart(static_cast<u32>(py), offsetWidthVar);
+                    const u8* const row = data + static_cast<size_t>(py - y) * w * 2u;
+                    const auto one = [&](s32 px) {
+                        const u32 p1 = row[(px - x) * 2], p2 = row[(px - x) * 2 + 1];
+                        const u32 a = std::min((p2 & 15u) * 17u, lim);
+                        u32& d = this->fb32()[blockLinearOffset(static_cast<u32>(px), rowBase)];
+                        const u32 o = px8::blend(d, px8::pack((p1 >> 4) * 17u, (p1 & 15u) * 17u, (p2 >> 4) * 17u, 255u), a);
+                        d = preserveAlpha ? (o & 0xFFFFFFu) | (d & 0xFF000000u) : o;
+                    };
+                    s32 px = x0;
+                    for (; px < x1 && (px & 7); ++px) one(px);
+                    for (; px + 8 <= x1; px += 8) {
+                        const uint8x8x2_t v = vld2_u8(row + (px - x) * 2);
+                        const uint8x8_t a = vmin_u8(vmul_u8(vand_u8(v.val[1], m4), v17), vLim);
+                        if (vget_lane_u64(vreinterpret_u64_u8(a), 0) == 0u) continue;
+                        u8* const dst = reinterpret_cast<u8*>(this->fb32() + blockLinearOffset(static_cast<u32>(px), rowBase));
+                        uint8x8x4_t d = vld4_u8(dst);
+                        const uint8x8_t inv = vsub_u8(v255, a);
+                        const auto mix = [&](uint8x8_t dc, uint8x8_t sc) { return px8::div255(vmlal_u8(vmull_u8(dc, inv), sc, a)); };
+                        d.val[0] = mix(d.val[0], vmul_u8(vshr_n_u8(v.val[0], 4), v17));
+                        d.val[1] = mix(d.val[1], vmul_u8(vand_u8(v.val[0], m4), v17));
+                        d.val[2] = mix(d.val[2], vmul_u8(vshr_n_u8(v.val[1], 4), v17));
+                        if (!preserveAlpha) d.val[3] = mix(d.val[3], v255);
+                        vst4_u8(dst, d);
+                    }
+                    for (; px < x1; ++px) one(px);
+                }
+            }
+
+            // ---- For overlays ----
+            // Whether this overlay's frame is RGBA8888 (Switch 2 with enough memory). Always false on
+            // Switch 1. An overlay needs nothing for it: every drawing function uses it by itself.
+            static inline bool canvas8888() { return g_canvas8; }
+
+            // Draws with an RGBA8888 colour (R in the low byte: px8::pack(r, g, b, a)). fn gets the
+            // colour to hand to any drawing function, text included:
+            //     renderer->withColor8888(tsl::px8::pack(30, 144, 255, 128), [&](tsl::Color c) {
+            //         renderer->drawRoundedRect(x, y, w, h, 12, c);
+            //     });
+            // On an RGBA4444 frame it is the nearest 4-bit colour. While the overlay fades, its
+            // alpha is limited like any other (no a() needed).
+            template<typename Fn>
+            void withColor8888(const u32 rgba, Fn&& fn) {
+                const bool on = s_inkOn; const u16 c4 = s_ink4; const u32 c8 = s_ink8;
+                s_ink4 = px8::nearest4(rgba); s_ink8 = rgba; s_inkOn = g_canvas8;
+                fn(g_canvas8 ? Color(s_ink4) : a(Color(s_ink4)));
+                s_inkOn = on; s_ink4 = c4; s_ink8 = c8;
+            }
+
+            // A rounded rectangle (radius 0: square) with a vertical gradient between two RGBA8888
+            // colours, alpha included.
+            void drawGradientRect8888(s32 x, s32 y, s32 w, s32 h, s32 radius, const u32 top, const u32 bottom) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    hspan(x, w); hspan(y, h);
+                    drawGradientRect8888(x, y, w, h, hth(radius), top, bottom);
+                    return;
+                }
+            #endif
+                if (w <= 0 || h <= 0) return;
+                const s32 y0 = std::max(0, y), y1 = std::min(static_cast<s32>(s_physH), y + h);
+                for (s32 row = y0; row < y1; ++row) {
+                    const u32 t = h > 1 ? static_cast<u32>(row - y) * 256u / static_cast<u32>(h - 1) : 0u;
+                    u32 c = 0;
+                    for (u32 k = 0; k < 32u; k += 8u)
+                        c |= (((top >> k & 255u) * (256u - t) + (bottom >> k & 255u) * t + 128u) >> 8) << k;
+                    withColor8888(c, [&](const Color& cc) { processRoundedRectChunk(this, x, y, w, h, radius, cc, row, row + 1); });
+                }
+            }
+
             // Drawing functions
             
             /**
@@ -2545,12 +2911,15 @@ namespace tsl {
             #endif
                 const u32 offset = this->getPixelOffset(x, y);
                 if (offset != UINT32_MAX) [[likely]] {
-                    Color* framebuffer = static_cast<Color*>(this->m_currentFramebuffer);
-                    framebuffer[offset] = color;
+                    this->setPixelAtOffset(offset, color);
                 }
             }
 
             inline void setPixelAtOffset(const u32 offset, const Color& color) {
+                if (g_canvas8) {
+                    this->fb32()[offset] = (color8(color) & 0xFFFFFFu) | alpha8(color, color.a) << 24;
+                    return;
+                }
                 Color* framebuffer = static_cast<Color*>(this->m_currentFramebuffer);
                 framebuffer[offset] = color;
             }
@@ -2630,6 +2999,7 @@ namespace tsl {
                 // clear the frame to alpha 0). Over an opaque background alpha stays 15. (blend4444)
                 u16* const fb16 = static_cast<u16*>(this->m_currentFramebuffer);
                 const u32 a = color.a;
+                if (g_canvas8) { blendPixelDirect(fb16, offset, color, static_cast<u8>(a)); return; }
                 fb16[offset] = blend4444(fb16[offset], blendKey(color.rgba, a), a);
             }
             
@@ -2652,6 +3022,7 @@ namespace tsl {
                 // Shape blend, divided by 15 (not 16): see div15r and blend4444.
                 u16* const fb16 = static_cast<u16*>(this->m_currentFramebuffer);
                 const u32 a = color.a;
+                if (g_canvas8) { blendPixelDirect(fb16, offset, color, static_cast<u8>(a)); return; }
                 fb16[offset] = blend4444(fb16[offset], blendKey(color.rgba, a), a);
             }
 
@@ -2729,10 +3100,13 @@ namespace tsl {
             // returns, on 4 stacks reserved once (first use), so a draw allocates nothing. 8 KB each:
             // the deepest job (full-colour compose rows + glassRow4x) needs ~1.1 KB, and libnx keeps
             // the thread's reent + TLS (~1-2 KB) at the top. Priority 0x3B, any of the process's cores
-            // (none with a single core: the parts then run on the calling thread).
+            // (Switch 1's 0-3, Switch 2's 0-7: see plugin_cores.h). With fewer than two (migration's
+            // policy) none are made: they would only take turns with the calling thread, which runs
+            // the parts.
             static constexpr size_t kHelperStackSize = 0x2000;
             static inline u8* s_helperStacks = nullptr;
-            static inline u64 s_helperCores = 0;
+            static inline u32 s_helperCores = 0;
+            static inline int s_helperPrio = 0;        // 0: not read yet
             static inline bool s_helperBusy = false;   // stacks in use: a nested call runs inline
 
             // Runs job(ctx, 0) .. job(ctx, n - 1) (n <= 4, ult::numThreads) on the helper threads and
@@ -2742,20 +3116,29 @@ namespace tsl {
             using HelperJob = void (*)(const void* ctx, u32 part);
         #if USING_LIVE_LOGGING_DIRECTIVE
             // Live log: ticks the helper threads ran on each core (frame log, per frame)
-            static inline std::atomic<u64> s_helperCoreTicks[4] = {};
+            static inline std::atomic<u64> s_helperCoreTicks[PLUGIN_CORE_COUNT] = {};
         #endif
+            // The core a helper starts on, before it may move to any (Switch 2: one each, so they are
+            // spread even where the policy does not let a thread's cores be changed)
+            static s32 helperCore(u32 i) {
+            #if defined(__SWITCH2__)
+                return i ? pluginOtherCore(static_cast<s32>(svcGetCurrentProcessorNumber()), static_cast<int>(i) - 1)
+                         : static_cast<s32>(svcGetCurrentProcessorNumber());
+            #else
+                (void)i;
+                return -2;
+            #endif
+            }
             [[gnu::noinline]] static void runParallelImpl(u32 n, HelperJob job, const void* ctx) {
                 struct Part { HelperJob job; const void* ctx; u32 i; };
                 Thread th[4];
                 Part part[4];
                 bool started[4] = {};
                 if (n > 4u) n = 4u;
-                if (!s_helperCores) {
-                    if (R_FAILED(svcGetInfo(&s_helperCores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || !s_helperCores)
-                        s_helperCores = 0xF;   // unknown: threads, as before
+                if (!s_helperPrio) {
+                    s_helperCores = pluginCores();
+                    s_helperPrio = pluginPriority(0x3B);
                 }
-                // A single core (a kaiHEN plugin on Switch 2): threads would only take turns with
-                // this one, so the parts run here
                 const bool multiCore = (s_helperCores & (s_helperCores - 1)) != 0;
                 if (multiCore && !s_helperStacks && !s_helperBusy)
                     s_helperStacks = static_cast<u8*>(aligned_alloc(0x1000, 4 * kHelperStackSize));
@@ -2768,15 +3151,15 @@ namespace tsl {
                             pt->job(pt->ctx, pt->i);
                         #if USING_LIVE_LOGGING_DIRECTIVE
                             if (ult::glassLog)
-                                for (u64 c = 0; c < 4; ++c) {
+                                for (u64 c = 0; c < PLUGIN_CORE_COUNT; ++c) {
                                     u64 v = 0;
                                     if (R_SUCCEEDED(svcGetInfo(&v, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, c)))
                                         s_helperCoreTicks[c].fetch_add(v, std::memory_order_relaxed);
                                 }
                         #endif
-                        }, &part[i], s_helperStacks + i * kHelperStackSize, kHelperStackSize, 0x3B, -2)))
+                        }, &part[i], s_helperStacks + i * kHelperStackSize, kHelperStackSize, s_helperPrio, helperCore(i))))
                         continue;
-                    svcSetThreadCoreMask(th[i].handle, -1, s_helperCores);
+                    pluginThreadFloat(th[i].handle, s_helperCores);
                     if (R_SUCCEEDED(threadStart(&th[i]))) started[i] = true;
                     else threadClose(&th[i]);
                 }
@@ -3195,9 +3578,9 @@ namespace tsl {
                                         if (sx*sx + sy*sy <= r2) ++cnt;
                                     }
                                     if (cnt)
-                                        blendPixelDirect(fb16, blockLinearOffset((u32)xc, rowBase),
+                                        blendPixelAA(fb16, blockLinearOffset((u32)xc, rowBase),
                                             switch2WheelColorAtCircle(*wheel, xc, yc, centerX, centerY),
-                                            (u8)((base_a * cnt + 4) / 8));
+                                            (u8)((base_a * cnt + 4) / 8), base_a, [&] { return r_f + 0.5f - sqrtf(d2); });
                                 }
                             }
                         }
@@ -3229,8 +3612,8 @@ namespace tsl {
                                         const float sx = px + kSamples[s][0], sy = py + kSamples[s][1];
                                         if (sx*sx + sy*sy <= r2) ++cnt;
                                     }
-                                    if (cnt) blendPixelDirect(fb16, blockLinearOffset((u32)xc, rowBase),
-                                                              color, (u8)((base_a * cnt + 4) / 8));
+                                    if (cnt) blendPixelAA(fb16, blockLinearOffset((u32)xc, rowBase), color,
+                                                          (u8)((base_a * cnt + 4) / 8), base_a, [&] { return r_f + 0.5f - sqrtf(d2); });
                                 }
                             }
                         }
@@ -3259,8 +3642,9 @@ namespace tsl {
                                     const float sd2 = sx*sx + sy*sy;
                                     if (sd2 >= inner_r2 && sd2 <= r2) ++cnt;
                                 }
-                                if (cnt) blendPixelDirect(fb16, blockLinearOffset((u32)xc, rowBase),
-                                                          color, (u8)((base_a * cnt + 4) / 8));
+                                if (cnt) blendPixelAA(fb16, blockLinearOffset((u32)xc, rowBase), color,
+                                                      (u8)((base_a * cnt + 4) / 8), base_a,
+                                                      [&] { const float d = sqrtf(d2); return std::min(r_f + 0.5f - d, d - r_f + 1.5f); });
                             }
                         }
                     }
@@ -3338,7 +3722,7 @@ namespace tsl {
                             if (cov > 1.0f) cov = 1.0f;
                             if (cov > 0.0f) {
                                 const u8 aa = static_cast<u8>(base_a * cov + 0.5f);
-                                if (aa) blendPixelDirect(fb16, blockLinearOffset((u32)xc, rowBase), color, aa);
+                                blendPixelAA(fb16, blockLinearOffset((u32)xc, rowBase), color, aa, base_a, [&] { return cov; });
                             }
                         }
                     }
@@ -3351,11 +3735,36 @@ namespace tsl {
             // are built 4 columns at a time with NEON (switch2WheelDither's base + offset, clamp,
             // truncate), then each bar row is copied from its phase's row: opaque rows 8 px at a
             // time, anti-aliased edge rows through blendPixelDirect. Uses 2.5 KB of stack.
-            struct WheelBarRow { u32 rowBase; s32 py; u8 a; bool top; };
+            struct WheelBarRow { u32 rowBase; s32 py; u8 a; bool top; u8 a8; };   // a8: at 8 bits (g_canvas8)
             template <typename BaseAt>
             static void drawWheelBars(u16* fb16, const WheelBarRow* rows, u32 nRows, s32 mx0, s32 mx1,
                                       s32 topPy, s32 botPy, bool anyTop, bool anyBot, BaseAt&& baseAt) {
                 static constexpr s32 kChunk = 64;
+                if (g_canvas8) {   // 256 levels: one row of colours per bar, no dithering
+                    u32* const fb = reinterpret_cast<u32*>(fb16);
+                    for (s32 c0 = mx0; c0 < mx1; ) {
+                        const s32 c1 = std::min(mx1, (c0 & ~(kChunk - 1)) + kChunk);
+                        u32 col[2][kChunk];
+                        for (u32 bar = 0; bar < 2; ++bar) {
+                            if (!(bar == 0 ? anyTop : anyBot)) continue;
+                            for (s32 px = c0; px < c1; ++px) {
+                                float b3[3];
+                                baseAt(px, bar == 0 ? topPy : botPy, b3);
+                                col[bar][px - c0] = switch2WheelDither(b3, px, 0).c8;
+                            }
+                        }
+                        for (u32 k = 0; k < nRows; ++k) {
+                            const u32* const src = col[rows[k].top ? 0 : 1];
+                            const u32 a = rows[k].a8;
+                            for (s32 px = c0; px < c1; ++px) {
+                                u32& d = fb[blockLinearOffset(static_cast<u32>(px), rows[k].rowBase)];
+                                d = a == 255u ? src[px - c0] : px8::blend(d, src[px - c0], a);
+                            }
+                        }
+                        c0 = c1;
+                    }
+                    return;
+                }
                 // switch2WheelDither computes base + (bayer / 15 - 0.5) + 0.5, which -ffast-math contracts
                 // to one fused multiply-add, base + bayer * (1 / 15). The same fused operation is used here
                 // so the bars match the per-pixel code bit for bit (two separate additions would differ by
@@ -3504,7 +3913,7 @@ namespace tsl {
                         else              s = 0.75f + (static_cast<float>(by - py) / perimH) * 0.25f;
                         s -= wheel->rotFrac;
                         s -= floorf(s);
-                        const Color wc = switch2WheelColorFromS(*wheel, s, px, py);
+                        const Ink wc = switch2WheelColorFromS(*wheel, s, px, py);
                         blendPixelDirect(fb16, blockLinearOffset(static_cast<u32>(px), rb), wc, base_a);
                     }
                 };
@@ -3709,7 +4118,7 @@ namespace tsl {
                     // cxL/cxR/cyT/cyB already computed above (shared with the Switch1 path).
                     Switch2Anchors an;
                     if (wheel != nullptr) switch2WheelResolve(*wheel, an);
-                    auto switch2WheelColorAtAn = [&](s32 px, s32 py) __attribute__((always_inline)) -> Color {
+                    auto switch2WheelColorAtAn = [&](s32 px, s32 py) __attribute__((always_inline)) -> Ink {
                         float b3[3];
                         switch2WheelBaseFromAnchors(an, switch2WheelSAt(*wheel, px, py, cxL, cxR, ccyT, ccyB, Ri), b3);
                         return switch2WheelDither(b3, px, py);
@@ -3742,10 +4151,11 @@ namespace tsl {
                             const float c_mid   = outer_m * inner_m;
                             if (!(c_mid > 0.0f)) continue;
                             const u8 alpha_mid = static_cast<u8>(base_a * c_mid + 0.5f);
-                            if (alpha_mid == 0u) continue;
+                            const u8 alpha_mid8 = static_cast<u8>(static_cast<float>(alpha8(Color(0xFFFFu), base_a)) * c_mid + 0.5f);
+                            if ((g_canvas8 ? alpha_mid8 : alpha_mid) == 0u) continue;
                             if (nRows == kMaxMidRows) { fits = false; break; }
                             const bool top = py <= ccyT;
-                            rows[nRows++] = { blockLinearYPart(static_cast<u32>(py), owv), py, alpha_mid, top };
+                            rows[nRows++] = { blockLinearYPart(static_cast<u32>(py), owv), py, alpha_mid, top, alpha_mid8 };
                             if (top) { anyTop = true; topPy = py; } else { anyBot = true; botPy = py; }
                         }
                         if (fits) {
@@ -3784,20 +4194,20 @@ namespace tsl {
                                 const float c_mid   = outer_m * inner_m;
                                 if (c_mid > 0.0f) {
                                     const u8 alpha_mid = static_cast<u8>(base_a * c_mid + 0.5f);
-                                    if (alpha_mid > 0u) {
+                                    if (g_canvas8 || alpha_mid > 0u) {
                                         const s32 mx0 = std::max(cxL + 1, sc_x);
                                         const s32 mx1 = std::min(cxR,     sc_xe);
                                         if (wheel != nullptr) {
                                             if (!midDone)
                                             for (s32 px = mx0; px < mx1; ++px) {
-                                                const Color wc = switch2WheelColorAtAn(px, py);
-                                                blendPixelDirect(fb16, blockLinearOffset(static_cast<u32>(px), rowBase), wc, alpha_mid);
+                                                const Ink wc = switch2WheelColorAtAn(px, py);
+                                                blendPixelAA(fb16, blockLinearOffset(static_cast<u32>(px), rowBase), wc, alpha_mid, base_a, [&] { return c_mid; });
                                             }
-                                        } else if (alpha_mid == base_a) {
+                                        } else if (alpha_mid == base_a && (!g_canvas8 || c_mid >= 1.0f)) {
                                             fillRowSpanNEON(fb16, rowBase, mx0, mx1, highlightColor);
                                         } else {
                                             for (s32 px = mx0; px < mx1; ++px)
-                                                blendPixelDirect(fb16, blockLinearOffset(static_cast<u32>(px), rowBase), highlightColor, alpha_mid);
+                                                blendPixelAA(fb16, blockLinearOffset(static_cast<u32>(px), rowBase), highlightColor, alpha_mid, base_a, [&] { return c_mid; });
                                         }
                                     }
                                 }
@@ -3840,8 +4250,8 @@ namespace tsl {
                                 const float cov     = outer_t * inner_t;
                                 if (cov <= 0.0f) continue;
                                 const u8 alpha = static_cast<u8>(base_a * cov + 0.5f);
-                                if (alpha > 0u) {
-                                    Color pc = highlightColor;
+                                if (g_canvas8 || alpha > 0u) {
+                                    Ink pc = highlightColor;
                                     if ((sideZone || cornerZone) && dx >= 1) {
                                         if (!sideHave[side]) {
                                             float sPos;
@@ -3860,7 +4270,7 @@ namespace tsl {
                                     } else if (wheel != nullptr) {
                                         pc = switch2WheelColorAtAn(px, py);
                                     }
-                                    blendPixelDirect(fb16, blockLinearOffset(static_cast<u32>(px), rowBase), pc, alpha);
+                                    blendPixelAA(fb16, blockLinearOffset(static_cast<u32>(px), rowBase), pc, alpha, base_a, [&] { return cov; });
                                 }
                             }
                         }
@@ -3869,7 +4279,32 @@ namespace tsl {
 
             }
             
+            // One pixel at an 8-bit alpha (g_canvas8)
+            ALWAYS_INLINE static void blendPixel8(u16* fb16, u32 off, u32 c8, u32 a8) noexcept {
+                u32& d = reinterpret_cast<u32*>(fb16)[off];
+                d = a8 >= 255u ? (c8 | 0xFF000000u) : px8::blend(d, c8, a8);
+            }
+            // A shape's edge pixel: a4 = its alpha on an RGBA4444 frame; on an RGBA8888 one, the
+            // colour's alpha (base_a) times the coverage cov() (clamped to 0..1).
+            template<typename Cov>
+            ALWAYS_INLINE static void blendPixelAA(u16* fb16, u32 off, const Ink& ink, u8 a4, u8 base_a, Cov&& cov) noexcept {
+                if (g_canvas8) {
+                    const float c = std::min(1.0f, std::max(0.0f, static_cast<float>(cov())));
+                    const u32 a = alpha8(ink.c, base_a);
+                    blendPixel8(fb16, off, ink.c8 ? ink.c8 : color8(ink.c), static_cast<u32>(static_cast<float>(a) * c + 0.5f));
+                    return;
+                }
+                if (a4) blendPixelDirect(fb16, off, ink.c, a4);
+            }
+            ALWAYS_INLINE static void blendPixelDirect(u16* fb16, u32 off, const Ink& ink, u8 a) noexcept {
+                if (ink.c8) blendPixel8(fb16, off, ink.c8, alpha8(ink.c, a));
+                else        blendPixelDirect(fb16, off, ink.c, a);
+            }
             ALWAYS_INLINE static void blendPixelDirect(u16* fb16, u32 off, const Color& color, u8 a) noexcept {
+                if (g_canvas8) {
+                    blendPixel8(fb16, off, color8(color), a == color.a ? alpha8(color, a) : a * 17u);
+                    return;
+                }
                 if (a == 0xFu) {
                     reinterpret_cast<Color*>(fb16)[off] = color;
                 } else {
@@ -3886,6 +4321,13 @@ namespace tsl {
                                                       long long dy1sq, long long dy2sq,
                                                       long long r2_scaled,
                                                       const Color& color, u8 base_a) noexcept {
+                if (g_canvas8) {   // the edge by its distance from the circle (all in half pixels)
+                    const float dx = static_cast<float>(px2 - cx2), dy = static_cast<float>(dy1sq - dy2sq) * 0.25f;
+                    const float cov = (sqrtf(static_cast<float>(r2_scaled)) + 1.0f - sqrtf(dx * dx + dy * dy)) * 0.5f;
+                    if (cov > 0.0f)
+                        blendPixelAA(fb16, blockLinearOffset(static_cast<u32>(xp), rowBase), color, base_a, base_a, [&] { return cov; });
+                    return;
+                }
                 const long long dx1 = px2 + 1 - cx2,  dx2 = px2 - 1 - cx2;
                 const long long dx1sq = dx1*dx1, dx2sq = dx2*dx2;
                 const int hits = (int)(dx1sq+dy1sq <= r2_scaled)
@@ -3908,6 +4350,7 @@ namespace tsl {
                                                       const Color& color) {
                 const s32 span = xe - xs;
                 if (span <= 0) return;
+                if (g_canvas8) { fillRowSpan8(reinterpret_cast<u32*>(fb16), rowBase, xs, xe, color); return; }
                 const u32 bpX     = static_cast<u32>(xs);
                 const s32 prologue = static_cast<s32>((8u - (bpX & 7u)) & 7u);
                 const s32 pe      = std::min(prologue, span);
@@ -3979,6 +4422,15 @@ namespace tsl {
             // prefetcher, so otherwise every line is a stall in turn. One 64-byte line holds 16
             // pixels of a row pair. Only a hint: it changes no pixel and never faults.
             [[gnu::noinline]] static void prefetchArea(const u16* fb16, s32 x0, s32 x1, s32 y0, s32 y1) noexcept {
+                if (g_canvas8) {   // (a line holds 8 pixels of a row pair)
+                    const u32* const fb = reinterpret_cast<const u32*>(fb16);
+                    for (s32 py = y0 & ~1; py < y1; py += 2) {
+                        const u32 rb = blockLinearYPart(static_cast<u32>(py), offsetWidthVar);
+                        for (s32 px = x0 & ~7; px < x1; px += 8)
+                            __builtin_prefetch(fb + blockLinearOffset(static_cast<u32>(px), rb), 1, 3);
+                    }
+                    return;
+                }
                 for (s32 py = y0 & ~1; py < y1; py += 2) {
                     const u32 rb = blockLinearYPart(static_cast<u32>(py), offsetWidthVar);
                     for (s32 px = x0 & ~15; px < x1; px += 16)
@@ -4290,8 +4742,8 @@ namespace tsl {
                         } else if (d2 <= aa_thresh) {
                             const float alpha = r_f + 1.0f - sqrtf(d2);  // 1.0→0.0 over [r, r+1]
                             if (alpha > 0.0f)
-                                blendPixelDirect(fb16, off, color,
-                                    static_cast<u8>(base_a * alpha + 0.5f));
+                                blendPixelAA(fb16, off, color,
+                                    static_cast<u8>(base_a * alpha + 0.5f), base_a, [&] { return alpha; });
                         }
                     };
 
@@ -4389,7 +4841,7 @@ namespace tsl {
 
                 Switch2Anchors an;
                 if (wheel != nullptr) switch2WheelResolve(*wheel, an);
-                auto pillColorAn = [&](s32 px, s32 py) __attribute__((always_inline)) -> Color {
+                auto pillColorAn = [&](s32 px, s32 py) __attribute__((always_inline)) -> Ink {
                     float b3[3];
                     switch2WheelBaseFromAnchors(an, switch2WheelSAtPill(*wheel, px, py, corner_x_left, corner_x_right, corner_y_top, corner_y_bot), b3);
                     return switch2WheelDither(b3, px, py);
@@ -4405,7 +4857,7 @@ namespace tsl {
                 const bool phiHit = wheel != nullptr && s_phi.set && __builtin_memcmp(s_phi.key, phiKey, sizeof(phiKey)) == 0;
                 u32 phiIdx = 0;
                 if (wheel != nullptr && !phiHit) { __builtin_memcpy(s_phi.key, phiKey, sizeof(phiKey)); s_phi.n = 0; s_phi.set = false; }
-                auto pillCapColorAn = [&](s32 px, s32 py) __attribute__((always_inline)) -> Color {
+                auto pillCapColorAn = [&](s32 px, s32 py) __attribute__((always_inline)) -> Ink {
                     float b3[3];
                     const u32 i = phiIdx++;
                     float* const slot = i < 1536u ? &s_phi.phi[i] : nullptr;
@@ -4435,7 +4887,7 @@ namespace tsl {
                         if (nRows == kMaxMidRows) { fits = false; break; }
                         const bool top = static_cast<float>(yc) <= pivot;
                         rows[nRows++] = { blockLinearYPart(static_cast<u32>(yc), offsetWidthVar), yc,
-                                          static_cast<u8>(base_a * combined_mid + 0.5f), top };
+                                          static_cast<u8>(base_a * combined_mid + 0.5f), top, static_cast<u8>(static_cast<float>(alpha8(Color(0xFFFFu), base_a)) * combined_mid + 0.5f) };
                         if (top) { anyTop = true; topPy = yc; } else { anyBot = true; botPy = yc; }
                     }
                     if (fits) {
@@ -4465,7 +4917,7 @@ namespace tsl {
                         if (ls < le) {
                             if (wheel != nullptr) {
                                 for (s32 xi = ls; xi < le; ++xi) {
-                                    const Color wc = pillColorAn(xi, yc);
+                                    const Ink wc = pillColorAn(xi, yc);
                                     const u32 off = blockLinearOffset(static_cast<u32>(xi), rowBase);
                                     blendPixelDirect(fb16, off, wc, base_a);
                                 }
@@ -4479,7 +4931,7 @@ namespace tsl {
                         if (rs < re) {
                             if (wheel != nullptr) {
                                 for (s32 xi = rs; xi < re; ++xi) {
-                                    const Color wc = pillColorAn(xi, yc);
+                                    const Ink wc = pillColorAn(xi, yc);
                                     const u32 off = blockLinearOffset(static_cast<u32>(xi), rowBase);
                                     blendPixelDirect(fb16, off, wc, base_a);
                                 }
@@ -4524,12 +4976,12 @@ namespace tsl {
 
                         const u32 off   = blockLinearOffset(static_cast<u32>(xc_), rowBase);
                         const u8  alpha = static_cast<u8>(base_a * combined + 0.5f);
-                        if (alpha > 0u) {
+                        if (g_canvas8 || alpha > 0u) {
                             if (wheel != nullptr) {
-                                const Color wc = pillCapColorAn(xc_, yc);
-                                blendPixelDirect(fb16, off, wc, alpha);
+                                const Ink wc = pillCapColorAn(xc_, yc);
+                                blendPixelAA(fb16, off, wc, alpha, base_a, [&] { return combined; });
                             } else {
-                                blendPixelDirect(fb16, off, color, alpha);
+                                blendPixelAA(fb16, off, color, alpha, base_a, [&] { return combined; });
                             }
                         }
                     };
@@ -4564,10 +5016,10 @@ namespace tsl {
                             for (s32 xi = xc; xi < mid_end; ++xi) {
                                 const u32 off = blockLinearOffset(static_cast<u32>(xi), rowBase);
                                 if (wheel != nullptr) {
-                                    const Color wc = pillColorAn(xi, yc);
-                                    blendPixelDirect(fb16, off, wc, mid_alpha);
+                                    const Ink wc = pillColorAn(xi, yc);
+                                    blendPixelAA(fb16, off, wc, mid_alpha, base_a, [&] { return combined_mid; });
                                 } else {
-                                    blendPixelDirect(fb16, off, color, mid_alpha);
+                                    blendPixelAA(fb16, off, color, mid_alpha, base_a, [&] { return combined_mid; });
                                 }
                             }
                         }
@@ -4604,6 +5056,11 @@ namespace tsl {
             inline void processBMPChunk(const u32 x, const u32 y, const s32 imageW, const u8* preprocessedData,
                                         const s32 startRow, const s32 endRow, const u8 globalAlphaLimit,
                                         const bool preserveAlpha = false) {
+                if (g_canvas8) {
+                    processBMPChunk8(static_cast<s32>(x), static_cast<s32>(y), imageW, preprocessedData, startRow, endRow,
+                                     globalAlphaLimit, preserveAlpha);
+                    return;
+                }
                 
                 const s32 bytesPerRow = imageW * 2;
 
@@ -4990,6 +5447,22 @@ namespace tsl {
                 drawBitmapRGBA4444(static_cast<u32>(x), static_cast<u32>(y), dw, dh, data, opacity, preserveAlpha);
             }
 
+            /**
+             * @brief drawBitmapRGBA4444Native for an RGBA8888 image: dw x dh pixels at the drawing
+             * resolution (see physLength), drawn 1:1 with its top-left at the logical (x, y).
+             */
+            inline void drawBitmapNative(s32 x, s32 y, s32 dw, s32 dh, const u8* rgba) {
+                if (!rgba) return;
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    drawBitmap(hpx(x), hpx(y), dw, dh, rgba);
+                    return;
+                }
+            #endif
+                drawBitmap(x, y, dw, dh, rgba);
+            }
+
             // --- Draw bitmap RGBA4444 ---
             inline void drawBitmapRGBA4444(const u32 x, const u32 y, const u32 imageW, const u32 imageH,
                                            const u8* preprocessedData, float opacity = 1.0f, bool preserveAlpha = false) {
@@ -5188,7 +5661,7 @@ namespace tsl {
                         const u8* px = ult::wallpaperData.data();
                         u64 key = ult::wallpaperGeneration.load(std::memory_order_acquire);
                         // Colour sliders in live preview: their values applied to a copy (made again
-                        // only when a value or the picture changes; one core draws everything here).
+                        // only when a value or the picture changes).
                         // No room for the copy: the picture as it is until the preview ends.
                         bool adjOn = false;
                         if (ult::wallpaperAdjustLive.load(std::memory_order_acquire)) {
@@ -5222,7 +5695,14 @@ namespace tsl {
                                         }
                                         std::memcpy(s_ounceAdj8, ult::wallpaperData.data(), n);
                                         ult::inPlot.store(false, std::memory_order_release);
-                                        ult::wallAdjBuffer(wa, s_ounceAdj8, n / 3u);
+                                        // Shared by the helpers in whole groups of 8 pixels (as wallAdjBuffer takes
+                                        // them); the last part has the rest
+                                        const u32 groups = static_cast<u32>(n / 24u);
+                                        dispatchRowChunks(groups, [&](u32 g0, u32 g1) {
+                                            const size_t p0 = size_t(g0) * 8u;
+                                            const size_t p1 = g1 == groups ? n / 3u : size_t(g1) * 8u;
+                                            ult::wallAdjBuffer(wa, s_ounceAdj8 + p0 * 3u, p1 - p0);
+                                        });
                                         s_ounceAdj8Key = adjKey;
                                         s_ounceAdj8Valid = true;
                                     }
@@ -5269,6 +5749,9 @@ namespace tsl {
                         return;
                     }
                 }
+                // The 4-bit wallpaper below is only for an RGBA4444 frame (init() keeps that one when
+                // the wallpaper is not in full colour)
+                if (g_canvas8) { this->fillScreen(a(tsl::defaultBackgroundColor)); return; }
             #endif
 
                 // Full-colour output with an 8-bit wallpaper (pre-multiplied RGB, 3 B/px):
@@ -5387,7 +5870,7 @@ namespace tsl {
                         if (s_adjOn) adj = s_adjLut;
                     }
                 #ifdef ULTRAHAND_OUNCE_BACKEND
-                    // Switch 2 (one core for the whole overlay): the adjusted wallpaper is kept, so a
+                    // Switch 2: the adjusted wallpaper is kept, so a
                     // frame costs what it does outside the live preview. It is made again only when
                     // a slider moves or the picture changes (an animated wallpaper's new frame bumps
                     // ult::wallpaperGeneration; anim::frame runs on this thread before the draw), and
@@ -5415,8 +5898,10 @@ namespace tsl {
                             const u32 gen = ult::wallpaperGeneration.load(std::memory_order_acquire);
                             if (!s_adjPicValid || gen != s_adjPicGen || std::memcmp(v, s_adjPicKey, sizeof(v)) != 0) {
                                 const u16* const in = reinterpret_cast<const u16*>(src_base);
-                                const size_t n = wallBytes / 2u;
-                                for (size_t i = 0; i < n; ++i) s_adjPic[i] = ult::wallLut4444(adj, in[i]);
+                                u16* const out = s_adjPic;
+                                dispatchRowChunks(static_cast<u32>(wallBytes / 2u), [&](u32 i0, u32 i1) {
+                                    for (u32 i = i0; i < i1; ++i) out[i] = ult::wallLut4444(adj, in[i]);
+                                });
                                 s_adjPicGen = gen;
                                 std::memcpy(s_adjPicKey, v, sizeof(v));
                                 s_adjPicValid = true;
@@ -7477,6 +7962,8 @@ namespace tsl {
             #endif
                 if (w <= 0 || h <= 0) [[unlikely]] return;
                 
+                if (g_canvas8) { drawBitmap8(x, y, w, h, bmp); return; }
+
                 const u8* __restrict__ src = bmp;
                 
                 // Pre-compute alpha limit once using global opacity
@@ -7539,6 +8026,17 @@ namespace tsl {
              * @param color Color
              */
             inline void fillScreen(const Color& color) {
+                if (g_canvas8) {
+                    u32* const fb = this->fb32();
+                    const size_t n = this->m_framebuffer.fb_size >> 2u;
+                    const u32 v = (color8(color) & 0xFFFFFFu) | alpha8(color, color.a) << 24;
+                    if (!v) { std::memset(fb, 0, n << 2u); return; }
+                    const uint32x4_t vc = vdupq_n_u32(v);
+                    size_t i = 0;
+                    for (; i + 4u <= n; i += 4u) vst1q_u32(fb + i, vc);
+                    for (; i < n; ++i)            fb[i] = v;
+                    return;
+                }
                 // std::fill_n at -Os compiles to a scalar loop (auto-vectorisation is
                 // disabled at -Os).  An explicit NEON loop processes 8 u16 pixels per
                 // iteration — same loop-body instruction count, 8× fewer iterations.
@@ -8087,8 +8585,7 @@ namespace tsl {
             void updateLayerSize() {
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 layoutLayer(0, 0);
-                uhBackendSetLayerPos(static_cast<int16_t>(cfg::LayerPosX),
-                                     static_cast<int16_t>(cfg::LayerPosY));
+                ouncePlaceLayer();
                 return;
             #endif
                 const auto [horizontalUnderscanPixels, verticalUnderscanPixels] = getUnderscanPixels();
@@ -8144,8 +8641,7 @@ namespace tsl {
                 cfg::LayerPosX = x;
                 cfg::LayerPosY = y;
             #ifdef ULTRAHAND_OUNCE_BACKEND
-                uhBackendSetLayerPos(static_cast<int16_t>(cfg::LayerPosX),
-                                     static_cast<int16_t>(cfg::LayerPosY));
+                ouncePlaceLayer();
             #elif ULT_GLASS_REGIONS
                 // Panels (Status Monitor's movable modes, UltraGB's Free 3x): the new place is used at once
                 // (cfg::LayerPosX / Y, so this frame's panel glass is made for it) but given to vi only in
@@ -8165,8 +8661,7 @@ namespace tsl {
                 if (s_layerPosPending) {
                     s_layerPosPending = false;
                 #ifdef ULTRAHAND_OUNCE_BACKEND
-                    uhBackendSetLayerPos(static_cast<int16_t>(cfg::LayerPosX),
-                                         static_cast<int16_t>(cfg::LayerPosY));
+                    ouncePlaceLayer();
                 #else
                     ASSERT_FATAL(viSetLayerPosition(&this->m_layer, cfg::LayerPosX, cfg::LayerPosY));
                 #endif
@@ -8535,7 +9030,9 @@ namespace tsl {
                 constexpr s32 kPad = 2;
                 const s32 w = g->width, h = g->height, W = w + 2 * kPad, H = h + 2 * kPad;
                 float* const d2 = glyphEdgeDist2(g, kPad, kTextBorderPx + 1.0f);
-                u8* const box = d2 ? static_cast<u8*>(malloc(static_cast<size_t>(W) * H)) : nullptr;
+                // (RGBA8888 frame: two 8-bit planes, ring then letter, instead of 4 + 4 bits)
+                const s32 planes = g_canvas8 ? 2 : 1;
+                u8* const box = d2 ? static_cast<u8*>(malloc(static_cast<size_t>(W) * H * planes)) : nullptr;
                 if (!box) { free(d2); return nullptr; }
                 s32 x0 = W, x1 = -1, y0 = H, y1 = -1;                   // extent of the ring
                 for (s32 y = 0; y < H; ++y)
@@ -8545,7 +9042,12 @@ namespace tsl {
                         const float c = cov >= 128u ? 1.0f : kTextBorderPx + 0.5f - std::sqrt(d2[y * W + x]);
                         const u32 ring = c >= 1.0f ? 255u : (c <= 0.0f ? 0u : static_cast<u32>(c * 255.0f + 0.5f));
                         const u32 f4 = cov >> 4;                         // as renderCoverage: same letter weight
-                        const u32 b4 = std::max(f4, (ring * kTextBorderAlpha + 127u) / 255u);  // 0..15, b4 >= f4
+                        u32 b4 = std::max(f4, (ring * kTextBorderAlpha + 127u) / 255u);        // 0..15, b4 >= f4
+                        if (g_canvas8) {
+                            b4 = std::max(cov, (ring * kTextBorderAlpha * 17u + 127u) / 255u);  // 0..255
+                            box[y * W + x] = static_cast<u8>(b4);
+                            box[(H + y) * W + x] = static_cast<u8>(cov);
+                        } else
                         box[y * W + x] = static_cast<u8>(b4 << 4 | f4);
                         if (b4) { x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y); }
                     }
@@ -8553,9 +9055,10 @@ namespace tsl {
                 if (x1 < 0) { x0 = y0 = 0; x1 = y1 = 0; }                // nothing drawn: 1x1 empty box
                 const s32 cw = x1 - x0 + 1, ch = y1 - y0 + 1;
                 std::unique_ptr<TextBorderBmp> tb(new (std::nothrow) TextBorderBmp());
-                if (tb) tb->bmp = static_cast<u8*>(malloc(static_cast<size_t>(cw) * ch));
+                if (tb) tb->bmp = static_cast<u8*>(malloc(static_cast<size_t>(cw) * ch * planes));
                 if (!tb || !tb->bmp) { free(box); return nullptr; }
-                for (s32 y = 0; y < ch; ++y) memcpy(tb->bmp + y * cw, box + (y0 + y) * W + x0, cw);
+                for (s32 p = 0; p < planes; ++p)
+                    for (s32 y = 0; y < ch; ++y) memcpy(tb->bmp + (p * ch + y) * cw, box + (p * H + y0 + y) * W + x0, cw);
                 free(box);
                 tb->x = static_cast<s16>(g->bounds[0] - kPad + x0); tb->y = static_cast<s16>(g->bounds[1] - kPad + y0);
                 tb->w = static_cast<s16>(cw); tb->h = static_cast<s16>(ch);
@@ -8600,6 +9103,7 @@ namespace tsl {
             inline void renderPackedBorder(const u8* const packed, const s32 bw, const s32 bh,
                                            const s32 xPos, const s32 yPos,
                                            const Color& color, bool skipAlphaLimit) {
+                if (g_canvas8) { renderCover8(packed, packed + static_cast<size_t>(bw) * bh, bw, bh, xPos, yPos, color, skipAlphaLimit); return; }
                 if (xPos >= static_cast<s32>(s_physW) || yPos >= static_cast<s32>(s_physH) ||
                     xPos + bw <= 0 || yPos + bh <= 0) [[unlikely]] return;
                 s32 startX = std::max(0, -xPos), startY = std::max(0, -yPos);
@@ -8690,6 +9194,7 @@ namespace tsl {
             inline void renderBorderedCoverage(const u8* const border, const u8* const fill,
                                                const s32 bw, const s32 bh, const s32 xPos, const s32 yPos,
                                                const Color& color, bool skipAlphaLimit) {
+                if (g_canvas8) { renderCover8(border, fill, bw, bh, xPos, yPos, color, skipAlphaLimit); return; }
                 if (xPos >= static_cast<s32>(s_physW) || yPos >= static_cast<s32>(s_physH) ||
                     xPos + bw <= 0 || yPos + bh <= 0) [[unlikely]] return;
                 s32 startX = std::max(0, -xPos), startY = std::max(0, -yPos);
@@ -8770,6 +9275,7 @@ namespace tsl {
             inline void renderCoverage(const u8* const bmp, const s32 glyphWidth, const s32 glyphHeight,
                                        const s32 xPos, const s32 yPos,
                                        const Color& color, bool skipAlphaLimit) {
+                if (g_canvas8) { renderCover8(bmp, bmp, glyphWidth, glyphHeight, xPos, yPos, color, skipAlphaLimit); return; }
 
                 if (xPos >= static_cast<s32>(s_physW)  ||
                     yPos >= static_cast<s32>(s_physH)  ||
@@ -8946,11 +9452,39 @@ namespace tsl {
             /**
              * @brief Get the current framebuffer address
              *
+             * The frame is RGBA4444 (u16 a pixel) for an overlay that calls this: using it anywhere
+             * in an overlay keeps the frame RGBA4444 on Switch 2 (RawFrameUse, noted before main).
+             * For the RGBA8888 one see getCanvas8888().
+             *
              * @return Framebuffer address
              */
+            template<typename T = void>
             inline void* getCurrentFramebuffer() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                (void)&RawFrameUse<T>::noted;
+            #endif
                 return this->m_currentFramebuffer;
             }
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            static inline bool s_rawFrameUse = false;
+            // Set before tsl::loop by an overlay that uses getCurrentFramebuffer() but writes RGBA8888
+            // too: the frame can then be either, so it asks getCanvas8888() for every frame's writes
+            // and takes getCurrentFramebuffer() when that is null (UltraGB's players).
+            static inline bool s_rawFrameBoth = false;
+            // Memory the RGBA8888 frame must leave free, in place of the usual (6 MB, or
+            // s_screenKeepFree with a whole-screen frame); 0: the usual. Set before tsl::loop.
+            static inline u64  s_canvas8KeepFree = 0;
+            template<typename T> struct RawFrameUse {
+                static inline const bool noted = (s_rawFrameUse = true);
+            };
+        #endif
+
+            /**
+             * @brief The RGBA8888 frame (R in the low byte), nullptr when the frame is RGBA4444.
+             * Pixel (x, y), in physical pixels (physLength), is at canvasOffset(x, y).
+             */
+            u32* getCanvas8888() { return g_canvas8 ? this->fb32() : nullptr; }
+            static u32 canvasOffset(u32 x, u32 y) { return blockLinearOffset(x, blockLinearYPart(y, offsetWidthVar)); }
             
 
         private:
@@ -8965,7 +9499,21 @@ namespace tsl {
                 opacity = std::clamp(opacity, 0.0F, 1.0F);
                 
                 Renderer::s_opacity = opacity;
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                updateFade();   // (this frame's: set after startFrame)
+            #endif
             }
+
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // The fade for the RGBA8888 frame (see alpha8), from s_opacity. Set with it: read only at
+            // startFrame it was the frame before's, and an overlay hidden with no fade (a notification
+            // up) and opened again drew its first frame's text at full, then faded in from nothing.
+            inline static void updateFade() {
+                const bool fading = s_opacity < 1.0f && !ult::disableTransparency;
+                s_fade4 = fading ? static_cast<u8>(0xF * s_opacity) : kNoFade;
+                s_fade8 = static_cast<u8>(255.0f * s_opacity + 0.5f);
+            }
+        #endif
             
             bool m_initialized = false;
             ViDisplay m_display;
@@ -9138,10 +9686,13 @@ namespace tsl {
                     uhBackendSetBackgroundAlpha(bgA);
                     s_ounceWallA = -1;
                 }
-                if (this->m_linearFb) {
-                    uhBackendSubmitFrame(this->m_linearFb,
-                                         s_physW,
-                                         s_physH);
+                if (s_screenFb) {
+                    this->composeScreenFrame();
+                    if (g_canvas8) uhBackendSubmitFrame8888(reinterpret_cast<const u32*>(s_screenFb), s_screenW, s_screenH);
+                    else           uhBackendSubmitFrame(s_screenFb, s_screenW, s_screenH);
+                } else if (this->m_linearFb) {
+                    if (g_canvas8) uhBackendSubmitFrame8888(reinterpret_cast<const u32*>(this->m_linearFb), s_physW, s_physH);
+                    else           uhBackendSubmitFrame(this->m_linearFb, s_physW, s_physH);
                 }
                 // The host thread reads the frame from m_linearFb (no copy is made at submit), so
                 // the next one is drawn once it has: the wait for it is here, after submitting
@@ -9272,15 +9823,76 @@ namespace tsl {
                 if (this->m_initialized)
                     return;
             #ifdef ULTRAHAND_OUNCE_BACKEND
+                const bool fullColorWanted = ult::useGlassLayer;   // (the "full_color_glass" setting)
                 ult::useFrostedGlass = false;
                 ult::useGlassLayer   = false;
                 this->m_fullColor    = false;
                 const size_t alignedH = (static_cast<size_t>(s_physH) + 127u) & ~size_t(127u);
-                const size_t fbBytes  = static_cast<size_t>(s_physW) * alignedH * sizeof(u16);
-                this->m_linearFb      = static_cast<u16*>(calloc(1, fbBytes));
+                const size_t fbPixels = static_cast<size_t>(s_physW) * alignedH;
+                size_t fbBytes        = fbPixels * sizeof(u16);
+                // RGBA8888 when the memory allows: the frame (4 bytes a pixel), the backend's copy of
+                // it (4) and its hashes (1/2), and kCanvas8KeepFree left for the overlay itself. A
+                // full 1920x1080 frame fits the default 48 MB. Not for an overlay that writes the
+                // frame's pixels itself (getCurrentFramebuffer), and with the "full_color_glass"
+                // setting off or no room for the full colour wallpaper everything stays at 4 bits.
+                {
+                    constexpr u64 kCanvas8KeepFree = 6ull * 1024 * 1024;
+                    // (with a whole-screen frame, see s_wantScreenFrame: that one too, and the backend's
+                    // copy and hashes are its size)
+                    u64 need = static_cast<u64>(fbPixels) * 4u, keep = kCanvas8KeepFree;
+                #if TSL_HIDPI
+                    if (s_wantScreenFrame) {
+                        const bool native = s_hidpi || ult::windowedLayerPixelPerfect;
+                        const u64 sw = native ? 1920 : 1280, sh = native ? 1080 : 720;
+                        need += sw * ((sh + 127u) & ~u64(127u)) * 4u + sw * sh * 9u / 2u;
+                        keep  = s_screenKeepFree;
+                    } else
+                #endif
+                        need += static_cast<u64>(s_physW) * s_physH * 9u / 2u;
+                    if (s_canvas8KeepFree) keep = s_canvas8KeepFree;
+                    const u64 freeNow = ult::ounceFreeHeapBytes();
+                    const bool menus  = cfg::FramebufferWidth == 448 && cfg::FramebufferHeight == 720;
+                    g_canvas8 = (!s_rawFrameUse || s_rawFrameBoth) && fullColorWanted && ult::furtherExpandedMemory && !ult::limitedMemory &&
+                                (!menus || s_ounceFullColor) && freeNow >= need + keep;
+                    if (g_canvas8) {
+                        this->m_linearFb = static_cast<u16*>(calloc(fbPixels, sizeof(u32)));
+                        if (this->m_linearFb) fbBytes = fbPixels * sizeof(u32);
+                        else                  g_canvas8 = false;
+                    }
+                #if VI_LOGGING
+                    char line[128];
+                    std::snprintf(line, sizeof(line), "[ultrahand] frame %ux%u: %s (memory free %llu KiB)\n", s_physW, s_physH,
+                                  g_canvas8 ? "RGBA8888" : s_rawFrameUse ? "RGBA4444 (the overlay writes it itself)" : "RGBA4444",
+                                  static_cast<unsigned long long>(freeNow / 1024));
+                    uhBackendLog(line);
+                #endif
+                }
+                if (!g_canvas8)
+                    this->m_linearFb  = static_cast<u16*>(calloc(1, fbBytes));
                 this->m_framebuffer.fb_size = static_cast<u32>(fbBytes);
-                uhBackendSetLayerPos(static_cast<int16_t>(cfg::LayerPosX),
-                                     static_cast<int16_t>(cfg::LayerPosY));
+            #if TSL_HIDPI
+                // The whole-screen frame (s_wantScreenFrame): itself (2 or 4 bytes a pixel), the backend's
+                // copy of it (4) and its hashes (1/2), and s_screenKeepFree left
+                if (s_wantScreenFrame && this->m_linearFb) {
+                    const bool native = s_hidpi || ult::windowedLayerPixelPerfect;
+                    s_screenW = native ? 1920 : 1280;
+                    s_screenH = native ? 1080 : 720;
+                    const size_t bytes = screenFrameBytes(s_screenW, s_screenH);
+                    const u64 need     = bytes + static_cast<u64>(s_screenW) * s_screenH * 9u / 2u;
+                    const u64 freeNow  = ult::ounceFreeHeapBytes();
+                    const u64 keep     = g_canvas8 && s_canvas8KeepFree ? s_canvas8KeepFree : s_screenKeepFree;
+                    if (s_physW <= s_screenW && s_physH <= s_screenH && freeNow >= need + keep)
+                        s_screenFb = static_cast<u16*>(calloc(1, bytes));
+                #if VI_LOGGING
+                    char line[128];
+                    std::snprintf(line, sizeof(line), "[ultrahand] whole-screen frame %ux%u: %s (memory free %llu KiB)\n",
+                                  s_screenW, s_screenH, s_screenFb ? "on" : "no room", static_cast<unsigned long long>(freeNow / 1024));
+                    uhBackendLog(line);
+                #endif
+                    if (s_screenFb) uhBackendSetLayerPlace(0, 0, cfg::ScreenWidth, cfg::ScreenHeight);
+                }
+            #endif
+                ouncePlaceLayer();
                 if (R_SUCCEEDED(setInitialize())) {
                     (void)this->initFonts();
                     setExit();
@@ -9415,6 +10027,9 @@ namespace tsl {
                 ounceFreeAdj8();           // (the live preview's adjusted wallpaper, if any)
                 free(this->m_linearFb);
                 this->m_linearFb = nullptr;
+                free(s_screenFb);
+                s_screenFb = nullptr;
+                g_canvas8 = false;
                 this->m_currentFramebuffer = nullptr;
                 this->m_initialized = false;
                 return;
@@ -9841,6 +10456,8 @@ namespace tsl {
                 }
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 this->m_currentFramebuffer = this->m_linearFb;
+                s_screenDone = false;
+                updateFade();
             #if VI_LOGGING
                 s_ounceDraw.start = armGetSystemTick();
                 s_ounceDraw.runStart = ounceRunTicks();
@@ -19095,6 +19712,7 @@ namespace tsl {
             ult::isHidden.store(false);
         #ifdef ULTRAHAND_OUNCE_BACKEND
             uhBackendSetVisible(true);
+            uhBackendSetPromptVisible(false);   // (a notification is in the overlay's frames from here)
         #endif
             
             if (ult::useButtonHaptics || ult::useTouchHaptics) {
@@ -19129,6 +19747,8 @@ namespace tsl {
                 ult::glass::s_wantCapture.store(false, std::memory_order_release);
                 ult::isHidden.store(true);
             #ifdef ULTRAHAND_OUNCE_BACKEND
+                // A notification stays on screen through it (both off for a moment: a blink)
+                uhBackendSetPromptVisible(notification && notification->isActive());
                 uhBackendSetVisible(false);
             #endif
                 this->m_shouldHide = true;
@@ -19738,6 +20358,11 @@ namespace tsl {
                         leventSignal(&renderingStopEvent);
                     }
                     #endif
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    // On the whole screen, for an overlay whose window is inside such a frame
+                    if (promptOnly) renderer.composeScreenFrame(false);
+                    const gfx::Renderer::ScreenFrameScope onScreen(renderer);
+                #endif
                 #if TSL_HIDPI
                     // A windowed 1080p frame (ult::windowedLayerPixelPerfect: Status Monitor's Mini,
                     // UltraGB's windowed mode) is shown one framebuffer pixel per screen pixel, where
@@ -21520,6 +22145,7 @@ namespace tsl {
                 (void)ult::Audio::initialize();
             #endif
             }
+            soundStartupDone.store(true, std::memory_order_release);
             tsl::hlp::loadEntryKeyCombos();   // the overlays' and packages' launch combos (overlays.ini, packages.ini)
             u64 prevButtons = 0;
             const u64 startNs = ult::nowNs();   // (launch combos wait 150 ms after the start, as on Switch 1)
@@ -21679,6 +22305,7 @@ namespace tsl {
             if (ult::useSoundEffects) {
                 ult::Audio::initialize();
             }
+            soundStartupDone.store(true, std::memory_order_release);
 
             tsl::hlp::loadEntryKeyCombos();
             ult::launchingOverlay.store(false, std::memory_order_release);
@@ -22507,13 +23134,17 @@ namespace tsl {
         // Dedicated thread for audio playback. Sleeps until signalled; audio calls
         // may block freely without affecting haptic timing.
         static void backgroundSoundPoller(void* /*args*/) {
-            while (!feedbackPollerStop.load(std::memory_order_acquire)) {
+            while (true) {
 
                 leventWait(&soundEvent, UINT64_MAX);
                 leventClear(&soundEvent);
 
-                if (feedbackPollerStop.load(std::memory_order_acquire)) break;
-                if (ult::launchingOverlay.load(std::memory_order_acquire))  break;
+                // Read before the sounds, acted on after them (as the haptics thread does). The
+                // close sound is asked for right before one of these is set. With every thread on
+                // one core this thread had played it by then; on another core it may only now be
+                // waking up, and leaving here at once dropped it.
+                const bool stopping  = feedbackPollerStop.load(std::memory_order_acquire);
+                const bool launching = ult::launchingOverlay.load(std::memory_order_acquire);
 
                 if (!ult::useSoundEffects || disableSound.load(std::memory_order_acquire)) {
                     triggerNavigationSound.store(false, std::memory_order_release);
@@ -22527,8 +23158,14 @@ namespace tsl {
                     triggerNotificationSound.store(false, std::memory_order_release);
                     triggerMainSettingsSound.store(false, std::memory_order_release);
                     triggerHoldSound.store(false, std::memory_order_release);
+                    if (stopping || launching) break;
                     continue;
                 }
+
+                // An overlay's first sound (the close sound of the one before, on the way back to
+                // the menu) can come before the input thread has started audio: wait for that
+                for (int i = 0; i < 400 && !soundStartupDone.load(std::memory_order_acquire); ++i)
+                    svcSleepThread(5'000'000ULL);
 
                 if (reloadIfDockedChangedNow.exchange(false, std::memory_order_acq_rel))
                     ult::Audio::reloadIfDockedChanged();
@@ -22576,6 +23213,9 @@ namespace tsl {
 
                 if (pendingCount == 1) ult::Audio::playSound(pending[0]);
                 else if (pendingCount > 1) ult::Audio::playSounds(pending, static_cast<uint32_t>(pendingCount));
+
+                // Only once every pending sound has been handed over (Audio::exit lets it play out)
+                if (stopping || launching) break;
             }
         }
     }
@@ -23014,27 +23654,28 @@ namespace tsl {
         eventCreate(&shData.comboEvent, false);
         ueventCreate(&eventPollerStopEvent, false); // before the input thread starts; stays set once signalled (exit only)
 
+        // (Switch 2: on the system's cores, never the game's; see plugin_cores.h)
         Thread backgroundHapticsThread;
     #ifdef ULTRAHAND_OUNCE_BACKEND
         // (more stack: on Switch 2 the haptics setup also formats a log line)
-        threadCreate(&backgroundHapticsThread, impl::backgroundHapticsPoller, nullptr, nullptr, 0x2000, 0x2c, -2);
+        pluginThreadCreate(&backgroundHapticsThread, impl::backgroundHapticsPoller, nullptr, nullptr, 0x2000, 0x2c);
     #else
-        threadCreate(&backgroundHapticsThread, impl::backgroundHapticsPoller, nullptr, nullptr, 0x1000, 0x2c, -2);
+        pluginThreadCreate(&backgroundHapticsThread, impl::backgroundHapticsPoller, nullptr, nullptr, 0x1000, 0x2c);
     #endif
         threadStart(&backgroundHapticsThread);
 
         Thread backgroundSoundThread;
-        threadCreate(&backgroundSoundThread, impl::backgroundSoundPoller, nullptr, nullptr, 0x1000, 0x2c, -2);
+        pluginThreadCreate(&backgroundSoundThread, impl::backgroundSoundPoller, nullptr, nullptr, 0x1000, 0x2c);
         threadStart(&backgroundSoundThread);
 
         Thread backgroundEventThread;
-        threadCreate(&backgroundEventThread, impl::backgroundEventPoller, &shData, nullptr, 0x2000, 0x2c, -2);
+        pluginThreadCreate(&backgroundEventThread, impl::backgroundEventPoller, &shData, nullptr, 0x2000, 0x2c);
         threadStart(&backgroundEventThread);
 
         // PSC sleep/wake detection — dedicated thread, zero CPU between transitions
         ueventCreate(&sleepStopEvent, true); // auto-clear; used to wake poller on shutdown
         Thread backgroundSleepThread;
-        threadCreate(&backgroundSleepThread, impl::backgroundSleepPoller, nullptr, nullptr, 0x1000, 0x2c, -2);
+        pluginThreadCreate(&backgroundSleepThread, impl::backgroundSleepPoller, nullptr, nullptr, 0x1000, 0x2c);
         threadStart(&backgroundSleepThread);
         STARTUP_MARK("  pre-GUI: threads");
         
@@ -23247,6 +23888,11 @@ namespace tsl {
                         const bool fromTouch = feedbackFromTouch();
                     #if IS_LAUNCHER_DIRECTIVE
                         // ovlmenu: its first page, fresh, shown in place (no relaunch, no blink)
+                      #ifdef ULTRAHAND_OUNCE_BACKEND
+                        // Building the page takes longer than a notification stays with no new frame:
+                        // the screen went empty, then the notification and the menu came back
+                        uhBackendHoldPrompt(3000);
+                      #endif
                         if (overlay->reopenFresh()) {
                             // No sound, but show()'s click (Button / Touch Haptics, as the combo or
                             // swipe that asked for it), as any open
@@ -23446,10 +24092,12 @@ namespace tsl {
                 }
     
                 if (shData.running.load(std::memory_order_acquire)) {
-                    if (!(notification && notification->isActive()))
+                    const bool notifUp = notification && notification->isActive();
+                    if (!notifUp)
                         overlay->clearScreen();
                     overlay->resetFlags();
                 #ifdef ULTRAHAND_OUNCE_BACKEND
+                    uhBackendSetPromptVisible(notifUp);   // (it stays on screen, see hide)
                     uhBackendSetVisible(false);   // (the fade-out is over)
                 #endif
                     hlp::requestForeground(false);

@@ -422,6 +422,9 @@ namespace ult {
     extern std::string BUTTON_HAPTICS;
     extern std::string TOUCH_HAPTICS;
     #if IS_LAUNCHER_DIRECTIVE
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+    extern std::string HOLD_C_TO_OPEN;
+    #endif
     extern std::string HOME_SHORTCUT;
     extern std::string NO_CONTROLLER_SLOT;
     #endif
