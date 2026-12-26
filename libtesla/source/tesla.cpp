@@ -1005,8 +1005,8 @@ namespace impl {
         ult::useUniformLogo         = getBool("uniform_logo",            false);
         ult::useSwitch2Style        = getBool("switch_2_style",          false);
         ult::useFrostedGlass        = getBool("frosted_glass",           false);
-    #ifdef __SWITCH2__
-        ult::useFrostedGlass        = false;   // not on Switch 2 yet (glass.cpp: no capture there)
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        uhBackendKeepOutOfCaptures(ult::useFrostedGlass && !ult::limitedMemory);
     #endif
         ult::useGlassLayer          = getBool("full_color_glass",        true);
         ult::glassDarkness          = static_cast<u8>(std::max(0, std::min(ult::stoi(getStr("glass_darkness", "5")), 12)));

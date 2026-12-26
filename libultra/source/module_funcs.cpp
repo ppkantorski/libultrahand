@@ -280,6 +280,8 @@ namespace ult::module {
                             readBool(word, length, read.requiresReboot);
                         else if (sameText(key, keyLength, "load_priority"))
                             readInteger(word, length, read.loadPriority);
+                        else if (sameText(key, keyLength, "attach"))
+                            readBool(word, length, read.attach);
                     }
                     if (take(c, '}')) break;
                     if (!take(c, ',')) return false;
@@ -289,6 +291,12 @@ namespace ult::module {
             if (c.at != c.end) return false;
             out = read;
             return true;
+        }
+
+        // A module for games: nothing for HEN to start or stop
+        bool attaches(const std::string& name) {
+            Settings read;
+            return parseToolbox(readToolboxText(name), read) && read.attach;
         }
 
         // The user's "don't start at boot": flags/manual.flag in the plugin's folder (kaiHEN
@@ -354,6 +362,7 @@ namespace ult::module {
                 log("module: " + text + " is Ultrahand's own process, not stopped");
                 return false;
             }
+            if (attaches(text)) return !restart && setAutoStart(text, false);
             if (refusedAsStatic(text)) return false;
             Hen hen;
             if (!hen.ok()) return false;
@@ -462,6 +471,7 @@ namespace ult::module {
     bool isActive(const std::string& text) {
         HenPluginName name;
         if (!makeName(text, name)) return false;
+        if (attaches(text)) return autoStarts(text);
         Hen hen;
         if (!hen.ok()) return false;
         HenPluginProcess process = {};
@@ -472,10 +482,11 @@ namespace ult::module {
     std::vector<bool> activeStates(const std::vector<std::string>& texts) {
         std::vector<bool> out(texts.size(), false);
         Hen hen;
-        if (!hen.ok()) return out;
         for (size_t i = 0; i < texts.size(); ++i) {
             HenPluginName name;
             if (!makeName(texts[i], name)) continue;
+            if (attaches(texts[i])) { out[i] = autoStarts(texts[i]); continue; }
+            if (!hen.ok()) continue;
             HenPluginProcess process = {};
             if (R_FAILED(henGetPluginProcess(hen.get(), &name, &process))) continue;
             out[i] = process.state == HenPluginState_Running || process.state == HenPluginState_Unknown;
@@ -486,6 +497,7 @@ namespace ult::module {
     bool start(const std::string& text) {
         HenPluginName name;
         if (!makeName(text, name)) return false;
+        if (attaches(text)) return setAutoStart(text, true);
         if (refusedAsStatic(text)) return false;
         Hen hen;
         if (!hen.ok()) return false;

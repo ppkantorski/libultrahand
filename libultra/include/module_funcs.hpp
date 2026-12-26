@@ -50,6 +50,10 @@ namespace ult::module {
     // its folder at boot) and /kaihen/plugins/.offload/<name>.nso (auto start off). Anything
     // that changes a plugin moves its file into the folder first (moveIntoFolder).
 
+    // A plugin with "attach": true in toolbox.json is a module that kaiHEN adds to games as they start, not a
+    // program. It is active when it has no flags/manual.flag: start and stop remove and make that
+    // file, which the next game to start goes by. It can't be restarted.
+
     // The plugin's file is on the SD card (its folder, or an older layout), running or not
     bool exists(const std::string& name);
 
@@ -65,6 +69,7 @@ namespace ult::module {
     struct Settings {
         bool autoStart      = true;
         bool requiresReboot = false;
+        bool attach         = false;   // a module for games, not a program
         s32  loadPriority   = 50;   // lower starts first; ties in name order, case ignored
     };
     Settings settings(const std::string& name);

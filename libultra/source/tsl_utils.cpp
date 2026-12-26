@@ -2176,7 +2176,11 @@ namespace ult {
         // Freed for the glass (they share one block): keep the last frame up until the glass
         // draws (at most 500 ms) instead of drawing a frame with neither (see the overlay loop).
         if (hadWallpaper && glassReplacesWallpaper())
+        #ifdef __SWITCH2__
+            glassStartPauseUntilNs.store(ult::nowNs() + 1'000'000'000ULL, std::memory_order_release);   // (the overlay changes layers first)
+        #else
             glassStartPauseUntilNs.store(ult::nowNs() + 500'000'000ULL, std::memory_order_release);
+        #endif
         
         // Reload the wallpaper unless frosted glass replaces it. A still image wins;
         // otherwise an animated wallpaper (.uaw), if one is set.

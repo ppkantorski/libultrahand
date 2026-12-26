@@ -131,7 +131,7 @@ namespace {
                 size = -1;
             fsFileClose(&f);
         }
-        if (size < 0 || size > 64 * 1024) {
+        if (size < 0 || size > 256 * 1024) {
             (void)fsFsDeleteFile(&g_logSd, fsPath(kLogPath));
             (void)fsFsCreateFile(&g_logSd, fsPath(kLogPath), 0, 0);
             size = 0;
@@ -211,6 +211,7 @@ namespace {
     // the copy compared before). ((w + 7) / 8) x h, 363 KB at 672x1080.
     u32*   g_runHash    = nullptr;
     size_t g_runHashCap = 0;
+    bool   g_hashOwed   = false;        // the submitted frame's are still to be made, by the host thread
     u32*   g_pm        = nullptr;       // the host thread's copy, RGBA8888 premultiplied, laid
     size_t g_pmCap     = 0;             // out with the lines its first pass reads contiguous
     u32   g_frameW = 0, g_frameH = 0;
@@ -251,6 +252,22 @@ namespace {
 #endif
     UEvent g_frameTaken;                 // signalled once the host thread has copied a frame out
     UEvent g_frameSubmitted;             // signalled by each submit (the host thread takes it early)
+
+    // Live glass: Tesla draws right after a refresh, not as soon as its last frame is taken, so
+    // what is behind the overlay is as new as it can be on screen (see lateWait in hostMain).
+    bool   g_drawHeld   = false;         // Tesla waits before its next frame (under g_stateLock)
+    u64    g_drawFromNs = 0;             // when it was let go last
+    std::atomic<u32> g_drawNs{0};        // from there to the submit (highAverage)
+    std::atomic<u64> g_pictureNs{0};     // the glass's newest picture (uhBackendGlassPicture)
+    std::atomic<u64> g_glassMadeNs{0};   // the one in the frame being made (for the log)
+    UEvent g_pictureNew;
+
+    // A high average: up by 1/8 of the way each time, down by 1/32 (one slow frame costs one
+    // refresh, and is no reason to change the pace)
+    inline u32 highAverage(u32 was, u64 now) {
+        const u32 n = now > 60'000'000ULL ? 60'000'000u : static_cast<u32>(now);
+        return !was ? n : n >= was ? was + (n - was) / 8u : was - (was - n) / 32u;
+    }
 
     // Full-colour images in the frame: notification icons (uhBackendFrameImage) and images an
     // overlay keeps (uhBackendImageCreate: sys-tune's album art). The frame has them as RGBA4444,
@@ -468,11 +485,43 @@ namespace {
     inline void boxListAdd(BoxList& l, const BoxList& m) {
         for (u32 i = 0; i < m.n; ++i) boxListAdd(l, m.b[i]);
     }
+
+    // a without what b covers (it may still have some of it, never less than a - b)
+    BoxList boxListMinus(const BoxList& a, const BoxList& b) {
+        BoxList out;
+        for (u32 i = 0; i < a.n; ++i) {
+            Box part[kMaxBoxes];
+            u32 n = 0;
+            if (!a.b[i].empty()) part[n++] = a.b[i];
+            for (u32 j = 0; j < b.n; ++j) {
+                const Box& c = b.b[j];
+                if (c.empty()) continue;
+                for (u32 k = n; k-- > 0;) {
+                    const Box p = part[k];
+                    if (c.x0 >= p.x1 || c.x1 <= p.x0 || c.y0 >= p.y1 || c.y1 <= p.y0) continue;
+                    if (n + 3u > kMaxBoxes) continue;       // (no room for its pieces: left whole)
+                    const u32 y0 = std::max(p.y0, c.y0), y1 = std::min(p.y1, c.y1);
+                    part[k] = part[--n];
+                    const auto put = [&](const Box& q) { if (!q.empty()) part[n++] = q; };
+                    put(Box{ p.x0, p.x1, p.y0, y0 });
+                    put(Box{ p.x0, p.x1, y1, p.y1 });
+                    put(Box{ p.x0, std::max(p.x0, c.x0), y0, y1 });
+                    put(Box{ std::min(p.x1, c.x1), p.x1, y0, y1 });
+                }
+            }
+            for (u32 k = 0; k < n; ++k) boxListAdd(out, part[k]);
+        }
+        return out;
+    }
     
     // The frame pixels that changed since the host thread last copied the frame out (Tesla
     // hands over every frame; a menu at rest changes only where something moves).
     BoxList g_dirty;
     bool  g_submitUnseen = false;        // a frame was handed over and not taken yet
+    // The wallpaper or glass under the last frame is gone (uhBackendWallpaperGone) and no frame
+    // was handed over since: what is on screen stays. Drawn again, it would have no background.
+    bool  g_wallLost = false;
+    u32   g_wallLostGen = 0;             // counts these
 
     // Two buffers. A buffer is drawn into again only once VI2 has reclaimed its slot (the
     // display no longer reads it); drawing into one still on screen showed as specks and
@@ -654,6 +703,32 @@ namespace {
         return (((x >> 5u) << 3u) << 9u) + ((x & 16u) << 3u) + ((x & 8u) << 1u) + (x & 7u);
     }
 
+    // Hash of run g (pixels 8g .. 8g + 7) of the frame row at yPart, the frame w wide.
+    // CRC-32C where the CPU has it (two instructions a run, against three multiplies and the
+    // mixing between them): a CRC never misses a change confined to 32 neighbouring bits, so
+    // one or two changed pixels in a run are always seen.
+    template <typename Px>
+    inline u32 runHash(const Px* frame, u32 yPart, u32 g, u32 w) {
+        constexpr u32 kRunWords = sizeof(Px);              // (a run's 16 bytes, or 32 of an RGBA8888 frame)
+        const Px* const p = frame + yPart + ((g >> 2u) << 12u) + ((g & 2u) << 6u) + ((g & 1u) << 4u);
+        u64 v[kRunWords] = {};
+        static_assert(sizeof(v) == 8 * sizeof(Px));
+        if (g * 8u + 8u <= w) std::memcpy(v, p, sizeof(v));
+        else                  std::memcpy(v, p, (w - g * 8u) * sizeof(Px));   // (a last run shorter than 8)
+    #if defined(__ARM_FEATURE_CRC32)
+        u32 c = 0xFFFFFFFFu;
+        for (u32 i = 0; i < kRunWords; ++i) c = __crc32cd(c, v[i]);
+        return c;
+    #else
+        u64 m = 0;
+        for (u32 i = 0; i < kRunWords; i += 2u)
+            m = (m * 31u) ^ (v[i] * 0x9E3779B97F4A7C15ull) ^ ((v[i + 1u] ^ (v[i + 1u] >> 29)) * 0xC2B2AE3D27D4EB4Full);
+        m ^= m >> 31;
+        m *= 0xBF58476D1CE4E5B9ull;
+        return static_cast<u32>(m ^ (m >> 32));
+    #endif
+    }
+
     // A pixel as RGBA8888 straight (an RGBA4444 one's channels x 17)
     inline u32 srcPx(u32 x, u32 y) {
         const u32 off = srcYPart(y) + srcXPart(x);
@@ -724,10 +799,11 @@ namespace {
     // Upscaled rows: planar (R, G, B each kWallUpStride bytes), the last four made, by frame row
     constexpr u32 kWallUpMaxW   = 1280;               // the picture's width at most (1920 upscaled)
     constexpr u32 kWallUpStride = kWallUpMaxW * 3u / 2u;
-    alignas(16) u8 s_wUp[4][3 * kWallUpStride];
-    s32            s_wUpTag[4] = { -1, -1, -1, -1 };
+    // (one set for each of the two threads that copy out: see shareRows)
+    alignas(16) u8 s_wUp[2][4][3 * kWallUpStride];
+    s32            s_wUpTag[2][4] = { { -1, -1, -1, -1 }, { -1, -1, -1, -1 } };
     FrameWall      s_wUpFor{};                        // the wallpaper the rows were made from
-    alignas(16) u8 s_wV[kWallUpMaxW * 3u];            // one row blended vertically (interleaved)
+    alignas(16) u8 s_wV[2][kWallUpMaxW * 3u];         // one row blended vertically (interleaved)
 
     // Rounded x / 255 for x <= 255 x 255
     inline uint16x8_t div255x8(uint16x8_t t) { return vrshrq_n_u16(vsraq_n_u16(t, t, 8), 8); }
@@ -735,10 +811,11 @@ namespace {
 
     // Frame row Y of a picture upscaled 1.5x: every 2 source pixels become 3, weighted 3/4 + 1/4,
     // 1/2 + 1/2 and 1/4 + 3/4 (as Tesla's 4-bit upscale), rows first, then columns.
-    const u8* wallUpRow(const WallSrc& ws, u32 Y) {
+    const u8* wallUpRow(const WallSrc& ws, u32 Y, u32 worker) {
         const u32 slot = Y & 3u;
-        if (s_wUpTag[slot] == static_cast<s32>(Y)) return s_wUp[slot];
-        s_wUpTag[slot] = static_cast<s32>(Y);
+        u8* const line = s_wV[worker];
+        if (s_wUpTag[worker][slot] == static_cast<s32>(Y)) return s_wUp[worker][slot];
+        s_wUpTag[worker][slot] = static_cast<s32>(Y);
         const s32 k = static_cast<s32>(Y / 3u);
         const u32 phase = Y % 3u;
 
@@ -756,21 +833,21 @@ namespace {
         const auto q16 = [](uint8x16_t a, uint8x16_t b) { return vrhaddq_u8(a, vhaddq_u8(a, b)); };
         for (u32 i = 0; i < n; i += 16u) {
             const uint8x16_t a = vld1q_u8(pa + i), b = vld1q_u8(pb + i);
-            vst1q_u8(s_wV + i, phase == 1u ? vrhaddq_u8(a, b) : q16(a, b));
+            vst1q_u8(line + i, phase == 1u ? vrhaddq_u8(a, b) : q16(a, b));
         }
 
         const auto q8 = [](uint8x8_t a, uint8x8_t b) { return vrhadd_u8(a, vhadd_u8(a, b)); };
-        u8* const out = s_wUp[slot];
-        uint8x8_t prevB[3] = { vdup_n_u8(s_wV[0]), vdup_n_u8(s_wV[1]), vdup_n_u8(s_wV[2]) };
+        u8* const out = s_wUp[worker][slot];
+        uint8x8_t prevB[3] = { vdup_n_u8(line[0]), vdup_n_u8(line[1]), vdup_n_u8(line[2]) };
 
         for (u32 x = 0; x < ws.w; x += 16u) {        // 16 source pixels in, 24 out
-            const uint8x16x3_t v = vld3q_u8(s_wV + x * 3u);
+            const uint8x16x3_t v = vld3q_u8(line + x * 3u);
             const u32 nx = (x + 16u < ws.w) ? x + 16u : ws.w - 1u;   // the pixel after (edge: the last)
             for (u32 c = 0; c < 3; ++c) {
                 const uint8x8_t a = vget_low_u8(vuzp1q_u8(v.val[c], v.val[c]));   // even pixels
                 const uint8x8_t b = vget_low_u8(vuzp2q_u8(v.val[c], v.val[c]));   // odd pixels
                 const uint8x8_t l = vext_u8(prevB[c], b, 7);                      // left of each even
-                const uint8x8_t r = vext_u8(a, vdup_n_u8(s_wV[nx * 3u + c]), 1);  // right of each odd
+                const uint8x8_t r = vext_u8(a, vdup_n_u8(line[nx * 3u + c]), 1);  // right of each odd
                 uint8x8x3_t o;
                 o.val[0] = q8(a, l);
                 o.val[1] = vrhadd_u8(a, b);
@@ -783,8 +860,8 @@ namespace {
     }
 
     // The wallpaper's row y at the frame's size: interleaved RGB (1:1) or planar (upscaled)
-    inline const u8* wallRow(const WallSrc& ws, u32 y) {
-        return ws.up ? wallUpRow(ws, y) : ws.px + static_cast<size_t>(y) * ws.w * 3u;
+    inline const u8* wallRow(const WallSrc& ws, u32 y, u32 worker = 0) {
+        return ws.up ? wallUpRow(ws, y, worker) : ws.px + static_cast<size_t>(y) * ws.w * 3u;
     }
 
     inline uint8x8x3_t wallLoad8(const WallSrc& ws, const u8* row, u32 x) {
@@ -799,7 +876,15 @@ namespace {
     // 8 frame pixels (RGBA4444) over 8 wallpaper pixels -> RGBA8888 premultiplied, as premul8:
     // colour = frame x 17 + wallpaper x (255 - frame alpha x 17) / 255, alpha = frame alpha x 17
     // + bgA8 x (the same), each saturated (Switch 1's composeFullColor), then premultiplied.
+    inline void bare8(uint8x8x3_t w, uint32x4_t* lo, uint32x4_t* hi) {   // nothing over an opaque wallpaper
+        const uint8x8_t ff = vdup_n_u8(255);
+        const uint8x16_t rg = vcombine_u8(vzip1_u8(w.val[0], w.val[1]), vzip2_u8(w.val[0], w.val[1]));
+        const uint8x16_t ba = vcombine_u8(vzip1_u8(w.val[2], ff), vzip2_u8(w.val[2], ff));
+        *lo = vreinterpretq_u32_u16(vzip1q_u16(vreinterpretq_u16_u8(rg), vreinterpretq_u16_u8(ba)));
+        *hi = vreinterpretq_u32_u16(vzip2q_u16(vreinterpretq_u16_u8(rg), vreinterpretq_u16_u8(ba)));
+    }
     inline void compose8(uint16x8_t p, uint8x8x3_t w, const WallSrc& ws, uint32x4_t* lo, uint32x4_t* hi) {
+        if (ws.op8 == 255u && ws.bgA8 == 255u && !vmaxvq_u16(p)) { bare8(w, lo, hi); return; }
         const uint16x8_t m   = vdupq_n_u16(0xF);
         const uint16x8_t v17 = vdupq_n_u16(17);
         const uint16x8_t ua  = vshrq_n_u16(p, 12);
@@ -831,6 +916,7 @@ namespace {
 
     // The same for 8 RGBA8888 frame pixels
     inline void compose8(const u32* p, uint8x8x3_t w, const WallSrc& ws, uint32x4_t* lo, uint32x4_t* hi) {
+        if (ws.op8 == 255u && ws.bgA8 == 255u && !vmaxvq_u32(vorrq_u32(vld1q_u32(p), vld1q_u32(p + 4)))) { bare8(w, lo, hi); return; }
         const uint8x8x4_t v = vld4_u8(reinterpret_cast<const u8*>(p));
         const uint8x8_t k = vmvn_u8(v.val[3]);        // 255 - alpha
         if (ws.op8 < 255u) {                          // fading with the overlay
@@ -974,6 +1060,7 @@ namespace {
     // The columns' taps as two (the second may repeat the first): every layout but a frame
     // drawn smaller than it is, which keeps the general path.
     bool     s_twoTap = false;
+    bool     s_oneToOne = false;   // ... each column one frame position, the next column the next
     u16      s_ci0[2048], s_ci1[2048], s_cw0[2048];
 
     // A run of the columns [s_perBeg, s_perEnd) whose taps repeat every 3 columns, 2 frame
@@ -1099,6 +1186,35 @@ namespace {
         return p != nullptr;
     }
 
+    // ---- What our frame is over, for the frosted glass (uhBackendCoveredCells) ----
+    constexpr u32 kCells = UH_CELL_COLS * UH_CELL_ROWS, kCellPx = 12;
+    Mutex    s_cellLock{};
+    u8       s_cellOver[kCells];              // 1: our frame is over the cell, as last presented
+    u32      s_cellSince[kCells];             // when that became so (ms)
+    BlitRect s_cellRect{ 0, 0, 0, 0 };        // the frame's rectangle then
+    u8       s_cellLuma[kCells];              // its brightness there (only while s_lumaOn: uhBackendOwnCells)
+    u64      s_cellAskedMs = 0;               // when they were last asked for
+    bool     s_lumaOn = false, s_lumaAll = false;   // (all: every cell is looked at with the next frame)
+    std::atomic<bool> g_wantOutside{false};   // see uhBackendKeepOutOfCaptures
+    std::atomic<bool> g_isOutside{false};
+    std::atomic<bool> g_outsideTried{false};  // it is there, or can't be (see uhBackendMovingOutside)
+    std::atomic<u32>  g_displayHz{0};         // see uhBackendDisplayHz
+    bool     s_outsideFailed = false;         // screen2 took no frames: not used again in this process
+
+    inline void setCell(u32 i, bool over, u64 nowMs) {
+        if (s_cellOver[i] == static_cast<u8>(over)) return;
+        s_cellOver[i] = over;
+        s_cellSince[i] = static_cast<u32>(nowMs);
+    }
+
+    // Nothing of ours on screen from now on
+    void cellsAllOpen(u64 nowMs) {
+        mutexLock(&s_cellLock);
+        for (u32 i = 0; i < kCells; ++i) setCell(i, false, nowMs);
+        s_cellRect = BlitRect{ 0, 0, 0, 0 };
+        mutexUnlock(&s_cellLock);
+    }
+
     // Copies what changed of the newest frame out (the lock is held for that copy only, so
     // Ultrahand can hand over its next frame while this one is scaled) and lets Ultrahand
     // draw the next. Then sets up the filter for this layout. Returns the rectangle the frame
@@ -1117,6 +1233,8 @@ namespace {
     // by a move with no new frame (the host loop); until a frame is read, the layer as set.
     LayerPlace s_pmPlace{};
     bool       s_pmPlaceSet = false;
+    template <typename Fn> void shareRows(u32 y0, u32 y1, u32 px, const Fn& fn);   // (below, with its thread)
+
     BlitRect prepareBlitFrame(u32 surfW, u32 surfH, int rot, BoxList* changed, bool take = true) {
         constexpr float kScreenW = static_cast<float>(Vi2Surface::kWidth);    // 1280
         constexpr float kScreenH = static_cast<float>(Vi2Surface::kHeight);   // 720
@@ -1195,13 +1313,27 @@ namespace {
                               gw.winY + std::min(gw.clipY0, wh), gw.winY + std::min(gw.clipY1, wh),
                               gw.rowOff - static_cast<s32>(gw.winY), gw.winX, gw.winX + ww };
                 if (up && !(s_wUpFor == gw)) {   // other pixels: the upscaled rows made again
-                    for (s32& t : s_wUpTag) t = -1;
+                    for (auto& tags : s_wUpTag) for (s32& t : tags) t = -1;
                     s_wUpFor = gw;
                 }
             }
         }
+        const bool owed = held && fw && fh && g_hashOwed;
+        if (owed) {                                          // (such a frame is read whole)
+            dl.clear();
+            boxListAdd(dl, Box{ 0, fw, 0, fh });
+            g_hashOwed = false;
+        }
         // (one body for both frame formats; load8: 8 pixels as its premul8 / compose8 take them)
         const auto copyOut = [&](const auto* frame, const auto& load8) {
+            const auto hashRows = [&](u32 ya, u32 yb) {      // (see g_hashOwed)
+                const u32 gw = (fw + 7u) / 8u;
+                for (u32 y = ya; y < yb; ++y) {
+                    u32* const row = g_runHash + static_cast<size_t>(y) * gw;
+                    const u32 yPart = srcYPart(y);
+                    for (u32 g = 0; g < gw; ++g) row[g] = runHash(frame, yPart, g, fw);
+                }
+            };
             // 8 pixels of row y from x (a multiple of 8), the wallpaper's row wrow under those in
             // its columns; and one pixel
             const auto wall8 = [&](const auto* src, const u8* wrow, u32 x, u32 y, uint32x4_t* lo, uint32x4_t* hi) {
@@ -1225,12 +1357,13 @@ namespace {
                 const Box d = dl.b[bi];
                 if (d.empty()) continue;
                 if (!turned) {   // lines = frame rows: 8 pixels at a time
-                    for (u32 y = d.y0; y < d.y1; ++y) {
+                    shareRows(d.y0, d.y1, (d.x1 - d.x0) * (d.y1 - d.y0), [&](u32 ya, u32 yb, u32 worker) {
+                    for (u32 y = ya; y < yb; ++y) {
                         const auto* src = frame + srcYPart(y);
                         u32* dst = g_pm + static_cast<size_t>(y) * fw;
                         u32 x = d.x0;
                         if (wallOnRow(ws, y)) {
-                            const u8* const wrow = wallRow(ws, wallRowIndex(ws, y));
+                            const u8* const wrow = wallRow(ws, wallRowIndex(ws, y), worker);
                             for (; x + 8u <= d.x1; x += 8u) {
                                 uint32x4_t lo, hi;
                                 wall8(src + srcXPart(x), wrow, x, y, &lo, &hi);
@@ -1250,7 +1383,10 @@ namespace {
                         for (; x < d.x1; ++x)
                             dst[x] = premul1(srcPx(x, y));
                     }
+                    if (owed) hashRows(ya, yb);              // (while they are in the cache)
+                    });
                 } else {         // lines = frame columns: 4 rows x 8 columns at a time, turned
+                    if (owed) hashRows(d.y0, d.y1);
                                  // (4x4 transposes) so each column gets 4 pixels in one store
                     for (u32 y0 = d.y0; y0 < d.y1; y0 += 4u) {
                         const u32 yn = d.y1 - y0 < 4u ? d.y1 - y0 : 4u;
@@ -1490,6 +1626,12 @@ namespace {
             s_ci1[cx] = static_cast<u16>(t.n == 2 ? t.idx[1] : t.idx[0]);
             s_cw0[cx] = t.n == 2 ? t.w[0] : 256;
         }
+        s_oneToOne = s_twoTap;
+        for (u32 cx = cxFirst; cx < cxEnd && s_oneToOne; ++cx) {
+            const Taps& t = s_colTaps[cx];
+            s_oneToOne = t.n && (s_cw0[cx] == 256u || s_cw0[cx] == 0u) &&
+                         (s_cw0[cx] ? s_ci0[cx] : s_ci1[cx]) == aMin + (cx - cxFirst);
+        }
         // The repeating run, if any: from the first column whose next 3 columns repeat its
         // group 2 positions on, for as long as every column keeps the pattern (the frame's
         // edges, where taps are clamped, fall outside it).
@@ -1578,6 +1720,31 @@ namespace {
             const Taps& rt = s_rowTaps[cy];
             if (!rt.n) {
                 std::memset(drow + r.x0, 0, (r.x1 - r.x0) * sizeof(uint32_t));
+                continue;
+            }
+            if (s_oneToOne && rt.n <= 2 && (rt.w[0] == 256u || (rt.n == 2 && rt.w[1] == 256u))) {
+                // One frame pixel each: as it is where opaque or clear (s_outFactor leaves both so)
+                const u32* src = g_pm + static_cast<size_t>(rt.w[0] == 256u ? rt.idx[0] : rt.idx[1]) * s_lenA + s_aMin - s_rect.x0;
+                u32 cx = r.x0;
+                const auto some = [&](u32 n) {
+                    for (u32 e = cx + n; cx < e; ++cx)
+                        drow[cx] = outPixel(vshll_n_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(src[cx])))), 16));
+                };
+                for (; cx + 4u <= r.x1;) {
+                    const uint32x4_t v = vld1q_u32(src + cx);
+                    const uint32x4_t al = vshrq_n_u32(v, 24);
+                    if (vminvq_u32(al) == 255u || !vmaxvq_u32(v)) { vst1q_u32(drow + cx, v); cx += 4u; continue; }
+                    // (outPixel for four)
+                    const uint16x8_t lo = vmovl_u8(vget_low_u8(vreinterpretq_u8_u32(v))), hi = vmovl_high_u8(vreinterpretq_u8_u32(v));
+                    const auto out = [](uint16x4_t p, u32 a) { return vmulq_u32(vmovl_u16(p), vld1q_u32(s_outFactor[a])); };
+                    const uint16x8_t o0 = vcombine_u16(vrshrn_n_u32(out(vget_low_u16(lo), vgetq_lane_u32(al, 0)), 16),
+                                                       vrshrn_n_u32(out(vget_high_u16(lo), vgetq_lane_u32(al, 1)), 16));
+                    const uint16x8_t o1 = vcombine_u16(vrshrn_n_u32(out(vget_low_u16(hi), vgetq_lane_u32(al, 2)), 16),
+                                                       vrshrn_n_u32(out(vget_high_u16(hi), vgetq_lane_u32(al, 3)), 16));
+                    vst1q_u8(reinterpret_cast<u8*>(drow + cx), vcombine_u8(vqmovn_u16(o0), vqmovn_u16(o1)));
+                    cx += 4u;
+                }
+                some(r.x1 - cx);
                 continue;
             }
             blendLines(rt, s_line, a0, a1);
@@ -1767,6 +1934,60 @@ namespace {
             armDCacheFlush(dst + static_cast<size_t>(y) * strideP * kBlRows + b0 * 256u, (b1 - b0) * 1024u);
     }
 
+    void drawImagesTo(uint32_t* dst, uint32_t strideP, const BlitRect& r);
+
+    // The cells a frame just drawn into fb is over: only those in the parts of it drawn or copied
+    // now are looked at again (all: every one of them).
+    void noteCells(const uint32_t* fb, u32 strideP, const BlitRect& r, const BlitRect* drawn, u32 nDrawn, bool all, u64 nowMs) {
+        mutexLock(&s_cellLock);
+        // (the pictures leave the overlay out: nobody asks, see uhBackendCoveredCells)
+        if (!s_lumaOn && g_isOutside.load(std::memory_order_relaxed) && nowMs > s_cellAskedMs + 1000u) {
+            s_lumaAll = true;                               // (every cell again, should they)
+            mutexUnlock(&s_cellLock);
+            return;
+        }
+        if (!g_blockLinear.load(std::memory_order_relaxed) || s_layout.surfW != 1920u || s_layout.surfH != 1080u) {
+            for (u32 i = 0; i < kCells; ++i) setCell(i, true, nowMs);   // (not known: read while hidden only)
+            s_cellRect = BlitRect{ 0, 0, 0, 0 };
+            mutexUnlock(&s_cellLock);
+            return;
+        }
+        const auto look = [&](const BlitRect& d) {
+            if (d.x0 >= d.x1 || d.y0 >= d.y1) return;
+            const u32 c1 = std::min((d.x1 - 1u) / kCellPx + 1u, UH_CELL_COLS), w1 = std::min((d.y1 - 1u) / kCellPx + 1u, UH_CELL_ROWS);
+            for (u32 row = d.y0 / kCellPx; row < w1; ++row)
+                for (u32 col = d.x0 / kCellPx; col < c1; ++col) {
+                    // (5 places of it: only panels matter, and they are larger than a cell)
+                    static constexpr u8 kAt[5][2] = { { 6, 6 }, { 1, 1 }, { 10, 1 }, { 1, 10 }, { 10, 10 } };
+                    bool over = false;
+                    for (u32 k = 0; k < 5 && !over; ++k) {
+                        const u32 x = col * kCellPx + kAt[k][0], y = row * kCellPx + kAt[k][1];
+                        over = x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1 &&
+                               (fb[blRowStart(y, strideP) + (x >> 4) * 256u + blPiece((x >> 2) & 3u) + (x & 3u)] >> 24);
+                    }
+                    setCell(row * UH_CELL_COLS + col, over, nowMs);
+                    if (s_lumaOn) {
+                        u32 sum = 0;
+                        for (u32 y = row * kCellPx + 1; y < (row + 1) * kCellPx; y += 3)
+                            for (u32 x = col * kCellPx + 1; x < (col + 1) * kCellPx; x += 3) {
+                                if (x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1) continue;
+                                const u32 c = fb[blRowStart(y, strideP) + (x >> 4) * 256u + blPiece((x >> 2) & 3u) + (x & 3u)];
+                                sum += (c & 0xFF) * 54u + ((c >> 8) & 0xFF) * 183u + ((c >> 16) & 0xFF) * 19u;
+                            }
+                        s_cellLuma[row * UH_CELL_COLS + col] = static_cast<u8>(sum >> 12);
+                    }
+                }
+        };
+        if (all || std::exchange(s_lumaAll, false) || !(s_cellRect == r)) {
+            look(s_cellRect);        // (where it was)
+            look(r);
+            s_cellRect = r;
+        } else {
+            for (u32 k = 0; k < nDrawn; ++k) look(drawn[k]);
+        }
+        mutexUnlock(&s_cellLock);
+    }
+
     void blFree() {
         for (u32*& p : s_blStrip) { std::free(p); p = nullptr; }
     }
@@ -1790,16 +2011,16 @@ namespace {
         return rc;
     }
 
-    // Row worker: shares the host thread's scaling, on the system's other core (made in hostStart
-    // only when there are two, joined in hostStop). Both take kSplitRows rows at a time until none
-    // are left, so a worker held up by something else only leaves more to the host thread.
+    // Row worker: shares the host thread's copying out and scaling, on the system's other core
+    // (made in hostStart only when there are two, joined in hostStop). Both take kSplitRows rows
+    // at a time until none are left, so a worker held up by something else only leaves more to
+    // the host thread.
     constexpr u32 kSplitRows  = 16;
     constexpr u32 kSplitMinPx = 256 * 256;   // smaller rectangles cost less than the hand-over
     struct RowJob {
-        uint32_t* dst;
-        uint32_t  strideP;
-        BlitRect  r;
-        u32       a0, a1;
+        void (*run)(const void* fn, u32 y0, u32 y1, u32 worker);
+        const void* fn;
+        u32 y0, y1;
     };
     Thread            s_rowThread{};
     bool              s_rowUp = false;
@@ -1812,12 +2033,23 @@ namespace {
         const RowJob& j = s_rowJob;
         for (;;) {
             const u32 y = s_rowNext.fetch_add(kSplitRows, std::memory_order_relaxed);
-            if (y >= j.r.y1) return;
-            BlitRect part = j.r;
-            part.y0 = std::max(y, j.r.y0);
-            part.y1 = std::min(y + kSplitRows, j.r.y1);
-            drawRowsTo(j.dst, j.strideP, part, j.a0, j.a1, worker);
+            if (y >= j.y1) return;
+            j.run(j.fn, std::max(y, j.y0), std::min(y + kSplitRows, j.y1), worker);
         }
+    }
+
+    // fn(from, to, worker) for the rows [y0, y1) in parts of kSplitRows, each starting at a multiple
+    // of it (block-linear: a row of blocks, so the two threads share no cache line). px: how much
+    // it is; little: all at once here. Host thread only.
+    template <typename Fn>
+    void shareRows(u32 y0, u32 y1, u32 px, const Fn& fn) {
+        if (y0 >= y1) return;
+        if (!s_rowUp || px < kSplitMinPx) { fn(y0, y1, 0u); return; }
+        s_rowJob = RowJob{ [](const void* f, u32 a, u32 b, u32 w) { (*static_cast<const Fn*>(f))(a, b, w); }, &fn, y0, y1 };
+        s_rowNext.store(y0 & ~(kSplitRows - 1u), std::memory_order_relaxed);
+        semaphoreSignal(&s_rowGo);
+        takeRows(0);
+        semaphoreWait(&s_rowDone);
     }
 
     void rowWorkerMain(void*) {
@@ -1857,16 +2089,13 @@ namespace {
 
     // drawRows, shared with the row worker when there is one and the rectangle is worth it
     void drawRowsShared(uint32_t* dst, uint32_t strideP, const BlitRect& r, u32 a0, u32 a1) {
-        if (!s_rowUp || r.x0 >= r.x1 || r.y0 >= r.y1 || (r.x1 - r.x0) * (r.y1 - r.y0) < kSplitMinPx) {
-            drawRowsTo(dst, strideP, r, a0, a1, 0);
-            return;
-        }
-        s_rowJob = RowJob{ dst, strideP, r, a0, a1 };
-        // (block-linear: each part a row of blocks, so the two threads share no cache line)
-        s_rowNext.store(g_blockLinear.load(std::memory_order_relaxed) ? r.y0 & ~(kSplitRows - 1u) : r.y0, std::memory_order_relaxed);
-        semaphoreSignal(&s_rowGo);
-        takeRows(0);
-        semaphoreWait(&s_rowDone);
+        if (r.x0 >= r.x1) return;
+        shareRows(r.y0, r.y1, (r.x1 - r.x0) * (r.y1 - r.y0), [&](u32 y0, u32 y1, u32 worker) {
+            BlitRect part = r;
+            part.y0 = y0;
+            part.y1 = y1;
+            drawRowsTo(dst, strideP, part, a0, a1, worker);
+        });
     }
 
     // prepareBlitFrame, then the images' larger versions resized to their size on the surface
@@ -3015,6 +3244,7 @@ namespace {
         u32  stuckSlots          = 0;       // buffers not given back in a row (see kStuckSlotLimit)
         u64  stuckSinceMs        = 0;       //   since the first of them
         u64  nextStuckRemakeMs   = 0;
+        u64  nextHzMs            = 0;     // when the display's refresh rate is read again
         u64  lastPassMs          = 0;
         bool layerRemake         = false;   // the surface was closed for either, and is not back yet
         
@@ -3025,6 +3255,7 @@ namespace {
         bool loggedRoute         = false;
     #endif
         u64  lastPresentMs       = 0;
+        u64  moveHoldUntilMs     = 0;     // moved to the other layer: the next new frame is shown, or then
         u64  slotWaitSinceMs     = 0;
         bool waitingSlot         = false;
         BlitRect bufRect[Vi2Surface::kNumBufs] = {};   // what each buffer was last drawn over
@@ -3061,12 +3292,130 @@ namespace {
         bool     earlyTaken          = false;
         BoxList  earlyChanged        = {};
         u32      earlySeq            = 0;
+        u32      earlyLostGen        = 0;   // (g_wallLostGen then)
+        u64      wallLostMs          = 0;   // g_wallLost seen since
         int      earlyRot            = 0;
 
+        // Live glass: one frame at a time, all of it between two refreshes. The screen has changed
+        // (the buffer before is free) -> the newest picture of what is behind -> Tesla draws ->
+        // drawn here and presented for the next refresh. Taken early as above, a frame waited a
+        // refresh, and its glass showed the screen of 2 to 3 refreshes ago. Only while Tesla's
+        // drawing and ours fit well inside a refresh, and given up for a while when refreshes
+        // are missed all the same.
+        constexpr u64 kRefreshNs = 16'666'667ULL;
+        constexpr u32 kLateFits = 13'000'000u, kLateKeeps = 14'500'000u;   // (both drawings together)
+        constexpr u32 kLateLast = 14'500'000u;                             // (with the wait for a picture)
+        enum class Late : u8 { Off, Shown, Free, Drawing };   // presented; the buffer is free; Tesla draws
+        Late late           = Late::Off;
+        u32  hostNs         = 0;            // a pass that presents (highAverage)
+        u32  lateSpareNs    = 5'000'000u;   // the longest wait for a picture
+        u32  lateMissed     = 0, lateMet = 0;
+        u64  lateOffUntilMs = 0, lateOffMs = 5000;
+        u64  lateFreeNs     = 0;            // when the buffer was free last
+        u64  lateBeforeNs   = 0;            // ... and the time before that
+        u64  lateSeenNs     = 0;            // the newest picture then
+        u64  latePhaseNs    = 0;            // how long after it the pictures come (averaged)
+        bool lateWaited     = false;        // this frame waited for one
+        u32  lateGrowAt     = 1024u;        // refreshes met in a row before that wait may grow again
+        bool latePresented  = false;        // (since then)
+    #if VI_LOGGING
+        u32  statLate = 0;
+        u64  statAgeNs = 0;
+    #endif
+        const auto holdDraw = [](bool on) {
+            mutexLock(&g_stateLock);
+            const bool was = std::exchange(g_drawHeld, on);
+            mutexUnlock(&g_stateLock);
+            if (was && !on) ueventSignal(&g_frameTaken);
+        };
+        const auto lateSettle = [&](u64 tMs, bool shown) {
+            const u32 both = g_drawNs.load(std::memory_order_relaxed) + hostNs;
+            mutexLock(&g_stateLock);
+            const bool glass = g_wall.px && (g_wall.key >> 63);
+            mutexUnlock(&g_stateLock);
+            const bool on = shown && glass && g_isOutside.load(std::memory_order_relaxed) && hostNs && tMs >= lateOffUntilMs &&
+                            both <= (late == Late::Off ? kLateFits : kLateKeeps);
+            if (on == (late != Late::Off)) return;
+            if (!on && shown && glass && tMs >= lateOffUntilMs) lateOffUntilMs = tMs + 1000;
+            late = on ? Late::Shown : Late::Off;
+            lateMissed = lateMet = 0;
+            lateFreeNs = 0;
+            latePresented = false;
+            if (!on) holdDraw(false);
+        };
+        // The wait at the end of a pass
+        const auto lateWait = [&](u64 tMs) {
+            const auto now = [] { return armTicksToNs(armGetSystemTick()); };
+            if (late == Late::Shown) {
+                // (nothing presented, so nothing to wait for: the same pace)
+                const u64 soonest = lateFreeNs + 16'000'000ULL, t0 = now();
+                if (lateFreeNs && t0 < soonest) svcSleepThread(static_cast<s64>(soonest - t0));
+                const u64 giveUp = now() + 40'000'000ULL;
+                while (g_surface.nextBufferFree() == 0 && now() < giveUp && !g_hostStop.load(std::memory_order_acquire))
+                    svcSleepThread(500'000);
+                const u64 t = now();
+                if (latePresented && lateFreeNs) {
+                    if (t - lateFreeNs > kRefreshNs * 3 / 2) {   // a refresh was missed
+                        lateMet = 0;
+                        if (lateWaited) {                    // (waited too long: less, and longer before trying more)
+                            lateSpareNs = lateSpareNs > 1'000'000u ? lateSpareNs - 1'000'000u : 0u;
+                            lateGrowAt = std::min(lateGrowAt * 2u, 65536u);
+                        }
+                        if (++lateMissed > 12) {
+                            lateOffUntilMs = tMs + lateOffMs;
+                            lateOffMs = std::min<u64>(lateOffMs * 2, 80000);
+                        }
+                    } else if (++lateMet % 64u == 0) {
+                        lateMissed /= 2;
+                        if (lateMet % lateGrowAt == 0 && lateSpareNs < 5'000'000u) lateSpareNs += 500'000u;
+                    }
+                }
+                latePresented = false;
+                lateWaited = false;
+                lateBeforeNs = lateFreeNs;
+                lateFreeNs = t;
+                late = Late::Free;                          // (a pass first: the input as it is now)
+                return;
+            }
+            if (late == Late::Free) {
+                // A picture that comes while Tesla draws is still used (freshenGlass, before the
+                // submit). One that comes a little later than that is waited for, if there is time.
+                const u32 drawNs = g_drawNs.load(std::memory_order_relaxed), both = drawNs + hostNs;
+                const u32 spare = std::min(both < kLateLast ? kLateLast - both : 0u, lateSpareNs);
+                u64 pic = g_pictureNs.load(std::memory_order_acquire);
+                if (pic != lateSeenNs && lateBeforeNs && pic > lateBeforeNs && pic - lateBeforeNs < kRefreshNs) {
+                    const u64 after = pic - lateBeforeNs;
+                    latePhaseNs = latePhaseNs ? (latePhaseNs * 7u + after) / 8u : after;
+                }
+                lateSeenNs = pic;
+                const u64 inTime = drawNs > 1'500'000u ? drawNs - 1'500'000u : 0u;   // (used when it comes by then)
+                const u64 need = latePhaseNs + 700'000u > inTime ? latePhaseNs + 700'000u - inTime : 0u;
+                if (need && need <= spare && now() - pic < 100'000'000ULL) {
+                    const u64 until = lateFreeNs + need;
+                    for (u64 t = now(); pic < lateFreeNs && t < until; t = now()) {
+                        lateWaited = true;
+                        (void)waitSingle(waiterForUEvent(&g_pictureNew), until - t);
+                        pic = g_pictureNs.load(std::memory_order_acquire);
+                    }
+                }
+                holdDraw(false);
+                late = Late::Drawing;
+            }
+            const u64 until = now() + 10'000'000ULL;
+            for (u64 t = now(); t < until; t = now()) {
+                mutexLock(&g_stateLock);
+                const bool ready = g_submitUnseen;
+                mutexUnlock(&g_stateLock);
+                if (ready || R_FAILED(waitSingle(waiterForUEvent(&g_frameSubmitted), until - t))) break;
+            }
+        };
+
         const auto takeEarly = [&]() {
+            if (late != Late::Off) return;
             if (earlyTaken || !wasDisplaying || !g_surface.isReady()) return;
             mutexLock(&g_stateLock);
             const bool ready = g_frameHeld && g_frameSeq != presentedSeq;
+            const u32 lostGen = g_wallLostGen;
             mutexUnlock(&g_stateLock);
             if (!ready) return;
             BoxList ch;
@@ -3075,6 +3424,7 @@ namespace {
             earlyTaken   = true;
             earlyChanged = ch;
             earlySeq     = s_takenSeq;
+            earlyLostGen = lostGen;
             earlyRot     = rotation;
         };
 
@@ -3100,6 +3450,43 @@ namespace {
                 }
             }
             if (g_surface.isReady()) layerRemake = false;
+
+            // The frosted glass was switched on or off: the overlay moves to the other layer (see
+            // Vi2Surface::setOutsideCaptures). On: at once, or its pictures have the overlay in them
+            // until it is hidden. Off: while nothing of it is on screen (until then nothing is wrong).
+            {
+                const bool want = g_wantOutside.load(std::memory_order_acquire) && !s_outsideFailed && !g_surface.leftBehind();
+                bool move = want != g_surface.wantsOutside() && (want || !wasDisplaying);
+                if (move && wasDisplaying) {
+                    g_surface.setOutsideCaptures(true);
+                    if (g_surface.moveOutside()) {
+                        move = false;            // (still on screen, as it was)
+                    } else {
+                        VI_LOG("[vi2] glass switched on while shown: surface made again on screen2\n");
+                        g_surface.clearAndHide();
+                        g_surface.waitRouteOff();
+                        stuckSlots      = 0;
+                        slotWaitSinceMs = 0;
+                        cellsAllOpen(tMs);
+                        wasDisplaying = false;
+                        earlyTaken    = false;
+                        // (its last frame isn't drawn again: the wallpaper under it may be gone, given
+                        // up for the glass)
+                        moveHoldUntilMs = tMs + 1000;
+                    }
+                }
+                if (move) {
+                    if (g_surface.isRouteEnabled()) g_surface.setRouteEnabled(false);
+                    const bool again = g_surface.isReady();
+                    g_surface.setOutsideCaptures(want);   // (first: see Vi2Surface::checkMemory)
+                    if (again) g_surface.shutdown();
+                    if (again && R_FAILED(g_surface.initialize(VI_SURFACE_LOG, nullptr))) nextViRetryMs = tMs + 100;
+                    bufClean[0] = bufClean[1] = false;
+                    s_layoutValid = false;
+                }
+                g_isOutside.store(g_surface.outsideCaptures(), std::memory_order_release);
+                g_outsideTried.store(g_surface.wantsOutside() || s_outsideFailed || g_surface.leftBehind(), std::memory_order_release);
+            }
 
             // HOME while an app runs: switch screen0 between Home Menu and the app,
             // so the overlay stays visible over Home Menu.
@@ -3639,8 +4026,14 @@ namespace {
                      presentFails, stuckSlots);
                 if (g_surface.isRouteEnabled())
                     g_surface.setRouteEnabled(false);
+                const bool wasOutside = g_surface.outsideCaptures();
                 g_surface.shutdown();
-                if (presentFails >= kPresentFailLimit && g_blockLinear.load(std::memory_order_relaxed)) {
+                if (wasOutside) {         // (first the usual layer, before anything else is given up)
+                    VI_LOG("[vi2] screen2 takes no frames: back to screen1\n");
+                    s_outsideFailed = true;
+                    g_surface.setOutsideCaptures(false);
+                    g_isOutside.store(false, std::memory_order_release);
+                } else if (presentFails >= kPresentFailLimit && g_blockLinear.load(std::memory_order_relaxed)) {
                     blockLinearOff("the display refuses it");
                     rotation = rotationFor(lastMode);
                     u32 w = 0, h = 0;
@@ -3654,6 +4047,7 @@ namespace {
                 slotWaitSinceMs = 0;
                 layerRemake     = true;
                 bufClean[0] = bufClean[1] = false;
+                cellsAllOpen(tMs);
                 wasDisplaying = false;
                 s_layoutValid = false;
             }
@@ -3669,6 +4063,8 @@ namespace {
                     }
                     const u32 seq = g_frameSeq;
                     const bool unseen = g_submitUnseen;
+                    const bool wallLost = g_wallLost;
+                    if (earlyLostGen != g_wallLostGen) earlyTaken = false;   // (its background is gone)
                     mutexUnlock(&g_stateLock);
                     
                     // Only a changed frame is presented, and never sooner than kMinPresentGapMs
@@ -3677,15 +4073,30 @@ namespace {
                     
                     // A frame handed over unchanged is taken at the pace presents would have
                     // (Tesla draws its next one after each is taken), and not drawn.
-                    if (!changed && unseen && tMs - lastPresentMs >= kMinPresentGapMs) {
+                    const u64 minGapMs = late != Late::Off ? 4 : kMinPresentGapMs;   // (late: lateWait keeps the pace)
+                    if (!changed && unseen && tMs - lastPresentMs < (late != Late::Off ? 4 : 16)) {
+                        waitingSlot = true;    // (a moment more)
+                    } else if (!changed && unseen) {
                         mutexLock(&g_stateLock);
                         g_submitUnseen = false;
                         g_frameHeld = false;   // (unchanged: nothing to read)
+                        g_drawHeld  = late != Late::Off;
                         mutexUnlock(&g_stateLock);
                         ueventSignal(&g_frameTaken);
                         lastPresentMs = tMs;
+                        if (late != Late::Off) late = Late::Shown;
                     }
-                    bool due = changed && (tMs - lastPresentMs >= kMinPresentGapMs);
+                    bool due = changed && (tMs - lastPresentMs >= minGapMs);
+                    if (!wallLost) {
+                        wallLostMs = 0;
+                    } else {                     // (1.5 s at most: the glass's first picture takes far less)
+                        if (!wallLostMs) wallLostMs = tMs;
+                        if (tMs - wallLostMs < 1500) due = false;
+                    }
+                    if (moveHoldUntilMs) {
+                        if (seq == presentedSeq && tMs < moveHoldUntilMs) due = false;
+                        else moveHoldUntilMs = 0;
+                    }
                     if (due) {
                         // Still on screen: wait for VI2 to reclaim it (checked again next pass)
                         if (!slotWaitSinceMs) slotWaitSinceMs = tMs;
@@ -3727,6 +4138,8 @@ namespace {
 
                         BoxList changedPx;
                         BlitRect r;
+                        const bool tookEarly = earlyTaken;
+                        if (late != Late::Off) holdDraw(true);   // (its next frame: once lateWait says so)
 
                         if (earlyTaken && earlyRot == rotation) {   // in g_pm already (takeEarly)
                             r = prepareBlit(g_surface.frameWidth(), g_surface.frameHeight(), rotation, &changedPx, false);
@@ -3738,6 +4151,8 @@ namespace {
 
                         earlyTaken = false;
 
+                        // (what this buffer lacks of the frames before this one)
+                        const BoxList lacks = boxListMinus(bufStale[bi], changedPx);
                         for (u32 k = 0; k < Vi2Surface::kNumBufs; ++k)
                             boxListAdd(bufStale[k], changedPx);
 
@@ -3779,10 +4194,10 @@ namespace {
                                                    bufLayoutGen[ob] == s_layoutGen && bufLutGen[ob] == lutGen;
                             const BoxList& scale = fromOther ? changedPx : bufStale[bi];
                             if (fromOther) {
-                                for (u32 i = 0; i < bufStale[bi].n; ++i) {
+                                for (u32 i = 0; i < lacks.n; ++i) {   // (what is drawn below isn't copied first)
                                     BlitRect cr;
                                     u32 a0 = 0, a1 = 0;
-                                    if (!changedRect(bufStale[bi].b[i], &cr, &a0, &a1)) continue;
+                                    if (!changedRect(lacks.b[i], &cr, &a0, &a1)) continue;
                                     copySurfaceRect(fb, other, stridePx, cr);
                                 #if VI_LOGGING
                                     statCopiedPx += static_cast<u64>(cr.x1 - cr.x0) * (cr.y1 - cr.y0);
@@ -3808,6 +4223,7 @@ namespace {
                     #if VI_LOGGING
                         const u64 drawEndNs = armTicksToNs(armGetSystemTick());
                     #endif
+                        noteCells(fb, stridePx, r, drawn, nDrawn, fullDraw, tMs);
                         bufRect[bi]      = r;
                         bufClean[bi]     = havePm;   // (transparent: drawn whole next time)
                         bufRot[bi]       = rotation;
@@ -3839,7 +4255,17 @@ namespace {
                         } else {
                             presentFails = 0;
                         }
+                        // (a frame taken early was copied out before this pass)
+                        hostNs = highAverage(hostNs, armTicksToNs(armGetSystemTick()) - loopStartNs + (tookEarly ? 1'500'000u : 0u));
+                        if (late != Late::Off) {
+                            late = Late::Shown;
+                            latePresented = true;
+                        }
                     #if VI_LOGGING
+                        if (const u64 made = g_glassMadeNs.load(std::memory_order_relaxed); late != Late::Off && made) {
+                            ++statLate;
+                            statAgeNs += armTicksToNs(armGetSystemTick()) - made;
+                        }
                         // Frames shown and the time each took here, every 10 s while shown
                         const u64 doneNs = armTicksToNs(armGetSystemTick());
                         statDrawNs    += doneNs - drawStartNs;
@@ -3865,6 +4291,10 @@ namespace {
                                  statAreaPx ? 100.0 * static_cast<double>(statCopiedPx) / static_cast<double>(statAreaPx) : 0.0,
                                  submits, g_frameW, g_frameH, r.x1 - r.x0, r.y1 - r.y0);
                             statFrames = 0; statDrawNs = 0; statScaleNs = 0; statPresentNs = 0; statSinceMs = tMs;
+                            VI_LOG("[vi2] drawn within the refresh: %u of them, the glass's picture %.1f ms old as presented (drawing takes %.1f + %.1f ms, pictures %.1f ms after a refresh, up to %.1f to wait for one, %u refreshes missed)\n",
+                                 statLate, statLate ? statAgeNs / 1e6 / statLate : 0.0,
+                                 g_drawNs.load(std::memory_order_relaxed) / 1e6, hostNs / 1e6, latePhaseNs / 1e6, lateSpareNs / 1e6, lateMissed);
+                            statLate = 0; statAgeNs = 0;
                             statDrawnPx = 0; statAreaPx = 0; statCopiedPx = 0;
                         }
                         if (!loggedPresent) {
@@ -3887,40 +4317,45 @@ namespace {
                 } else if (wasDisplaying) {
                     stuckSlots      = 0;   // (counted afresh when shown again)
                     slotWaitSinceMs = 0;
-                    // Present one clean transparent frame before disabling the route.
-                    uint32_t stridePx = 0;
-                    uint32_t* fb = g_surface.beginFrame(&stridePx);
-                    if (fb) {
-                        std::memset(fb, 0, g_surface.bufferBytes());
-                        (void)g_surface.presentFrame();
-                    }
+                    // A transparent frame, then the route off: at once for a screenshot, which fails
+                    // while it is on.
+                    g_surface.clearAndHide(tMs < captureUntilMs);
                     bufClean[0] = bufClean[1] = false;   // (the next showing clears both again)
                 #if VI_LOGGING
                     statFrames = 0; statDrawNs = 0; statScaleNs = 0; statPresentNs = 0; statSinceMs = 0;
                     statDrawnPx = 0; statAreaPx = 0; statCopiedPx = 0;
                 #endif
-                    g_surface.setRouteEnabled(false);
+                    cellsAllOpen(tMs);
                     wasDisplaying = false;
                     earlyTaken    = false;   // (not presented: the next showing starts from the newest frame)
                 }
             }
 
-            // While shown, a pass every 60 Hz refresh, its own work included (2 ms while a
-            // buffer is still on screen, so it is taken as soon as VI2 gives it back);
-            // 30 Hz otherwise.
+            if (wasDisplaying && tMs >= nextHzMs && g_surface.isReady()) {
+                nextHzMs = tMs + 500;
+                g_displayHz.store(g_surface.refreshHz(), std::memory_order_relaxed);
+            }
+
+            // While shown, a pass a little sooner than the next 60 Hz refresh, its own work included,
+            // then every ms until the buffer on screen is given back: in step with the display (a
+            // period of its own drifted against it, and a refresh was missed each time it had
+            // gone all the way round: ~55 frames a second).
             // Hidden: 60 Hz, 125 Hz while touched (a swipe from the edge has to be seen as it
             // starts, within its first ~16 px).
             u64 sleepNs = g_input.touch_count ? 8'000'000ULL : 16'000'000ULL;
             if (needDisplay) {
-                constexpr u64 kTickNs = 16'666'667ULL;
+                constexpr u64 kTickNs = 15'600'000ULL;
                 const u64 spent = armTicksToNs(armGetSystemTick()) - loopStartNs;
-                sleepNs = waitingSlot ? 2'000'000ULL : (spent + 1'000'000ULL < kTickNs ? kTickNs - spent : 1'000'000ULL);
+                sleepNs = waitingSlot ? 1'000'000ULL : (spent + 1'000'000ULL < kTickNs ? kTickNs - spent : 1'000'000ULL);
             }
             
             // The sleep, woken by each submit to take the frame early (takeEarly). Its end is
             // fixed before the take, so the take's time comes out of the sleep and the passes
             // keep their 60 Hz period (counted after it, they drifted to ~50 presents a second).
-            {
+            lateSettle(tMs, needDisplay && wasDisplaying && g_surface.isReady());
+            if (late != Late::Off && !waitingSlot) {
+                lateWait(tMs);
+            } else {
                 const u64 until = armTicksToNs(armGetSystemTick()) + sleepNs;
                 if (needDisplay) takeEarly();
                 for (;;) {
@@ -3932,28 +4367,48 @@ namespace {
             }
         }
 
+        holdDraw(false);
         if (inputBlocked)
             setBackgroundInputBlocked(false);
 
         // Told to stop with a frame still on screen: an overlay that closes quickly (a Status
         // Monitor mode left by another overlay's combo) gets here before the pass that would have
-        // seen it hidden. The same goodbye as there: a transparent frame, on screen once the
-        // buffer before it is given back, then the route off.
-        if (wasDisplaying && g_surface.isReady()) {
-            uint32_t stridePx = 0;
-            if (uint32_t* fb = g_surface.beginFrame(&stridePx)) {
-                std::memset(fb, 0, g_surface.bufferBytes());
-                if (R_SUCCEEDED(g_surface.presentFrame())) {
-                    for (int i = 0; i < 20 && g_surface.nextBufferFree() == 0; ++i)
-                        svcSleepThread(2'000'000);
-                }
+        // seen it hidden. The same goodbye as there.
+        if (wasDisplaying && g_surface.isReady())
+            g_surface.clearAndHide();
+    }
+
+    // Screen2 would not let go of the overlay's surface once (Vi2Surface::leftBehind): remembered
+    // on the card, so every later overlay stays on screen1 (its glass is then worked out from
+    // around it). Deleting the file tries screen2 again.
+    constexpr const char* kNoScreen2Path = "sdmc:/config/ultrahand/cache/screen2_unused";
+
+    bool screen2Refused() {
+        // (earlier test builds)
+        std::remove("sdmc:/config/ultrahand/cache/no_screen2");
+        std::remove("sdmc:/config/ultrahand/cache/screen2_off");
+        FILE* const f = std::fopen(kNoScreen2Path, "rb");
+        if (f) std::fclose(f);
+        return f != nullptr;
+    }
+
+    // The old surface holds part of this process' memory: the loader is asked for a fresh one.
+    void noteLeftBehind() {
+        s_outsideFailed = true;
+        for (const std::string& path : { std::string(kNoScreen2Path), ult::OVL_RELOAD_FLAG_PATH }) {
+            if (FILE* const f = std::fopen(path.c_str(), "wb")) {
+                std::fputc(1, f);
+                std::fclose(f);
             }
-            g_surface.setRouteEnabled(false);
         }
+        VI_LOG_LINE("[vi2] screen2 kept the surface: screen1 from now on, and a fresh process next\n");
     }
 
     void hostStart() {
+        s_outsideFailed = screen2Refused();
+        cellsAllOpen(armTicksToNs(armGetSystemTick()) / 1000000ULL);
         g_rotSetting = readRotationSetting();
+        VI_LOG("[vi2] frosted glass build 13\n");
         VI_LOG("[vi2] ounce_rotation = %d, ounce_resolution = %d, ounce_touch_space = %d (-1 = auto), ounce_alpha_gamma = %.2f, "
              "ounce_chat_hold_ms = %u, ounce_hid_probe = %d, on_lock_screen = %d\n",
              g_rotSetting, g_resSetting, g_touchSetting, static_cast<double>(g_alphaGamma), g_chatHoldMs.load(), g_hidProbe ? 1 : 0,
@@ -4009,6 +4464,7 @@ namespace {
         }
         ueventCreate(&g_frameTaken, true);
         ueventCreate(&g_frameSubmitted, true);
+        ueventCreate(&g_pictureNew, true);
         g_hidOk = initOverlayHid();
         if (R_SUCCEEDED(hidsysInitialize())) {
             g_hidsysOk = true;
@@ -4087,6 +4543,8 @@ namespace {
         // display can still read them (a white frame, now and then, between two overlays)
         g_surface.waitRouteOff();
         g_surface.shutdown();
+        if (g_surface.leftBehind())
+            noteLeftBehind();
         g_surface.releaseMemory();
         blFree();
         if (g_homeEventOk) {
@@ -4153,25 +4611,18 @@ static void submitFrame(const Px* swizzled, uint16_t width, uint16_t height) {
     // (the frame itself is read later, by the host thread): the runs that changed are all the
     // host thread draws again. Changed rows close together make a band, and each band a
     // rectangle. (A changed run with the same hash, 1 in 2^32, would wait for its next change.)
-    // CRC-32C where the CPU has it (two instructions a run, against three multiplies and the
-    // mixing between them): a CRC never misses a change confined to 32 neighbouring bits, so
-    // one or two changed pixels in a run are always seen.
-    // (v: a run's 16 bytes, or 32 of an RGBA8888 frame)
-    constexpr u32 kRunWords = sizeof(Px);
-    const auto runHash = [](const u64* v) -> u32 {
-    #if defined(__ARM_FEATURE_CRC32)
-        u32 c = 0xFFFFFFFFu;
-        for (u32 i = 0; i < kRunWords; ++i) c = __crc32cd(c, v[i]);
-        return c;
-    #else
-        u64 m = 0;
-        for (u32 i = 0; i < kRunWords; i += 2u)
-            m = (m * 31u) ^ (v[i] * 0x9E3779B97F4A7C15ull) ^ ((v[i + 1u] ^ (v[i + 1u] >> 29)) * 0xC2B2AE3D27D4EB4Full);
-        m ^= m >> 31;
-        m *= 0xBF58476D1CE4E5B9ull;
-        return static_cast<u32>(m ^ (m >> 32));
-    #endif
-    };
+    // (see runHash)
+    // The wallpaper or glass under it is new everywhere: all of it is drawn again, whatever changed
+    // in it, and the host thread notes the hashes as it reads the frame. (Until it has, the next
+    // frame counts as changed too.)
+    {
+        const FrameWall& nw = g_wallBuild;
+        const bool part = g_wall.px && nw.changedFrom && nw.changedFrom == g_wall.key && nw.sameButKey(g_wall) &&
+                          nw.chgY0 < nw.chgY1 && nw.chgX0 < nw.chgX1 && nw.h;
+        const bool windows = (!nw.px || nw.winW) && (!g_wall.px || g_wall.winW);
+        if (g_hashOwed || (!(nw == g_wall) && !part && !windows)) whole = true;
+    }
+    g_hashOwed = whole;
 
     // A row's changed runs make spans, split where kSpanGapRuns or more unchanged runs lie
     // between them. A span carries on an open band (a rectangle growing down) that it overlaps
@@ -4191,7 +4642,7 @@ static void submitFrame(const Px* swizzled, uint16_t width, uint16_t height) {
         boxListAdd(changed, open[i]);
         open[i] = open[--nOpen];
     };
-    for (u32 y = 0; y < h; ++y) {
+    for (u32 y = 0; !whole && y < h; ++y) {
         u32* const hrow = g_runHash + static_cast<size_t>(y) * gw;
         const u32 yHi = ((((y & 127u) >> 4u) + ((y >> 7u) * owv)) << 9u) +
                         ((y & 8u) << 5u) + ((y & 6u) << 4u) + ((y & 1u) << 3u);
@@ -4199,16 +4650,8 @@ static void submitFrame(const Px* swizzled, uint16_t width, uint16_t height) {
         u32 ns = 0;
         for (u32 g = 0; g < gw; ++g) {
             const u32 x = g * 8u;
-            const u32 off = yHi + ((g >> 2u) << 12u) + ((g & 2u) << 6u) + ((g & 1u) << 4u);   // (x = 8g)
-            u64 v[kRunWords] = {};
-            static_assert(sizeof(v) == 8 * sizeof(Px));
-            if (x + 8u <= w) {
-                std::memcpy(v, swizzled + off, sizeof(v));
-            } else {   // (a last run shorter than 8)
-                std::memcpy(v, swizzled + off, (w - x) * sizeof(Px));
-            }
-            const u32 hv = runHash(v);
-            if (whole || hrow[g] != hv) {
+            const u32 hv = runHash(swizzled, yHi, g, w);
+            if (hrow[g] != hv) {
                 hrow[g] = hv;
                 const u32 xe = std::min(x + 8u, w);
                 if (ns && (x < sx1[ns - 1] + kSpanGapRuns * 8u || ns == kMaxSpans))
@@ -4388,9 +4831,15 @@ static void submitFrame(const Px* swizzled, uint16_t width, uint16_t height) {
         ++g_frameSeq;   // (an unchanged frame is only taken: see the host loop)
 
     g_submitUnseen = true;
+    g_wallLost = false;
 #if VI_LOGGING
     ++g_submitCount;
 #endif
+    if (g_drawFromNs) {
+        const u64 d = armTicksToNs(armGetSystemTick()) - g_drawFromNs;
+        if (d < 50'000'000ULL) g_drawNs.store(highAverage(g_drawNs.load(std::memory_order_relaxed), d), std::memory_order_relaxed);
+        g_drawFromNs = 0;
+    }
     mutexUnlock(&g_stateLock);
     ueventSignal(&g_frameSubmitted);
 }
@@ -4507,6 +4956,9 @@ void uhBackendFrameWallpaper(const uint8_t* rgb, uint16_t w, uint16_t h, uint8_t
             fw.chgY1 = region->changed_y1;
         }
     }
+#if VI_LOGGING
+    if (fw.key >> 63) g_glassMadeNs.store(g_pictureNs.load(std::memory_order_relaxed), std::memory_order_relaxed);
+#endif
     mutexLock(&g_stateLock);
     g_wallBuild = fw;
     mutexUnlock(&g_stateLock);
@@ -4514,25 +4966,60 @@ void uhBackendFrameWallpaper(const uint8_t* rgb, uint16_t w, uint16_t h, uint8_t
 
 void uhBackendFrameWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     mutexLock(&g_stateLock);
-    if (g_wallBuild.px) {
+    if (g_wallBuild.px && g_wallBuild.winW) {   // (in a window of its own already, a glass panel: that window's place)
+        g_wallBuild.winX += x; g_wallBuild.winY += y;
+    } else if (g_wallBuild.px) {
         g_wallBuild.winX = x; g_wallBuild.winY = y;
         g_wallBuild.winW = w; g_wallBuild.winH = h;
     }
     mutexUnlock(&g_stateLock);
 }
 
+void uhBackendCoveredCells(uint8_t* covered, uint32_t* sinceMs) {
+    mutexLock(&s_cellLock);
+    s_cellAskedMs = armTicksToNs(armGetSystemTick()) / 1000000ULL;
+    std::memcpy(covered, s_cellOver, sizeof(s_cellOver));
+    std::memcpy(sinceMs, s_cellSince, sizeof(s_cellSince));
+    mutexUnlock(&s_cellLock);
+}
+
+void uhBackendKeepOutOfCaptures(bool on) { g_wantOutside.store(on, std::memory_order_release); }
+
+bool uhBackendOutsideCaptures(void) { return g_isOutside.load(std::memory_order_acquire); }
+
+bool uhBackendMovingOutside(void) {
+    return g_wantOutside.load(std::memory_order_acquire) && !g_outsideTried.load(std::memory_order_acquire);
+}
+
+uint32_t uhBackendDisplayHz(void) { return g_displayHz.load(std::memory_order_relaxed); }
+
+bool uhBackendOwnCells(bool on, uint8_t* luma) {
+    mutexLock(&s_cellLock);
+    const bool have = s_lumaOn && !s_lumaAll;
+    if (on && !s_lumaOn) s_lumaAll = true;
+    s_lumaOn = on;
+    if (have && luma) std::memcpy(luma, s_cellLuma, sizeof(s_cellLuma));
+    mutexUnlock(&s_cellLock);
+    return have && luma;
+}
+
 void uhBackendWallpaperGone(void) {
+    bool taken = false;
     mutexLock(&g_stateLock);   // (waits for a copy in progress: none reads it after this)
     if (g_wall.px || g_wallBuild.px) {
         g_wall = FrameWall{};
         g_wallBuild = FrameWall{};
         s_wUpFor = FrameWall{};   // (host thread's: only read under this lock)
         if (g_frameW && g_frameH) {
-            boxListAdd(g_dirty, Box{ 0, g_frameW, 0, g_frameH });   // drawn again without it
-            ++g_frameSeq;
+            boxListAdd(g_dirty, Box{ 0, g_frameW, 0, g_frameH });   // (all of the next frame is drawn)
+            g_wallLost = true;
+            ++g_wallLostGen;
+            g_frameHeld = g_submitUnseen = false;   // (a frame drawn over it: not shown any more)
+            taken = true;
         }
     }
     mutexUnlock(&g_stateLock);
+    if (taken) ueventSignal(&g_frameTaken);
 }
 
 void uhBackendOverlayStays(void) {
@@ -4544,10 +5031,12 @@ void uhBackendOverlayStays(void) {
 void uhBackendWaitFrameTaken(uint64_t timeout_ns) {
     // Until the host thread has read the frame (g_frameHeld cleared), or the time is up: then
     // the frame is taken back, so Tesla can draw into its buffer again (see g_frameHeld).
+    // Live glass: and until its next frame is due (g_drawHeld).
     const u64 start = armTicksToNs(armGetSystemTick());
     for (;;) {
         mutexLock(&g_stateLock);
-        const bool held = g_frameHeld;
+        const bool held = g_frameHeld || g_drawHeld;
+        if (!held) g_drawFromNs = armTicksToNs(armGetSystemTick());
         mutexUnlock(&g_stateLock);
         if (!held) return;
         const u64 now = armTicksToNs(armGetSystemTick());
@@ -4560,7 +5049,13 @@ void uhBackendWaitFrameTaken(uint64_t timeout_ns) {
 void uhBackendReclaimFrame(void) {
     mutexLock(&g_stateLock);   // (waits for a copy in progress)
     g_frameHeld = false;
+    g_drawHeld  = false;
     mutexUnlock(&g_stateLock);
+}
+
+void uhBackendGlassPicture(void) {
+    g_pictureNs.store(armTicksToNs(armGetSystemTick()), std::memory_order_release);
+    ueventSignal(&g_pictureNew);
 }
 
 void uhBackendSetBackgroundAlpha(uint8_t alpha4) {

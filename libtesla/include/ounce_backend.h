@@ -113,8 +113,32 @@ typedef struct {
 void uhBackendFrameWallpaper(const uint8_t* rgb, uint16_t w, uint16_t h, uint8_t op8, uint8_t bgA8, uint64_t key,
                              const UltrahandBackendWallRegion* region);
 
+// For the frosted glass (glass.cpp): which cells of the screen (160x90, 12x12 pixels each) our
+// frame is over now, as last presented: 1 where it is. And since when (armGetSystemTick in ms);
+// a present is on screen up to three refreshes later.
+#define UH_CELL_COLS 160u
+#define UH_CELL_ROWS 90u
+void uhBackendCoveredCells(uint8_t* covered, uint32_t* sinceMs);
+
+// The overlay is to be kept out of the system's pictures of the screen (frosted glass on): it
+// goes on the screen layer they don't read, at once. Off: where
+// they do, from its next showing on.
+void uhBackendKeepOutOfCaptures(bool on);
+// Whether it is there now
+bool uhBackendOutsideCaptures(void);
+// It is to be, and has not been moved yet: a picture taken now has the overlay in it
+bool uhBackendMovingOutside(void);
+// The display's refresh rate in Hz (60 or 120), read twice a second while the overlay is shown.
+// 0: not known.
+uint32_t uhBackendDisplayHz(void);
+// To check that it is so: our frame's brightness in each cell (0-255), noted while on is set
+// (from the next frame on). False: none yet.
+bool uhBackendOwnCells(bool on, uint8_t* luma);
+// The glass has a new picture: the overlay's next frame is drawn with it (vi2_backend.cpp, lateWait)
+void uhBackendGlassPicture(void);
+
 // The wallpaper memory is about to be freed or reused: no frame reads it from now on (a copy
-// in progress is waited for). The frames are drawn again without it.
+// in progress is waited for). What is on screen stays until the next frame is handed over.
 void uhBackendWallpaperGone(void);
 void uhBackendSetVisible(bool visible);
 

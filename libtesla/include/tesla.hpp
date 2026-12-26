@@ -2384,6 +2384,28 @@ namespace tsl {
                 p = a;
                 len = b - a;
             }
+            // Rows, while a list draws its items (RowShift): the whole drawing this many physical
+            // pixels higher. Lists place their items on whole logical pixels, 1.5 px apart here: a
+            // moving list went on by 1, 2, 1, 2 px, and what is at odd rows was rounded differently
+            // at each step. Scissors are not moved: a list's edges stay where they are.
+            static inline s32 s_rowShift = 0;
+            struct RowShift {
+                explicit RowShift(s32 px) : was(s_rowShift) { s_rowShift = s_hidpi ? px : 0; }
+                ~RowShift() { s_rowShift = was; }
+                RowShift(const RowShift&) = delete;
+                RowShift& operator=(const RowShift&) = delete;
+                const s32 was;
+            };
+            static s32 hpy(s32 v) { return hpx(v) - s_rowShift; }
+            static void vspan(s32& p, s32& len) { hspan(p, len); p -= s_rowShift; }
+            // Physical pixels as an even number of logical ones (always 3 physical pixels to 2, so
+            // everything is rounded the same way wherever it is) and the 0-2 physical pixels left
+            static s32 evenRows(s32 px, s32& left) {
+                s32 pairs = px / 3;
+                left = px - pairs * 3;
+                if (left < 0) { left += 3; --pairs; }
+                return pairs * 2;
+            }
             // Scratch for the scaled bitmaps (one physical row, kept between calls)
             static inline u8*    s_rowBuf = nullptr;
             static inline size_t s_rowCap = 0;
@@ -2460,6 +2482,9 @@ namespace tsl {
             // UI, which composes exactly as before. s_uiValid: the last frame drew the whole UI over
             // the glass, at full opacity, with no notification.
             static inline bool s_keepUi = false, s_keepUiNow = false, s_uiValid = false;
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            static inline bool s_ounceReused = false;   // this frame is the last one's pixels (its glass may be new)
+        #endif
             // Wait for a glass strip in flight (Status Monitor Full mode): see endFrame
             static inline bool s_waitForStrip = false;
         #endif
@@ -2619,6 +2644,209 @@ namespace tsl {
                 s_ounceAdj8Bytes = 0;
                 s_ounceAdj8Valid = false;
             }
+
+            // The frosted glass as the backend takes it: a full-colour picture under the frame, as a
+            // wallpaper is (8-bit RGB, 448x720, upscaled there for a HiDPI frame). In the block the
+            // glass shares with the wallpaper, until ult::glass::release().
+            static constexpr size_t kOunceGlassBytes = 448u * 720u * 3u;
+            static inline u8* s_ounceGlass = nullptr;
+            // The glass drawn into this frame (0 none, 1 the whole column's, 2 a panel's) and its picture:
+            // made again at the end of the frame when a newer one came meanwhile (freshenGlass)
+            static inline u8  s_ounceGlassBy = 0;
+            static inline u32 s_ounceGlassGen = 0;
+            static inline bool s_ounceGlassAgain = false;
+            static inline u64 s_ounceGlassKey = 0;        // counts its pictures (bit 63 set: no wallpaper's)
+            static void ounceFreeGlass() {
+            #if ULT_GLASS_REGIONS
+                if (s_ouncePanel) {
+                    uhBackendWallpaperGone();
+                    std::free(s_ouncePanel);
+                    s_ouncePanel = nullptr;
+                    s_ouncePanelBytes = 0;
+                }
+            #endif
+                if (!s_ounceGlass) return;
+                uhBackendWallpaperGone();   // (the backend may read it until then)
+                ult::glass::sharedFree(s_ounceGlass);
+                s_ounceGlass = nullptr;
+            }
+
+        #if ULT_GLASS_REGIONS
+            // A panel's glass the same way: a picture of the panel's size, in a window of the frame
+            // (uhBackendFrameWindow). Its memory: the picture, the column table and four row rings.
+            static inline u8*    s_ouncePanel = nullptr;
+            static inline size_t s_ouncePanelBytes = 0;
+
+            // The glass (mix: g.w x g.h cells, final colours) at the panel [cx0, cx0 + pw) x [cy0, cy0 + ph)
+            // of the frame, its corners rounded to radius, handed to the backend with alpha a8; the
+            // frame's pixels there cleared (not outside the corners, nor in hole). changed: other
+            // colours than last time. False: no memory.
+            [[gnu::noinline]] bool ouncePanel(const u8* mix, const ult::glass::Geo& g, s32 cx0, s32 cy0, u32 pw, u32 ph,
+                                              u32 radius, float ox, float oy, float sx, float sy, u8 a8, bool changed, const s32* hole) {
+                const size_t picBytes = (static_cast<size_t>(pw) * ph * 3u + 0x7Fu) & ~size_t(0x3F);   // (read 8 pixels at a time)
+                const size_t tabBytes = (static_cast<size_t>(pw) * 8u + 0x3Fu) & ~size_t(0x3F);
+                const size_t ringVals = (static_cast<size_t>(pw) + 15u) & ~size_t(15);
+                const size_t need = picBytes + tabBytes + 4u * 12u * ringVals * sizeof(u16);
+                if (need > s_ouncePanelBytes) {
+                    if (s_ouncePanel) uhBackendWallpaperGone();
+                    std::free(s_ouncePanel);
+                    const size_t take = (need + need / 8u + 0x3Fu) & ~size_t(0x3F);   // (a panel grows and shrinks a little)
+                    s_ouncePanel = static_cast<u8*>(std::aligned_alloc(0x40, take));
+                    s_ouncePanelBytes = s_ouncePanel ? take : 0;
+                    if (!s_ouncePanel) return false;
+                    changed = true;
+                }
+                static float s_place[4] = {};
+                static u32   s_size[8] = {};
+                const float place[4] = { ox, oy, sx, sy };
+                const u32   size[8]  = { static_cast<u32>(cx0), static_cast<u32>(cy0), pw, ph, g.x, g.y, g.w, g.h };
+                if (std::memcmp(place, s_place, sizeof(place)) || std::memcmp(size, s_size, sizeof(size))) {
+                    std::memcpy(s_place, place, sizeof(place));
+                    std::memcpy(s_size, size, sizeof(size));
+                    changed = true;
+                }
+                if (changed) {
+                    u8* const tab = s_ouncePanel + picBytes;
+                    u16* const rings = reinterpret_cast<u16*>(tab + tabBytes);
+                    const auto weights = [](float t, u8* wt) {   // cubic B-spline, summing to 256
+                        const float t2 = t * t, t3 = t2 * t, u = 1.0f - t;
+                        const float f[4] = { u * u * u / 6.0f, (3 * t3 - 6 * t2 + 4) / 6.0f, (-3 * t3 + 3 * t2 + 3 * t + 1) / 6.0f, t3 / 6.0f };
+                        s32 sum = 0;
+                        for (u32 k = 0; k < 4; ++k) { wt[k] = static_cast<u8>(f[k] * 256.0f + 0.5f); sum += wt[k]; }
+                        const u32 m = f[1] >= f[2] ? 1u : 2u;
+                        wt[m] = static_cast<u8>(wt[m] + 256 - sum);
+                    };
+                    const auto tap = [](s32 i, u32 n) { return static_cast<u8>(i < 0 ? 0 : (i >= static_cast<s32>(n) ? n - 1 : i)); };
+                    for (u32 i = 0; i < pw; ++i) {
+                        const float u = (ox + (static_cast<float>(cx0) + i + 0.5f) * sx - g.x) / 8.0f - 0.5f;
+                        const s32 iu = static_cast<s32>(__builtin_floorf(u));
+                        for (s32 k = 0; k < 4; ++k) tab[i * 8u + k] = tap(iu - 1 + k, g.w);
+                        weights(u - iu, tab + i * 8u + 4u);
+                    }
+                    const auto rows = [&](u32 r0, u32 r1, u16* ring) {
+                        s32 slotRow[4] = { -1, -1, -1, -1 };
+                        const auto across = [&](u32 cr) -> const u16* {   // cell row cr resampled across (planar R, G, B)
+                            u16* const dst = ring + (cr & 3u) * 3u * ringVals;
+                            if (slotRow[cr & 3u] == static_cast<s32>(cr)) return dst;
+                            slotRow[cr & 3u] = static_cast<s32>(cr);
+                            const u8* const src = mix + cr * g.w * 3u;
+                            for (u32 i = 0; i < pw; ++i) {
+                                const u8* const e = tab + i * 8u;
+                                for (u32 c = 0; c < 3; ++c)   // (at most 255 x 256)
+                                    dst[c * ringVals + i] = static_cast<u16>(e[4] * src[e[0] * 3u + c] + e[5] * src[e[1] * 3u + c] +
+                                                                             e[6] * src[e[2] * 3u + c] + e[7] * src[e[3] * 3u + c]);
+                            }
+                            return dst;
+                        };
+                        for (u32 j = r0; j < r1; ++j) {
+                            const u32 fy = static_cast<u32>(cy0) + j;
+                            const float v = (oy + (static_cast<float>(fy) + 0.5f) * sy - g.y) / 8.0f - 0.5f;
+                            const s32 iv = static_cast<s32>(__builtin_floorf(v));
+                            u8 wy[4];
+                            weights(v - iv, wy);
+                            const u16* const t0 = across(tap(iv - 1, g.h)); const u16* const t1 = across(tap(iv, g.h));
+                            const u16* const t2 = across(tap(iv + 1, g.h)); const u16* const t3 = across(tap(iv + 2, g.h));
+                            const u16* const noise = ult::glass::kBlueNoise64 + (fy & 63u) * 64u;
+                            u8* out = s_ouncePanel + static_cast<size_t>(j) * pw * 3u;
+                            u32 i = 0;
+                            for (; i + 8u <= pw; i += 8u, out += 24) {
+                                // frozen blue noise under one 8-bit step
+                                const uint16x8_t n = vshlq_n_u16(vld1q_u16(noise + (i & 63u)), 4);
+                                uint8x8x3_t px;
+                                for (u32 c = 0; c < 3; ++c) {
+                                    const size_t at = c * ringVals + i;
+                                    const uint16x8_t a = vld1q_u16(t0 + at), b = vld1q_u16(t1 + at), d = vld1q_u16(t2 + at), e = vld1q_u16(t3 + at);
+                                    uint32x4_t lo = vmovl_u16(vget_low_u16(n)), hi = vmovl_u16(vget_high_u16(n));
+                                    lo = vmlal_n_u16(lo, vget_low_u16(a), wy[0]); hi = vmlal_n_u16(hi, vget_high_u16(a), wy[0]);
+                                    lo = vmlal_n_u16(lo, vget_low_u16(b), wy[1]); hi = vmlal_n_u16(hi, vget_high_u16(b), wy[1]);
+                                    lo = vmlal_n_u16(lo, vget_low_u16(d), wy[2]); hi = vmlal_n_u16(hi, vget_high_u16(d), wy[2]);
+                                    lo = vmlal_n_u16(lo, vget_low_u16(e), wy[3]); hi = vmlal_n_u16(hi, vget_high_u16(e), wy[3]);
+                                    px.val[c] = vmovn_u16(vcombine_u16(vshrn_n_u32(lo, 16), vshrn_n_u32(hi, 16)));
+                                }
+                                vst3_u8(out, px);
+                            }
+                            for (; i < pw; ++i, out += 3)
+                                for (u32 c = 0; c < 3; ++c) {
+                                    const size_t at = c * ringVals + i;
+                                    out[c] = static_cast<u8>((wy[0] * t0[at] + wy[1] * t1[at] + wy[2] * t2[at] + wy[3] * t3[at] +
+                                                              (static_cast<u32>(noise[i & 63u]) << 4)) >> 16);
+                                }
+                        }
+                    };
+                    if (pw * ph >= 64u * 1024u) {
+                        const u32 chunk = (ph + 3u) / 4u;
+                        runParallel(4, [&](u32 t) {
+                            const u32 r0 = t * chunk, r1 = std::min(ph, r0 + chunk);
+                            if (r0 < r1) rows(r0, r1, rings + t * 12u * ringVals);
+                        });
+                    } else {
+                        rows(0, ph, rings);
+                    }
+                    ++s_ounceGlassKey;
+                }
+
+                // The corners: how much of each pixel is inside
+                static u8  s_cov[64 * 64];
+                static u32 s_covN = 0;
+                const u32 n = std::min(std::min(radius, 64u), std::min(pw, ph) / 2u);
+                if (n && n != s_covN) {
+                    uhBackendWallpaperGone();                    // (read by the backend until then)
+                    const float r = static_cast<float>(n);
+                    for (u32 j = 0; j < n; ++j)
+                        for (u32 i = 0; i < n; ++i) {
+                            const float dx = r - i - 0.5f, dy = r - j - 0.5f;
+                            s_cov[j * n + i] = static_cast<u8>(std::clamp(r + 0.5f - std::sqrt(dx * dx + dy * dy), 0.0f, 1.0f) * 255.0f + 0.5f);
+                        }
+                    s_covN = n;
+                }
+
+                // The frame there: nothing under what is drawn next
+                const u32 owv = offsetWidthVar;
+                void* const fb = this->m_currentFramebuffer;
+                const auto clear = [&](u32 y, u32 x0, u32 x1) {
+                    const u32 yPart = blockLinearYPart(y, owv);
+                    for (u32 x = x0; x < x1;) {
+                        const u32 k = std::min(8u - (x & 7u), x1 - x), o = blockLinearOffset(x, yPart);
+                        if (g_canvas8) std::memset(static_cast<u32*>(fb) + o, 0, k * sizeof(u32));
+                        else           std::memset(static_cast<u16*>(fb) + o, 0, k * sizeof(u16));
+                        x += k;
+                    }
+                };
+            #if IS_STATUS_MONITOR_DIRECTIVE
+                const u32 clearRows = s_keepUiNow ? 0u : ph;     // (the UI drawn last frame stays)
+            #else
+                const u32 clearRows = ph;
+            #endif
+                for (u32 j = 0; j < clearRows; ++j) {
+                    const u32 k = std::min(j, ph - 1u - j);      // (the row from the nearer edge)
+                    u32 inset = 0;
+                    if (k < n)
+                        while (inset < n && !s_cov[k * n + inset]) ++inset;
+                    const s32 y = cy0 + static_cast<s32>(j);
+                    const u32 a = static_cast<u32>(cx0) + inset, b = static_cast<u32>(cx0) + pw - inset;
+                    if (hole && y >= hole[1] && y < hole[3]) {
+                        const u32 h0 = static_cast<u32>(std::clamp<s32>(hole[0], static_cast<s32>(a), static_cast<s32>(b)));
+                        const u32 h1 = static_cast<u32>(std::clamp<s32>(hole[2], static_cast<s32>(h0), static_cast<s32>(b)));
+                        clear(static_cast<u32>(y), a, h0);
+                        clear(static_cast<u32>(y), h1, b);
+                    } else {
+                        clear(static_cast<u32>(y), a, b);
+                    }
+                }
+
+                s_ounceWallA = 0xF;
+                UltrahandBackendWallRegion region{};
+                region.clip_y1 = static_cast<uint16_t>(ph);
+                if (n) {
+                    region.cut_top = region.cut_bot = s_cov;
+                    region.cut_top_n = region.cut_bot_n = static_cast<uint8_t>(n);
+                }
+                uhBackendFrameWallpaper(s_ouncePanel, static_cast<uint16_t>(pw), static_cast<uint16_t>(ph), a8, a8,
+                                        s_ounceGlassKey | (1ull << 63), &region);
+                uhBackendFrameWindow(static_cast<uint16_t>(cx0), static_cast<uint16_t>(cy0), static_cast<uint16_t>(pw), static_cast<uint16_t>(ph));
+                return true;
+            }
+        #endif
 
         #endif
             /**
@@ -2874,7 +3102,7 @@ namespace tsl {
             #if TSL_HIDPI
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
-                    hspan(x, w); hspan(y, h);
+                    hspan(x, w); vspan(y, h);
                     drawGradientRect8888(x, y, w, h, hth(radius), top, bottom);
                     return;
                 }
@@ -2903,7 +3131,7 @@ namespace tsl {
             #if TSL_HIDPI
                 if (scaleNow()) [[unlikely]] {   // a logical pixel: its 1-2 x 1-2 physical block
                     PhysGuard g;
-                    const s32 X0 = hpx(s32(x)), X1 = hpx(s32(x) + 1), Y0 = hpx(s32(y)), Y1 = hpx(s32(y) + 1);
+                    const s32 X0 = hpx(s32(x)), X1 = hpx(s32(x) + 1), Y0 = hpy(s32(y)), Y1 = hpy(s32(y) + 1);
                     for (s32 yy = Y0; yy < Y1; ++yy)
                         for (s32 xx = X0; xx < X1; ++xx) setPixel(u32(xx), u32(yy), color);
                     return;
@@ -2983,7 +3211,7 @@ namespace tsl {
             #if TSL_HIDPI
                 if (scaleNow()) [[unlikely]] {   // a logical pixel: its 1-2 x 1-2 physical block
                     PhysGuard g;
-                    const s32 X0 = hpx(s32(x)), X1 = hpx(s32(x) + 1), Y0 = hpx(s32(y)), Y1 = hpx(s32(y) + 1);
+                    const s32 X0 = hpx(s32(x)), X1 = hpx(s32(x) + 1), Y0 = hpy(s32(y)), Y1 = hpy(s32(y) + 1);
                     for (s32 yy = Y0; yy < Y1; ++yy)
                         for (s32 xx = X0; xx < X1; ++xx) setPixelBlendSrc(u32(xx), u32(yy), color);
                     return;
@@ -3009,7 +3237,7 @@ namespace tsl {
             #if TSL_HIDPI
                 if (scaleNow()) [[unlikely]] {   // a logical pixel: its 1-2 x 1-2 physical block
                     PhysGuard g;
-                    const s32 X0 = hpx(s32(x)), X1 = hpx(s32(x) + 1), Y0 = hpx(s32(y)), Y1 = hpx(s32(y) + 1);
+                    const s32 X0 = hpx(s32(x)), X1 = hpx(s32(x) + 1), Y0 = hpy(s32(y)), Y1 = hpy(s32(y) + 1);
                     for (s32 yy = Y0; yy < Y1; ++yy)
                         for (s32 xx = X0; xx < X1; ++xx) setPixelBlendDst(u32(xx), u32(yy), color);
                     return;
@@ -3031,7 +3259,7 @@ namespace tsl {
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
                     s32 X = x, Y = y, W = w, H = h;
-                    hspan(X, W); hspan(Y, H);
+                    hspan(X, W); vspan(Y, H);
                     drawRect(X, Y, W, H, color);
                     return;
                 }
@@ -3180,7 +3408,7 @@ namespace tsl {
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
                     s32 X = x, Y = y, W = w, H = h;
-                    hspan(X, W); hspan(Y, H);
+                    hspan(X, W); vspan(Y, H);
                     drawRectMultiThreaded(X, Y, W, H, color);
                     return;
                 }
@@ -3224,7 +3452,7 @@ namespace tsl {
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
                     s32 X = x, Y = y, W = w, H = h;
-                    hspan(X, W); hspan(Y, H);
+                    hspan(X, W); vspan(Y, H);
                     drawRectAdaptive(X, Y, W, H, color);
                     return;
                 }
@@ -3251,7 +3479,7 @@ namespace tsl {
                     PhysGuard g;
                     if (w <= 0 || h <= 0) return;
                     s32 X = x, Y = y, W = w, H = h;
-                    hspan(X, W); hspan(Y, H);
+                    hspan(X, W); vspan(Y, H);
                     const s32 t = std::min(std::min(hth(1), W), H);
                     drawRect(X, Y, W, t, color);
                     drawRect(X, Y + H - t, W, t, color);
@@ -3333,13 +3561,13 @@ namespace tsl {
                     if (y0 == y1 || x0 == x1) {
                         s32 X = std::min(x0, x1), Y = std::min(y0, y1);
                         s32 W = std::max(x0, x1) - X + 1, H = std::max(y0, y1) - Y + 1;
-                        hspan(X, W); hspan(Y, H);
+                        hspan(X, W); vspan(Y, H);
                         drawRect(X, Y, W, H, color);
                     } else {
                         const bool steep = std::abs(y1 - y0) > std::abs(x1 - x0);
-                        drawLine(hpx(x0), hpx(y0), hpx(x1), hpx(y1), color);
-                        drawLine(hpx(x0) + (steep ? 1 : 0), hpx(y0) + (steep ? 0 : 1),
-                                 hpx(x1) + (steep ? 1 : 0), hpx(y1) + (steep ? 0 : 1), color);
+                        drawLine(hpx(x0), hpy(y0), hpx(x1), hpy(y1), color);
+                        drawLine(hpx(x0) + (steep ? 1 : 0), hpy(y0) + (steep ? 0 : 1),
+                                 hpx(x1) + (steep ? 1 : 0), hpy(y1) + (steep ? 0 : 1), color);
                     }
                     return;
                 }
@@ -3404,7 +3632,7 @@ namespace tsl {
             #if TSL_HIDPI
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
-                    drawDashedLine(hpx(x0), hpx(y0), hpx(x1), hpx(y1), hth(line_width), color);
+                    drawDashedLine(hpx(x0), hpy(y0), hpx(x1), hpy(y1), hth(line_width), color);
                     return;
                 }
             #endif
@@ -3460,7 +3688,7 @@ namespace tsl {
             #if TSL_HIDPI
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
-                    drawCircle(hpx(centerX), hpx(centerY), static_cast<u16>(hth(radius)), filled, color, wheel);
+                    drawCircle(hpx(centerX), hpy(centerY), static_cast<u16>(hth(radius)), filled, color, wheel);
                     return;
                 }
             #endif
@@ -3662,7 +3890,7 @@ namespace tsl {
             #if TSL_HIDPI
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
-                    drawRing(hpx(centerX), hpx(centerY), static_cast<u16>(hth(rOuter)), static_cast<u16>(hth(thickness)), color);
+                    drawRing(hpx(centerX), hpy(centerY), static_cast<u16>(hth(rOuter)), static_cast<u16>(hth(thickness)), color);
                     return;
                 }
             #endif
@@ -3827,7 +4055,7 @@ namespace tsl {
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
                     s32 X = x, Y = y, W = width, H = height;
-                    hspan(X, W); hspan(Y, H);
+                    hspan(X, W); vspan(Y, H);
                     drawBorderedRoundedRect(X, Y, W, H, hth(thickness), hth(radius), highlightColor, wheel);
                     return;
                 }
@@ -4562,7 +4790,7 @@ namespace tsl {
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
                     s32 X = x, Y = y, W = w, H = h;
-                    hspan(X, W); hspan(Y, H);
+                    hspan(X, W); vspan(Y, H);
                     drawRoundedRectMultiThreaded(X, Y, W, H, hth(radius), color);
                     return;
                 }
@@ -4623,7 +4851,7 @@ namespace tsl {
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
                     s32 X = x, Y = y, W = w, H = h;
-                    hspan(X, W); hspan(Y, H);
+                    hspan(X, W); vspan(Y, H);
                     drawRoundedRectSingleThreaded(X, Y, W, H, hth(radius), color);
                     return;
                 }
@@ -4648,7 +4876,7 @@ namespace tsl {
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
                     s32 X = x, Y = y, W = w, H = h;
-                    hspan(X, W); hspan(Y, H);
+                    hspan(X, W); vspan(Y, H);
                     drawRoundedRect(X, Y, W, H, hth(radius), color);
                     return;
                 }
@@ -4665,7 +4893,7 @@ namespace tsl {
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
                     s32 X = x, Y = y, W = w, H = h;
-                    hspan(X, W); hspan(Y, H);
+                    hspan(X, W); vspan(Y, H);
                     drawUniformRoundedRect(X, Y, W, H, color);
                     return;
                 }
@@ -4800,7 +5028,7 @@ namespace tsl {
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
                     s32 X = x, Y = y, W = w, H = h;
-                    hspan(X, W); hspan(Y, H);
+                    hspan(X, W); vspan(Y, H);
                     drawUniformRoundedRectBorder(X, Y, W, H, hth(T), color, wheel);
                     return;
                 }
@@ -5332,7 +5560,7 @@ namespace tsl {
             // physical size: resampled once (cache), then drawn by drawBitmap as it is.
             inline void drawBitmapScaled8888(s32 x, s32 y, s32 w, s32 h, const u8* bmp, s32 sw, s32 sh) {
                 if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0 || !bmp) return;
-                const s32 X = hpx(x), Y = hpx(y), W = hpx(x + w) - X, H = hpx(y + h) - Y;
+                const s32 X = hpx(x), Y = hpy(y), W = hpx(x + w) - X, H = hpy(y + h) - Y;
                 if (W <= 0 || H <= 0) return;
                 if (const u8* const img = hidpiCached(bmp, sw, sh, W, H, false)) {
                     drawBitmap(X, Y, W, H, img);
@@ -5366,7 +5594,7 @@ namespace tsl {
             // drawBitmapRGBA4444 itself when it lies inside the frame, else row by row clipped.
             inline void drawBitmapScaled4444(s32 x, s32 y, s32 w, s32 h, const u8* data, float opacity, bool preserveAlpha) {
                 if (w <= 0 || h <= 0 || !data) return;
-                const s32 X = hpx(x), Y = hpx(y), W = hpx(x + w) - X, H = hpx(y + h) - Y;
+                const s32 X = hpx(x), Y = hpy(y), W = hpx(x + w) - X, H = hpy(y + h) - Y;
                 if (W <= 0 || H <= 0) return;
                 const u8 alphaLimit = static_cast<u8>(0xF * opacity);
                 const s32 c0 = X < 0 ? -X : 0;
@@ -5424,7 +5652,7 @@ namespace tsl {
             #if TSL_HIDPI
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
-                    const s32 X = hpx(x), Y = hpx(y), W = static_cast<s32>(dw), H = static_cast<s32>(dh);
+                    const s32 X = hpx(x), Y = hpy(y), W = static_cast<s32>(dw), H = static_cast<s32>(dh);
                     const s32 c0 = X < 0 ? -X : 0;
                     const s32 c1 = std::min(W, static_cast<s32>(s_physW) - X);
                     if (c0 >= c1) return;
@@ -5456,7 +5684,7 @@ namespace tsl {
             #if TSL_HIDPI
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
-                    drawBitmap(hpx(x), hpx(y), dw, dh, rgba);
+                    drawBitmap(hpx(x), hpy(y), dw, dh, rgba);
                     return;
                 }
             #endif
@@ -6106,6 +6334,9 @@ namespace tsl {
             // frame allocates them again (s_gdEpoch). Called between frames on the render thread,
             // and only frames read them (the row-chunk threads are joined within the frame).
             static void glassReleaseDraw() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                ounceFreeGlass();
+            #endif
                 if (!s_gd) return;
                 if (!s_glassPanelOnly) {
                     ult::glass::sharedFree(s_gd->h8More);
@@ -6152,6 +6383,46 @@ namespace tsl {
                     }
                 }
             }
+
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // Rows [y0, y1) of the glass at 448x720 (s_ounceGlass, 8-bit RGB) from the B-spline image:
+            // linear 4x both ways, with frozen blue noise under one 8-bit step so its slow gradients
+            // show no bands.
+            [[gnu::noinline]] static void ounceGlassRows(const u8* mix2, const u8* iy4, const u8* wy4, s32 shift, u32 y0, u32 y1) {
+                alignas(16) u16 ring[2][3][448];
+                u32 at = 0, cur = ~0u;                 // ring[at] holds row cur, the other cur + 1
+                const auto make = [&](u32 slot, u32 row) {
+                    glassRow4x<false>(mix2 + row * kG2W * 3, ring[slot]);
+                    if (shift) glassShiftRow(ring[slot], shift);
+                };
+                for (u32 y = y0; y < y1; ++y) {
+                    const u32 iy = iy4[y];
+                    if (iy != cur) {
+                        if (cur != ~0u && iy == cur + 1) {
+                            at ^= 1u;
+                        } else {
+                            make(at, iy);
+                        }
+                        make(at ^ 1u, iy + 1);
+                        cur = iy;
+                    }
+                    const u16 w1 = wy4[y], w0 = static_cast<u16>(16u - w1);
+                    const u16* const noise = ult::glass::kBlueNoise64 + (y & 63u) * 64u;
+                    u8* out = s_ounceGlass + static_cast<size_t>(y) * 448u * 3u;
+                    for (u32 x = 0; x < 448u; x += 8, out += 24) {
+                        const uint16x8_t n = vshrq_n_u16(vld1q_u16(noise + (x & 63u)), 4);   // 0..255
+                        uint8x8x3_t px;
+                        for (u32 c = 0; c < 3; ++c) {
+                            // (at most 4080 x 16 + 255 = 65535)
+                            const uint16x8_t v = vmlaq_n_u16(vmulq_n_u16(vld1q_u16(ring[at][c] + x), w0),
+                                                             vld1q_u16(ring[at ^ 1u][c] + x), w1);
+                            px.val[c] = vshrn_n_u16(vaddq_u16(v, n), 8);
+                        }
+                        vst3_u8(out, px);
+                    }
+                }
+            }
+        #endif
 
             // Shifts a 448-px glass row by d px (row[x] = row[x + d], d != 0), repeating the edge pixel
             [[gnu::noinline]] static void glassShiftRow(u16 (*row)[448], s32 d) {
@@ -7010,6 +7281,12 @@ namespace tsl {
                        !ult::glass::s_failed.load(std::memory_order_acquire);
             }
         #endif
+            // (Switch 2: the glass goes under the frame in the backend, so any frame can be kept)
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            bool keepsUi() const { return true; }
+        #else
+            bool keepsUi() const { return this->m_fullColor; }
+        #endif
             bool fullColorUi() const { return this->m_fullColor; }   // UI drawn into m_uiBuf (full colour layer)
 
             // Notification icons at 8 bits on the full-colour layer (heaps over 8 MB with glass).
@@ -7100,8 +7377,15 @@ namespace tsl {
             bool panelOn() const { return this->m_pgOn; }                   // a panel's glass this frame (full colour)
             // UI reuse in a monitoring mode: the last frame's panel glass again (false: none to draw)
             bool redrawLastPanel() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                s_keepUiNow = true;                              // (the frame's pixels stay)
+                const bool drawn = this->drawGlassPanel(this->m_pgX, this->m_pgY, this->m_pgPW, this->m_pgPH, this->m_pgRad, this->m_pgColor);
+                s_keepUiNow = false;
+                return drawn;
+            #else
                 return this->m_fullColor &&
                        this->drawGlassPanel(this->m_pgX, this->m_pgY, this->m_pgPW, this->m_pgPH, this->m_pgRad, this->m_pgColor);
+            #endif
             }
         #endif
 
@@ -7133,6 +7417,12 @@ namespace tsl {
                     s_gd = newGlassDraw(this->m_fullColor);
                     if (!s_gd) return false;                      // no memory: no glass, normal background
                 }
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                if (!s_ounceGlass) {
+                    s_ounceGlass = static_cast<u8*>(ult::glass::sharedAlloc(ult::glass::PoolUser::Glass, kOunceGlassBytes));
+                    if (!s_ounceGlass) return false;
+                }
+            #endif
 
                 using namespace ult::glass;
                 Strip& s_rCur = s_gd->rCur; Strip& s_rPrev = s_gd->rPrev; Strip& s_mix = s_gd->mix;
@@ -7294,7 +7584,11 @@ namespace tsl {
                 if (s_fromTint) a = kGlassTintAlpha + (((0xFu - kGlassTintAlpha) * t256) >> 8);
                 const u8 outA = static_cast<u8>(std::min<u32>(a, alphaLimit));
                 // Full-colour output: the same alpha in 0..255 (finer fades too).
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                constexpr bool toFull = true;     // (the backend puts it under the frame, whatever the frame's colours)
+            #else
                 const bool toFull = this->m_fullColor;
+            #endif
                 u8 a8 = 0;
                 if (toFull) {
                     u32 af = 255u;
@@ -7305,7 +7599,11 @@ namespace tsl {
                 // The layer is composited with premultiplied alpha: colour must shrink with alpha, or the
                 // glass flashes bright while the overlay fades in / out (the wallpaper's blend over black
                 // does the same).
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                constexpr s32 aScale = 256;       // (the backend fades it: the picture itself stays the same)
+            #else
                 const s32 aScale = toFull ? (a8 + (a8 >> 7)) : (outA * 256 + 7) / 15;   // 0..256
+            #endif
 
                 constexpr s32 kSat256 = 384;                         // 1.5x saturation
                 const u8  dark  = ult::glassDarkness > 12 ? 12 : ult::glassDarkness;
@@ -7317,7 +7615,12 @@ namespace tsl {
                 // progress, same alpha/theme): reuse last frame's colour mix.
                 static u32 s_lastGen = ~0u; static u32 s_lastT256 = 0; static u16 s_lastA = 0xFFFF; static u16 s_lastBg = 0; static u8 s_lastDark = 0xFF; static u32 s_lastSess = ~0u;
                 const u32 sessNow = s_session.load(std::memory_order_acquire);
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                constexpr u16 aKey = 0x100u;
+                (void)outA;
+            #else
                 const u16 aKey = toFull ? static_cast<u16>(0x100u | a8) : outA;
+            #endif
                 const bool dirty = newBuffers || sessNow != s_lastSess || s_seenGen != s_lastGen || t256 != s_lastT256 ||
                                    aKey != s_lastA || tintKey != s_lastBg || dark != s_lastDark;
                 s_lastGen = s_seenGen; s_lastT256 = t256; s_lastA = aKey; s_lastBg = tintKey; s_lastDark = dark; s_lastSess = sessNow;
@@ -7379,6 +7682,44 @@ namespace tsl {
                     bsplineUp2(s_mix.rgb, s_mix2);
                     s_mix2Epoch = s_gdEpoch;
                 }
+
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                {
+                    // Switch 2: the picture, made only when it changed, is handed to the backend with
+                    // this frame's fade, and the frame is cleared over it (as drawWallpaper does).
+                    static s32 s_madeShift = 0;
+                    if (rebuilt || newMix2 || shift != s_madeShift || !s_ounceGlassKey) {
+                        s_madeShift = shift;
+                        dispatchRowChunks(kH, [&](u32 y0, u32 y1) {
+                            ounceGlassRows(s_mix2, s_iy4, s_wy4, shift, y0, y1);
+                        });
+                        ++s_ounceGlassKey;
+                    }
+                    s_ounceWallA = 0xF;     // (this frame's background is opaque: nothing for the backend to correct)
+                    s_ounceGlassBy = 1;
+                    s_ounceGlassGen = s_seenGen;
+                    // (only where an overlay's window is, as the wallpaper: see s_fcClipY0)
+                    static UltrahandBackendWallRegion rg{};
+                    if (s_ounceGlassAgain) {                     // (where it was put before the UI was drawn)
+                        uhBackendFrameWallpaper(s_ounceGlass, 448, 720, a8, a8, s_ounceGlassKey | (1ull << 63), &rg);
+                        return true;
+                    }
+                    rg = UltrahandBackendWallRegion{};
+                    const auto phys = [](u32 v) { return static_cast<uint16_t>(std::min<u32>(s_hidpi ? (v * 3u) >> 1 : v, s_physH)); };
+                    rg.clip_y0 = phys(s_fcClipY0);
+                    rg.clip_y1 = phys(s_fcClipY1);
+                    rg.cut_top = s_hidpi ? s_ounceCutTop : s_fcCutTop;
+                    rg.cut_bot = s_hidpi ? s_ounceCutBot : s_fcCutBot;
+                    rg.cut_top_n = !rg.cut_top ? 0 : s_hidpi ? s_ounceCutTopN : s_fcCutTopN;
+                    rg.cut_bot_n = !rg.cut_bot ? 0 : s_hidpi ? s_ounceCutBotN : s_fcCutBotN;
+                    uhBackendFrameWallpaper(s_ounceGlass, 448, 720, a8, a8, s_ounceGlassKey | (1ull << 63), &rg);
+                #if IS_STATUS_MONITOR_DIRECTIVE
+                    if (s_keepUiNow) return true;                // (the UI drawn last frame stays)
+                #endif
+                    this->clearScreen();
+                    return true;
+                }
+            #endif
 
                 // Full-colour output: hand the glass to composeFullColor() (end of frame,
                 // after the UI is drawn) and leave the UI buffer transparent under the UI.
@@ -7555,6 +7896,9 @@ namespace tsl {
                 const s32 cx0 = x < 0 ? 0 : x, cy0 = y < 0 ? 0 : y;
                 const s32 cx1 = std::min(x + w, fbW), cy1 = std::min(y + h, fbH);
                 if (cx1 <= cx0 || cy1 <= cy0 || cx1 - cx0 > 1920) { why(3); return false; }
+            #if defined(ULTRAHAND_OUNCE_BACKEND) && TSL_HIDPI
+                if (s_hidpi) return false;                       // (panels are drawn in the frame's own pixels)
+            #endif
 
                 // Framebuffer px -> screen px (1280x720): the layer's place and size are in VI px.
                 const float sx = (1280.0f * cfg::LayerWidth)  / (static_cast<float>(cfg::ScreenWidth)  * cfg::FramebufferWidth);
@@ -7594,6 +7938,9 @@ namespace tsl {
                 const bool restart = s_glassMenuDrew || s_epoch != s_gdEpoch || sess != s_sess;
                 if (restart) {                                    // (the menus' glass drew into s_gd meanwhile)
                     s_glassMenuDrew = false;
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    ++s_ounceGlassKey;                           // (the menus' glass counts on it too)
+                #endif
                     s_epoch = s_gdEpoch;
                     s_sess = sess;
                     s_seen = 0;
@@ -7622,6 +7969,14 @@ namespace tsl {
                 why(0, s_key);
                 const bool newFrame = s_seen != before;
                 if (newFrame && !restart) s_prevKey = keyBefore;
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // Moved since that picture was cut out: cut again for where the panel is now. (The old
+                // place's strip has nothing past its edges: they were smeared until the next one came.)
+                if (const u32 here = s_regionKey.load(std::memory_order_acquire); s_key != here && cropNow(here, cur)) {
+                    s_key = here;
+                    s_mixKey[0] = 0;
+                }
+            #endif
                 const Geo g = geoOf(s_key);
 
                 u64 fadeNs = s_periodNs.load(std::memory_order_acquire);
@@ -7660,7 +8015,9 @@ namespace tsl {
                 if (fadeIn) a = tint.a + (((0xFu - tint.a) * t256) >> 8);
                 const u8 outA = static_cast<u8>(std::min<u32>(a, alphaLimit));
                 // Alpha as 0..256. The 4-bit output also takes x 240/255 for its >> 12.
-            #if IS_STATUS_MONITOR_DIRECTIVE
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                constexpr s32 aScale = 256;                       // (the backend fades it)
+            #elif IS_STATUS_MONITOR_DIRECTIVE
                 const s32 aScale = this->m_fullColor ? (outA * 256 + 7) / 15 : (((outA * 256 + 7) / 15) * 241) >> 8;
             #else
                 const s32 aScale = (((outA * 256 + 7) / 15) * 241) >> 8;
@@ -7728,6 +8085,29 @@ namespace tsl {
                     }
                 }
                 s_glassPanelDrew = true;
+
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                {
+                    u32 af = 255u;
+                    if (fadeIn) af = tint.a * 17u + (((255u - tint.a * 17u) * t256) >> 8);
+                    const u32 lim = static_cast<u32>(255.0f * s_opacity + 0.5f);
+                    if (!this->ouncePanel(mix.rgb, g, cx0, cy0, static_cast<u32>(cx1 - cx0), static_cast<u32>(cy1 - cy0),
+                                          static_cast<u32>(std::max(radius, 0)), ox, oy, sx, sy,
+                                          static_cast<u8>(std::min(af, lim)), mixDirty, hole))
+                        return false;
+                #if IS_STATUS_MONITOR_DIRECTIVE
+                    s_ounceGlassBy = 2;
+                    s_ounceGlassGen = s_seen;
+                    this->m_pgOn = true;                         // (see redrawLastPanel)
+                    this->m_pgX = x; this->m_pgY = y; this->m_pgPW = w; this->m_pgPH = h;
+                    this->m_pgRad = radius;
+                    this->m_pgColor = color;
+                #endif
+                    s_waitNs = 0;
+                    s_panelHold = false;
+                    return true;
+                }
+            #endif
 
                 // Dither noise (as the menus build it)
                 u16 (&noise)[64 * 64] = s_gd->noise;
@@ -8102,12 +8482,30 @@ namespace tsl {
                 if (scaleNow()) [[unlikely]] {
                     const FontManager::Glyph* pg = glyphs.get(character, monospace, fontSize, notificationCache, true);
                     if (pg && pg->glyphBmp)
-                        renderGlyph(pg, static_cast<float>(x) * 1.5f, static_cast<float>(y) * 1.5f, color, skipAlphaLimit);
+                        renderGlyph(pg, static_cast<float>(static_cast<s32>(static_cast<float>(x) * 1.5f) - s_textShift),
+                                    static_cast<float>(hpy(y)), color, skipAlphaLimit);
                     return;
                 }
             #endif
-                renderGlyph(glyph, x, y, color, skipAlphaLimit);
+                renderGlyph(glyph, x - s_textShift, y, color, skipAlphaLimit);
             }
+
+            // Scrolling text: while one exists, strings are drawn this many logical pixels further left,
+            // rounded once to a whole pixel of the frame, for all their glyphs. (Moving the string's own
+            // x with HiDPI on, each glyph's x times 1.5 was rounded by itself: odd ones half a pixel off,
+            // even ones not, so the letters moved against each other at every step.)
+            struct TextShift {
+                explicit TextShift(float logical) {
+                #if TSL_HIDPI
+                    if (scaleNow()) logical *= 1.5f;
+                #endif
+                    s_textShift = static_cast<s32>(logical + 0.5f);
+                }
+                ~TextShift() { s_textShift = 0; }
+                TextShift(const TextShift&) = delete;
+                TextShift& operator=(const TextShift&) = delete;
+            };
+            static inline s32 s_textShift = 0;   // pixels of the frame
 
             inline std::pair<s32, s32> drawString(const std::string& originalString, bool monospace, 
                                                   const s32 x, const s32 y, const u32 fontSize, 
@@ -8158,6 +8556,9 @@ namespace tsl {
                 s32 maxY = y + lineHeight;
                 bool inHighlight = false;
                 const Color* currentColor = &defaultColor;
+                
+                if (draw && s_textBorder)
+                    s_borderAll = (highlightColor && takesBorder(defaultColor)) || isDivider(*text);
                 
                 // Main processing loop
                 if (isAsciiOnly && !specialSymbols) {
@@ -8308,6 +8709,7 @@ namespace tsl {
                     }
                 }
                 
+                if (draw) s_borderAll = false;
                 maxX = std::max(currX, maxX);
                 return {maxX - x, maxY - y};
             }
@@ -9024,6 +9426,18 @@ namespace tsl {
             // Ring opacity in 1/15 (15 = solid black): slightly see-through. Applied when the
             // border is built, so it costs nothing per frame. The letter itself stays opaque.
             static constexpr u32 kTextBorderAlpha = 13;
+            // Luma-weighted, 4-bit channels: 2R + 5G + B < 48 = darker than ~40 %
+            static bool takesBorder(const Color& c) { return 2u * c.r + 5u * c.g + c.b >= 48u; }
+            // The string being drawn has a border as a whole, its darker parts too: the dividers
+            // between brighter text (text_separator_color is a dark grey) had none.
+            static inline bool s_borderAll = false;
+            // A divider drawn by itself (with the spaces around it) counts as part of such a string
+            [[gnu::noinline]] static bool isDivider(const std::string& t) {
+                const size_t from = t.find_first_not_of(' ');
+                if (from == std::string::npos) return false;
+                return t.find_last_not_of(' ') + 1 - from == ult::DIVIDER_SYMBOL.size() &&
+                       t.compare(from, ult::DIVIDER_SYMBOL.size(), ult::DIVIDER_SYMBOL) == 0;
+            }
             static const TextBorderBmp* textBorder(const FontManager::Glyph* g) {
                 if (g->border) return g->border.get();
                 if (!g->codepoint || !g->currFont || !g->glyphBmp) return nullptr;
@@ -9085,8 +9499,8 @@ namespace tsl {
                         return;
                     }
                 // (Dark text gets no border: a black ring around dark letters only makes them
-                // look bolder. Luma-weighted, 4-bit channels: 2R + 5G + B < 48 = darker than ~40 %.)
-                if (s_textBorder && (2u * color.r + 5u * color.g + color.b) >= 48u) [[unlikely]]
+                // look bolder. Except in a string that has one: see s_borderAll.)
+                if (s_textBorder && (s_borderAll || takesBorder(color))) [[unlikely]]
                     if (const TextBorderBmp* tb = textBorder(glyph)) {
                         renderPackedBorder(tb->bmp, tb->w, tb->h,
                                            static_cast<s32>(x) + tb->x, static_cast<s32>(y) + tb->y,
@@ -9674,8 +10088,41 @@ namespace tsl {
                 }
                 this->waitForVSync();
             }
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // A newer picture of what is behind came while the UI was drawn: the glass is made again
+            // with it (it lies under the frame, which stays as it is)
+            inline void freshenGlass() {
+                if (!s_ounceGlassBy || s_screenDone || !ult::glass::newerThan(s_ounceGlassGen)) return;
+                if (s_ounceGlassBy == 1) {
+                    s_ounceGlassAgain = true;
+                    this->drawGlassBackdrop();
+                    s_ounceGlassAgain = false;
+                }
+            #if IS_STATUS_MONITOR_DIRECTIVE
+                else this->redrawLastPanel();
+            #endif
+            }
+        #endif
             inline void queueFrame() {
             #ifdef ULTRAHAND_OUNCE_BACKEND
+                this->freshenGlass();
+            #if IS_STATUS_MONITOR_DIRECTIVE
+                {
+                    // The last frame's pixels over the same glass: nothing to show. (Every 16th is
+                    // submitted all the same, in case the backend gave the last one back unread.)
+                    static u64 s_shownKey = 0;
+                    static u32 s_skipped = 0;
+                    if (s_ounceReused && s_shownKey == s_ounceGlassKey && s_skipped < 15u && !tsl::notificationShowing()) {
+                        ++s_skipped;
+                        s_ounceWallA = -1;
+                        uhBackendFrameWallpaper(nullptr, 0, 0, 0, 0, 0, nullptr);
+                        svcSleepThread(16'000'000ULL);
+                        return;
+                    }
+                    s_shownKey = s_ounceGlassKey;
+                    s_skipped = 0;
+                }
+            #endif
                 {
                     // The alpha this frame's background was drawn with (the wallpaper's own, or the
                     // theme's), before any fade: the backend corrects that one for Switch 2.
@@ -9824,7 +10271,6 @@ namespace tsl {
                     return;
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 const bool fullColorWanted = ult::useGlassLayer;   // (the "full_color_glass" setting)
-                ult::useFrostedGlass = false;
                 ult::useGlassLayer   = false;
                 this->m_fullColor    = false;
                 const size_t alignedH = (static_cast<size_t>(s_physH) + 127u) & ~size_t(127u);
@@ -9996,7 +10442,11 @@ namespace tsl {
                 // it on first use: most of its modes never draw glass.
                 ult::glass::s_onRelease = &glassReleaseDraw;
                 // Sizes the block the glass shares with the wallpaper (ult::glass::sharedAlloc)
-                ult::glass::s_drawBytes = sizeof(GlassDraw) + (this->m_fullColor ? sizeof(H8More) + 64 : 0);
+                ult::glass::s_drawBytes = sizeof(GlassDraw) + (this->m_fullColor ? sizeof(H8More) + 64 : 0)
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                                            + kOunceGlassBytes + 64
+                #endif
+                    ;
                 if (ult::useFrostedGlass && !ult::limitedMemory) {
                     ult::glass::reserve();
                     glassReserve(this->m_fullColor);
@@ -10025,6 +10475,7 @@ namespace tsl {
                 s_ounceSdFont = nullptr;
                 uhBackendReclaimFrame();   // (the host thread reads it while a frame is held)
                 ounceFreeAdj8();           // (the live preview's adjusted wallpaper, if any)
+                ounceFreeGlass();
                 free(this->m_linearFb);
                 this->m_linearFb = nullptr;
                 free(s_screenFb);
@@ -10457,6 +10908,11 @@ namespace tsl {
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 this->m_currentFramebuffer = this->m_linearFb;
                 s_screenDone = false;
+                s_ounceGlassBy = 0;
+            #if IS_STATUS_MONITOR_DIRECTIVE
+                this->m_pgOn = false;
+                s_ounceReused = false;
+            #endif
                 updateFade();
             #if VI_LOGGING
                 s_ounceDraw.start = armGetSystemTick();
@@ -11100,7 +11556,7 @@ namespace tsl {
                     const s32 rrH = this->getHeight() + 1;
                     const s32 fillW = static_cast<s32>(rrW * (activePercentage * 0.01f));
                     if (fillW > 0) {
-                        renderer->enableScissoring(rrX, rrY, fillW, rrH);
+                        renderer->enableScissoring(rrX, rrY - 2, fillW, rrH + 2);   // (cuts the width; 2: see RowShift)
                         renderer->drawRoundedRect(rrX, rrY, rrW, rrH, 7, aWithOpacity(progressColor));
                         renderer->disableScissoring();
                     }
@@ -11908,8 +12364,9 @@ namespace tsl {
                     } else if (subScroll.trunc) {
                         if (!subScroll.active) { subScroll.active = true; subScroll.timeIn = ult::nowNs(); }
                         renderer->enableScissoring(subtitleX, subtitleY - 16, subScroll.maxW, 24);
+                        const gfx::Renderer::TextShift shift(subScroll.offset);
                         renderer->drawStringWithColoredSections(subScroll.scrollText, false, tsl::s_dividerSpecialChars,
-                            subtitleX - static_cast<s32>(subScroll.offset), subtitleY, 15, bannerVersionTextColor, textSeparatorColor);
+                            subtitleX, subtitleY, 15, bannerVersionTextColor, textSeparatorColor);
                         renderer->disableScissoring();
                         updateScroll(subScroll);
                     } else {
@@ -11934,8 +12391,9 @@ namespace tsl {
                     if (subScroll.trunc) {
                         if (!subScroll.active) { subScroll.active = true; subScroll.timeIn = ult::nowNs(); }
                         renderer->enableScissoring(subtitleX, subtitleY - 16, subScroll.maxW, 24);
+                        const gfx::Renderer::TextShift shift(subScroll.offset);
                         renderer->drawString(subScroll.scrollText, false,
-                            subtitleX - static_cast<s32>(subScroll.offset), subtitleY, 15, bannerVersionTextColor);
+                            subtitleX, subtitleY, 15, bannerVersionTextColor);
                         renderer->disableScissoring();
                         updateScroll(subScroll);
                     } else {
@@ -12221,7 +12679,10 @@ namespace tsl {
                     }
                     
                     renderer->enableScissoring(xPos, yPos - scissorYOffset, s.maxW, scissorHeight);
-                    renderer->drawString(s.scrollText, false, xPos - static_cast<s32>(s.offset), yPos, fontSize, clr);
+                    {
+                        const gfx::Renderer::TextShift shift(s.offset);
+                        renderer->drawString(s.scrollText, false, xPos, yPos, fontSize, clr);
+                    }
                     renderer->disableScissoring();
                     
                     updateScroll(s);
@@ -12329,7 +12790,7 @@ namespace tsl {
                     // UI reuse (see Renderer::s_keepUi): nothing the mode draws changed, the last frame drew
                     // it all on the glass path: only the glass this frame, the UI buffer keeps the rest
                     const bool notif = tsl::notificationShowing();
-                    const bool keepUi = gfx::Renderer::s_keepUi && gfx::Renderer::s_uiValid && renderer->fullColorUi() &&
+                    const bool keepUi = gfx::Renderer::s_keepUi && gfx::Renderer::s_uiValid && renderer->keepsUi() &&
                                         gfx::Renderer::s_opacity >= 1.0f && !notif;
                     gfx::Renderer::s_keepUi = false;           // (one frame per request)
                     gfx::Renderer::s_keepUiNow = keepUi;
@@ -12350,8 +12811,12 @@ namespace tsl {
                         }
                     }
                 #endif
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    gfx::Renderer::s_ounceReused = glassDrawn && keepUi;
+                    if (keepUi && !glassDrawn) renderer->clearScreen();
+                #endif
                     if (glassDrawn && keepUi) return;
-                    gfx::Renderer::s_uiValid = glassDrawn && renderer->fullColorUi() && gfx::Renderer::s_opacity >= 1.0f && !notif;
+                    gfx::Renderer::s_uiValid = glassDrawn && renderer->keepsUi() && gfx::Renderer::s_opacity >= 1.0f && !notif;
                     if (glassDrawn) {
                         // frosted glass (Status Monitor menus and Full mode, as the menus draw it; see drawGlassBackdrop)
                     } else if (!gfx::Renderer::glassExpected() &&
@@ -12366,7 +12831,7 @@ namespace tsl {
                 #if IS_STATUS_MONITOR_DIRECTIVE
                     // UI reuse in a monitoring mode (Mini, Micro, FPS Counter / Graph, Game Resolutions):
                     // as in Full mode, with the last panel's glass (s_uiValid is set below).
-                    const bool keepUi = gfx::Renderer::s_keepUi && gfx::Renderer::s_uiValid && renderer->fullColorUi() &&
+                    const bool keepUi = gfx::Renderer::s_keepUi && gfx::Renderer::s_uiValid && renderer->keepsUi() &&
                                         gfx::Renderer::s_opacity >= 1.0f && !tsl::notificationShowing();
                     gfx::Renderer::s_keepUi = false;           // (one frame per request)
                     const bool reused = keepUi && renderer->redrawLastPanel();
@@ -12385,6 +12850,9 @@ namespace tsl {
                         }
                     }
                 #endif
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    gfx::Renderer::s_ounceReused = reused;
+                #endif
                     if (reused) return;
                 #endif
                     renderer->fillScreen({ 0x0, 0x0, 0x0, 0x0});
@@ -12402,16 +12870,18 @@ namespace tsl {
                     // section's title (baseline 101, letters from ~89): letters ~23 px tall, centred at
                     // y 44.5 -> baseline 56; the version on the same line (digits ~11 px tall -> 50),
                     // left-aligned where "<version> | SaltyNX x.y.z" ends at the right margin, so it
-                    // starts at the same place with or without SaltyNX; no footer, so no bottom line
+                    // starts at the same place with SaltyNX, with a shorter name (Switch 2's L-Salt) or
+                    // with neither (only a longer text starts further left); no footer, so no bottom line
                     static constexpr s32 kTitleBase = 56, kVersionBase = 50, kRight = 448 - 20;
                     renderer->drawString(renderTitle, false, 20, kTitleBase, 32, defaultOverlayColor);
                     static std::string s_verFor;
                     static s32 s_verX = 0;
                     if (s_verFor != renderSubtitle) {
                         s_verFor = renderSubtitle;
-                        const std::string ref = renderSubtitle.find(ult::DIVIDER_SYMBOL) != std::string::npos
-                                                ? renderSubtitle : renderSubtitle + " " + ult::DIVIDER_SYMBOL + " SaltyNX 0.0.0";
-                        s_verX = kRight - renderer->getTextDimensions(ref, false, 15).first - 2;   // (2 px nearer the title)
+                        const size_t divider = renderSubtitle.find(" " + ult::DIVIDER_SYMBOL);
+                        const std::string ref = renderSubtitle.substr(0, divider) + " " + ult::DIVIDER_SYMBOL + " SaltyNX 0.0.0";
+                        s_verX = kRight - std::max(renderer->getTextDimensions(ref, false, 15).first,
+                                                   renderer->getTextDimensions(renderSubtitle, false, 15).first) - 2;   // (2 px nearer the title)
                     }
                     renderer->drawStringWithColoredSections(renderSubtitle, false, tsl::s_dividerSpecialChars,
                                                             s_verX, kVersionBase, 15, bannerVersionTextColor, separatorColor);
@@ -12460,7 +12930,7 @@ namespace tsl {
                     drawEdgeSeparator(renderer);
             #if IS_STATUS_MONITOR_DIRECTIVE
                 else   // a monitoring mode: its UI can be reused next frame if it was drawn over panel glass
-                    gfx::Renderer::s_uiValid = renderer->panelOn() && renderer->fullColorUi() &&
+                    gfx::Renderer::s_uiValid = renderer->panelOn() && renderer->keepsUi() &&
                                                gfx::Renderer::s_opacity >= 1.0f && !tsl::notificationShowing();
             #endif
             }
@@ -12894,15 +13364,24 @@ namespace tsl {
                 // Worst case (smallest endGap = 3) → 19 px; use 20 to be safe.
                 static constexpr s32 kTableBGOverhang   = 20;
 
-                for (Element* entry : m_items) {
-                    if (entry->isTable()) {
-                        if (entry->getBottomBound() + kTableBGOverhang  > kTableScissorTop &&
-                            entry->getTopBound()                         < kTableScissorBottom) {
-                            entry->frame(renderer);
-                        }
-                    } else {
-                        if (entry->getBottomBound() > topBound && entry->getTopBound() < bottomBound) {
-                            entry->frame(renderer);
+                {
+                #if TSL_HIDPI
+                    const gfx::Renderer::RowShift shift(m_rowShift);
+                    // (the items are up to 4/3 of a logical pixel higher than they say)
+                    const s32 below = m_rowShift ? 2 : 0;
+                #else
+                    static constexpr s32 below = 0;
+                #endif
+                    for (Element* entry : m_items) {
+                        if (entry->isTable()) {
+                            if (entry->getBottomBound() + kTableBGOverhang  > kTableScissorTop &&
+                                entry->getTopBound()                         < kTableScissorBottom + below) {
+                                entry->frame(renderer);
+                            }
+                        } else {
+                            if (entry->getBottomBound() > topBound && entry->getTopBound() < bottomBound + below) {
+                                entry->frame(renderer);
+                            }
                         }
                     }
                 }
@@ -13011,6 +13490,12 @@ namespace tsl {
             
             virtual void layout(u16 parentX, u16 parentY, u16 parentWidth, u16 parentHeight) override {
                 s32 y = getY() - m_offset;
+            #if TSL_HIDPI
+                // To the nearest pixel of the frame: the part that is no even logical row is left to
+                // the drawing (Renderer::RowShift)
+                if (gfx::Renderer::hidpi())
+                    y = getY() - gfx::Renderer::evenRows(static_cast<s32>(std::lround(m_offset * 1.5f)), m_rowShift);
+            #endif
                 
                 // Position all items first (don't calculate m_listHeight here)
                 for (Element* entry : m_items) {
@@ -13555,6 +14040,9 @@ namespace tsl {
             u64   m_s2EaseStartNs = 0;
             
             float m_offset = 0, m_nextOffset = 0;
+        #if TSL_HIDPI
+            s32 m_rowShift = 0;           // see layout()
+        #endif
             s32 m_listHeight = 0;
             
             bool m_clearList = false;
@@ -13897,6 +14385,17 @@ namespace tsl {
                 
                 scrollbarOffset = std::min(static_cast<u32>((m_offset / maxScrollableHeight) * (viewHeight - scrollbarHeight)), 
                                          static_cast<u32>(viewHeight - scrollbarHeight));
+            
+            #if TSL_HIDPI
+                // To the nearest pixel of the frame, as the items
+                s32 barShift = 0;
+                if (gfx::Renderer::hidpi()) {
+                    const float room = viewHeight - static_cast<float>(scrollbarHeight);
+                    const float at = std::clamp(m_offset / static_cast<float>(maxScrollableHeight), 0.0f, 1.0f) * room;
+                    scrollbarOffset = static_cast<u32>(gfx::Renderer::evenRows(static_cast<s32>(std::lround(at * 1.5f)), barShift));
+                }
+                const gfx::Renderer::RowShift shift(-barShift);   // (that much lower)
+            #endif
             
                 const u32 scrollbarX = getRightBound() + SCROLLBAR_X_OFFSET;
                 const u32 scrollbarY = getY() + scrollbarOffset + SCROLLBAR_Y_OFFSET;
@@ -15769,11 +16268,12 @@ namespace tsl {
                             : getX() + m_maxWidth + 53 + (switch2ExtendsRight() ? s2Ext : 0);
                         renderer->enableScissoring(scissorX, 97, scissorRight - scissorX, tsl::cfg::FramebufferHeight - 170);
                     }
+                    const gfx::Renderer::TextShift shift(m_scrollOffset);
                 #if IS_LAUNCHER_DIRECTIVE
-                    renderer->drawStringWithColoredSections(m_scrollText, false, specialSymbols, getX() + 19 - static_cast<s32>(m_scrollOffset), baselineY, 23,
+                    renderer->drawStringWithColoredSections(m_scrollText, false, specialSymbols, getX() + 19, baselineY, 23,
                         m_flags.m_hasCustomTextColor ? m_customTextColor : (!ult::useSelectionText ? (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor) : (useClickTextColor ? clickTextColor : selectedTextColor)), starColor);
                 #else
-                    renderer->drawStringWithColoredSections(m_scrollText, false, specialSymbols, getX() + 19 - static_cast<s32>(m_scrollOffset), baselineY, 23,
+                    renderer->drawStringWithColoredSections(m_scrollText, false, specialSymbols, getX() + 19, baselineY, 23,
                         m_flags.m_hasCustomTextColor ? m_customTextColor : (!ult::useSelectionText ? (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor) : (useClickTextColor ? clickTextColor : selectedTextColor)), symbolColor());
                 #endif
                     renderer->disableScissoring();
@@ -16668,9 +17168,10 @@ namespace tsl {
                     handleScrolling();
             
                     renderer->enableScissoring(textX, ult::activeHeaderHeight-9, m_maxWidth, cfg::FramebufferHeight - 73 - (ult::activeHeaderHeight-9));
+                    const gfx::Renderer::TextShift shift(m_scrollOffset);
                     renderer->drawStringWithColoredSections(
                         m_scrollText, false, s_dividerSpecialChars,
-                        textX - static_cast<s32>(m_scrollOffset),
+                        textX,
                         textY,
                         fontHeight,
                         headerTextColor,
@@ -19692,6 +20193,9 @@ namespace tsl {
             
             this->onShow();
 
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            uhBackendKeepOutOfCaptures(ult::useFrostedGlass && !ult::limitedMemory);   // (from the next hide on, if it changed since)
+        #endif
             ult::glass::newSession(); // drop stale glass frames; fade in from tint
             // Glass will be drawn this showing (same test as the open-hold): start the
             // worker capturing right now instead of on the next render frame.
@@ -20097,6 +20601,9 @@ namespace tsl {
                     !ult::glass::unavailable()) {
                     ult::glass::ensureRunning();
                     ult::glass::markUsed(nowNs);
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    uhBackendKeepOutOfCaptures(true);   // (first: its pictures wait for the overlay to be out of them)
+                #endif
                     ult::glass::setWantCapture(true);
                     if (ult::glass::s_needExclude.load(std::memory_order_acquire)) {
                         if (screenshotStacksAdded.exchange(false, std::memory_order_acq_rel))
@@ -20229,6 +20736,9 @@ namespace tsl {
                                      ult::glass::s_running.load(std::memory_order_acquire) &&
                                      (ult::glass::inUse(loopNowNs) || (loopStalled && s_prevGlassOn));
                 s_prevGlassOn = glassOn;
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                uhBackendKeepOutOfCaptures((ult::useFrostedGlass || gfx::Renderer::s_glassPrewarm) && !ult::limitedMemory);   // (on: moves at once; off: once hidden)
+            #endif
                 ult::glass::setWantCapture(glassOn && !ult::isHidden.load(std::memory_order_acquire));
                 if (gfx::Renderer::s_moveLayerX >= 0 && (!glassOn || !ult::glass::hasFrame() ||
                                                          loopNowNs - gfx::Renderer::s_moveNs > 250'000'000ULL))
@@ -20272,6 +20782,26 @@ namespace tsl {
                 // it waits up to 1 s. Applies to every way of opening, but only right after opening:
                 // turning glass on later never blanks the overlay.
                 bool holdForGlass = false;
+            #ifdef __SWITCH2__
+                // Switch 2: as below, with one picture to wait for (~35 ms). Without it by then the
+                // plain background shows, and the glass comes in once it is there.
+                if (ult::useFrostedGlass && !ult::limitedMemory && ult::correctFrameSize && !gfx::Renderer::s_glassPanelOnly &&
+                    ult::glass::s_drewLastSession.load(std::memory_order_acquire) &&
+                #if IS_STATUS_MONITOR_DIRECTIVE
+                    FullMode && !deactivateOriginalFooter &&   // a menu, not a monitoring mode
+                #endif
+                    !ult::glassFallback.load(std::memory_order_acquire) &&
+                    !ult::glass::s_failed.load(std::memory_order_acquire) &&
+                    !ult::isHidden.load(std::memory_order_acquire)) {
+                    static bool s_wasHeld = false;
+                    ult::glass::ensureRunning();
+                    const u64 nowNs = ult::nowNs();
+                    holdForGlass = ult::glass::holdForStill(nowNs);
+                    if (holdForGlass) ult::glass::markUsed(nowNs);
+                    else if (s_wasHeld) gfx::Renderer::s_glassAfterHold = ult::glass::hasFrame();   // (at full strength at once)
+                    s_wasHeld = holdForGlass;
+                }
+            #else
                 {
                     static u32 glassHoldSession = ~0u;
                     static u64 glassHoldStartNs = 0;
@@ -20297,6 +20827,7 @@ namespace tsl {
                         if (holdForGlass) ult::glass::markUsed(nowNs);
                     }
                 }
+            #endif
 
                 // Tells the glass worker the layer is fully transparent right now (its
                 // first capture may then skip the screenshot-stack exclusion). Not while

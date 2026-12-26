@@ -32,6 +32,11 @@
 #include <sys/stat.h>
 #include <arm_neon.h>
 #include <malloc.h>
+#ifdef __SWITCH2__
+#include <ounce_capture.hpp>
+#include <plugin_cores.h>
+#include "ounce_backend.h"   // uhBackendLog
+#endif
 
 extern "C" char* fake_heap_start;   // the heap's bounds (libnx)
 extern "C" char* fake_heap_end;
@@ -56,6 +61,9 @@ extern "C" char* fake_heap_end;
  *     decoded at 1/8 scale (DC-only decoder). Used for whatever can't be read
  *     (Album, hbmenu, unsupported games), and to verify that the live frame is
  *     really what is on screen whenever it stops changing.
+ *
+ *   Switch 2 has none of these sources. There (ounceWorkerMain) it is live from pictures of the
+ *   whole screen (ounce_capture.cpp), taken before the overlay shows, then around it.
  *
  *   Runs only while the overlay is visible and glass is on. If captures are
  *   blocked and the game isn't drawing, the normal background is shown instead.
@@ -7492,6 +7500,460 @@ namespace ult::glass {
         s_running.store(false, std::memory_order_release);
     }
 
+#ifdef __SWITCH2__
+    // ── Switch 2 ─────────────────────────────────────────────────────────────────
+    // The overlay is put on a screen layer the compositor's pictures leave out (the backend's
+    // uhBackendKeepOutOfCaptures), so each picture is the screen behind it, as it is: read as a
+    // whole, at the screen's rate, as on Switch 1.
+    // Where that layer can't be had (ounceOutside false) the overlay is in the pictures, and what is
+    // behind it can't be read while it shows. Then: the first picture of a showing is taken before
+    // it does (holdForStill) and has everything. From then on the screen around the overlay is
+    // read, and what changed there is carried in under it, smoothly from all sides. Where the
+    // surroundings no longer look like that first picture its details go too (keep). No cell our
+    // frame is over, touches, or left a moment ago is read.
+    static_assert(OunceCapture::kW == kSrcW && OunceCapture::kH == kSrcH && UH_CELL_COLS == kSrcW && UH_CELL_ROWS == kSrcH,
+                  "the glass works on this size");
+    inline constexpr u32 kLiveCells = kSrcW * kSrcH;
+    inline constexpr u32 kOnScreenMs = 160;                // a presented frame is on screen, and in the pictures
+    inline constexpr u32 kAround = 16;                     // cells read around what the glass shows
+    inline constexpr u64 kLivePeriodNs = 66'000'000ULL;    // 15 pictures a second
+    inline constexpr u64 kCalmPeriodNs = 100'000'000ULL;   // nothing moved for a while
+    inline constexpr u64 kFullPeriodNs = 15'000'000ULL;    // overlay left out: every refresh (take() waits for it)
+    inline constexpr u64 kHalfPeriodNs = 31'000'000ULL;    // ... every other: the renderer doesn't keep up, or nothing moves
+    inline constexpr u64 kKeepOpenNs   = 10'000'000'000ULL;   // hidden this long: the session is closed
+    inline constexpr u64 kStillHoldNs  = 300'000'000ULL;
+    std::atomic<u32> s_stillFor{~0u};     // the session that has its first picture
+    std::atomic<u32> s_readGen{0};        // the newest strip the renderer has (fetch)
+    std::atomic<u32> s_drawNs{0};         // its time from frame to frame, averaged
+    std::atomic<u32> s_noStillFor{~0u};   // the session that goes without (none could be taken)
+    bool s_smallReady = false;            // s_small has this showing's last picture (s_mtx; its part: smallCovers)
+    inline constexpr u32 kMoveRoom = 24;  // cells read around the overlay, for the first step of a move
+
+    // The worker's memory (~900 KB), in the block shared with the wallpaper (reserve, release)
+    struct Live {
+        float rgb[kLiveCells * 3];        // the screen, behind the overlay as worked out
+        float ref[kLiveCells * 3];        // the showing's first picture
+        float keep[kLiveCells];           // how much of its details still holds (1: all)
+        u8    known[kLiveCells];          // rgb was read there once
+        u32   sinceA[kLiveCells], sinceB[kLiveCells];
+        u8    overA[kLiveCells], overB[kLiveCells];
+        u8    got[kLiveCells];
+        u8    small[kLiveCells * 3];
+        u8    raw[kLiveCells * 3];        // the picture's cells
+        u8    own[kLiveCells];            // our frame's brightness (checkOutside)
+        // Filling in: each level half the size of the one before (r, g, b, weight)
+        float pyr[(80 * 45 + 40 * 23 + 20 * 12 + 10 * 6 + 5 * 3) * 4];
+        float fill[kLiveCells * 4];
+        float under[kLiveCells * 3];
+        u32   session;                    // ref's showing (0: none yet)
+    };
+    static Live* s_live = nullptr;
+
+    static u32 msNow() { const u32 t = static_cast<u32>(armTicksToNs(armGetSystemTick()) / 1'000'000ULL); return t ? t : 1u; }
+
+    // v.fill, w x h cells (weight 0: not read) -> every cell, the empty ones from those around them, near ones first
+    static void fillIn(Live& v, u32 w0, u32 h0) {
+        struct Level { float* p; u32 w, h; };
+        Level lv[6] = { { v.fill, w0, h0 } };
+        float* at = v.pyr;
+        for (u32 k = 1; k < 6; ++k) {
+            const Level& a = lv[k - 1];
+            Level& b = lv[k];
+            b = { at, (a.w + 1) / 2, (a.h + 1) / 2 };
+            at += b.w * b.h * 4;
+            for (u32 y = 0; y < b.h; ++y)
+                for (u32 x = 0; x < b.w; ++x) {
+                    float32x4_t sum = vdupq_n_f32(0);        // (weighted colours, weight)
+                    for (u32 j = 0; j < 4; ++j) {
+                        const u32 xx = x * 2 + (j & 1), yy = y * 2 + (j >> 1);
+                        if (xx >= a.w || yy >= a.h) continue;
+                        const float32x4_t q = vld1q_f32(a.p + (yy * a.w + xx) * 4);
+                        sum = vaddq_f32(sum, vmulq_n_f32(vsetq_lane_f32(1.0f, q, 3), vgetq_lane_f32(q, 3)));
+                    }
+                    const float w = vgetq_lane_f32(sum, 3);
+                    if (w > 0) sum = vsetq_lane_f32(std::min(w, 1.0f), vmulq_n_f32(sum, 1.0f / w), 3);
+                    vst1q_f32(b.p + (y * b.w + x) * 4, sum);
+                }
+        }
+        for (u32 k = 5; k-- > 0;) {
+            const Level& a = lv[k];
+            const Level& b = lv[k + 1];
+            for (u32 y = 0; y < a.h; ++y)
+                for (u32 x = 0; x < a.w; ++x) {
+                    float* const q = a.p + (y * a.w + x) * 4;
+                    if (q[3] >= 1.0f) continue;
+                    // 9/16, 3/16, 3/16, 1/16 of the four around it on the smaller level
+                    const s32 x0 = static_cast<s32>(x / 2), y0 = static_cast<s32>(y / 2);
+                    const s32 x1 = std::clamp<s32>(x0 + ((x & 1) ? 1 : -1), 0, static_cast<s32>(b.w) - 1);
+                    const s32 y1 = std::clamp<s32>(y0 + ((y & 1) ? 1 : -1), 0, static_cast<s32>(b.h) - 1);
+                    const auto from = [&](s32 xx, s32 yy) { return vld1q_f32(b.p + (static_cast<u32>(yy) * b.w + static_cast<u32>(xx)) * 4); };
+                    float32x4_t c = vmulq_n_f32(from(x0, y0), 9.0f / 16);
+                    c = vmlaq_n_f32(c, from(x1, y0), 3.0f / 16);
+                    c = vmlaq_n_f32(c, from(x0, y1), 3.0f / 16);
+                    c = vmlaq_n_f32(c, from(x1, y1), 1.0f / 16);
+                    const float32x4_t own = vld1q_f32(q);
+                    c = vmlaq_n_f32(vmulq_n_f32(own, q[3]), c, 1.0f - q[3]);
+                    vst1q_f32(q, vsetq_lane_f32(1.0f, c, 3));
+                }
+        }
+    }
+
+    // Is the overlay really left out of the pictures? Text and lines of our own frame are looked
+    // for in them: the fine detail of both, compared. 1 it is left out, 0 it isn't, -1 can't tell.
+    static int checkOutside(const Live& v, u32 c0, u32 c1, u32 r0, u32 r1, float& like) {
+        const auto luma = [&](u32 i) { return (v.small[i * 3] * 54 + v.small[i * 3 + 1] * 183 + v.small[i * 3 + 2] * 19) >> 8; };
+        double oo = 0, cc = 0, oc = 0;
+        u32 n = 0;
+        c0 = std::max(c0, 1u); r0 = std::max(r0, 1u);
+        c1 = std::min(c1, kSrcW - 1); r1 = std::min(r1, kSrcH - 1);
+        for (u32 row = r0; row < r1; ++row)
+            for (u32 i = row * kSrcW + c0; i < row * kSrcW + c1; ++i) {
+                if (!v.overB[i] || !v.overB[i - 1] || !v.overB[i + 1] || !v.overB[i - kSrcW] || !v.overB[i + kSrcW]) continue;
+                const s32 o = 4 * v.own[i] - v.own[i - 1] - v.own[i + 1] - v.own[i - kSrcW] - v.own[i + kSrcW];
+                const s32 c = 4 * luma(i) - luma(i - 1) - luma(i + 1) - luma(i - kSrcW) - luma(i + kSrcW);
+                oo += o * o; cc += c * c; oc += o * c;
+                ++n;
+            }
+        like = 0;
+        if (n < 40 || oo < n * 100.0) return -1;           // (nothing of ours to look for)
+        if (cc < n * 1.0) return 1;                        // (a plain screen, no text on it)
+        like = static_cast<float>(oc / __builtin_sqrt(oo * cc));
+        return like > 0.6f ? 0 : like < 0.3f ? 1 : -1;
+    }
+
+    // The overlay is left out: the picture's cells, as they are
+    static bool readBehind(OunceCapture& cap, Live& v, u32 session, u32 c0, u32 c1, u32 r0, u32 r1) {
+        if (!cap.take()) return false;
+        const bool first = v.session != session;
+        if (first) { c0 = r0 = 0; c1 = kSrcW; r1 = kSrcH; }
+        cap.cells(c0, c1, r0, r1, v.small);
+        if (first) {                                       // (for readPicture, should it have to go on from here)
+            v.session = session;
+            for (u32 i = 0; i < kLiveCells * 3; ++i) v.rgb[i] = v.ref[i] = v.small[i];
+            for (u32 i = 0; i < kLiveCells; ++i) { v.keep[i] = 1.0f; v.known[i] = 1; }
+        }
+        return true;
+    }
+
+    // The next picture into v.rgb, the cells [c0, c1) x [r0, r1) of it (all of them for a showing's
+    // first). False: it failed. took: some cell could be read.
+    static bool readPicture(OunceCapture& cap, Live& v, bool& took, u32 session, u32 c0, u32 c1, u32 r0, u32 r1) {
+        took = false;
+        const bool first = v.session != session;
+        if (first) { c0 = r0 = 0; c1 = kSrcW; r1 = kSrcH; }
+        uhBackendCoveredCells(v.overA, v.sinceA);
+        const u32 t0 = msNow();
+        if (!cap.take()) return false;
+        cap.cells(c0, c1, r0, r1, v.raw);
+        uhBackendCoveredCells(v.overB, v.sinceB);
+
+        // Free before and after the picture, for long enough, and so are the cells around it
+        const auto freeCell = [&](u32 i) {
+            return !v.overA[i] && !v.overB[i] && v.sinceA[i] == v.sinceB[i] &&
+                   static_cast<s32>(t0 - v.sinceA[i]) >= static_cast<s32>(kOnScreenMs);
+        };
+        const u32 w = c1 - c0, h = r1 - r0;
+        u32 readable = 0;
+        float most = 0;                                    // the largest change
+        for (u32 row = r0; row < r1; ++row) {
+            for (u32 col = c0; col < c1; ++col) {
+                const u32 i = row * kSrcW + col;
+                bool ok = freeCell(i);
+                for (u32 y = row ? row - 1 : 0; ok && y <= std::min(row + 1, kSrcH - 1); ++y)
+                    for (u32 x = col ? col - 1 : 0; ok && x <= std::min(col + 1, kSrcW - 1); ++x)
+                        ok = freeCell(y * kSrcW + x);
+                v.got[i] = ok;
+                if (!ok) continue;
+                ++readable;
+                const u8* const c = v.raw + i * 3;
+                float* const q = v.rgb + i * 3;
+                const float k = first || !v.known[i] ? 1.0f : 0.85f;
+                for (u32 n = 0; n < 3; ++n) {
+                    const float d = static_cast<float>(c[n]) - q[n];
+                    most = std::max(most, __builtin_fabsf(d));
+                    q[n] += d * k;
+                }
+                v.known[i] = 1;
+            }
+        }
+        if (!readable) return true;
+        took = true;
+        if (first) {
+            v.session = session;
+            std::memcpy(v.ref, v.rgb, sizeof(v.ref));      // (what couldn't be read: as last known)
+            for (u32 i = 0; i < kLiveCells; ++i) v.keep[i] = v.known[i] ? 1.0f : 0.0f;
+        }
+
+        if (readable < w * h && (first || most > 1.5f)) {
+            // The three fields under the overlay, from the cells around it: what changed since the
+            // first picture, that picture, and how much changed there (signs aside)
+            const auto field = [&](const auto& of) {
+                float* f = v.fill;
+                for (u32 row = r0; row < r1; ++row)
+                    for (u32 i = row * kSrcW + c0; i < row * kSrcW + c1; ++i, f += 4) {
+                        if (v.got[i]) { of(i, f); f[3] = 1.0f; }
+                        else f[0] = f[1] = f[2] = f[3] = 0;
+                    }
+                fillIn(v, w, h);
+            };
+            const auto each = [&](const auto& fn) {        // every cell not read, with the field there
+                const float* f = v.fill;
+                for (u32 row = r0; row < r1; ++row)
+                    for (u32 i = row * kSrcW + c0; i < row * kSrcW + c1; ++i, f += 4)
+                        if (!v.got[i]) fn(i, f);
+            };
+            field([&](u32 i, float* f) {
+                f[0] = f[1] = 0;
+                for (u32 n = 0; n < 3; ++n) f[0] = std::max(f[0], __builtin_fabsf(v.rgb[i * 3 + n] - v.ref[i * 3 + n]));
+                f[2] = 0;
+            });
+            each([&](u32 i, const float* f) { v.keep[i] = std::min(v.keep[i], std::clamp(1.0f - (f[0] - 5.0f) / 30.0f, 0.0f, 1.0f)); });
+            field([&](u32 i, float* f) { for (u32 n = 0; n < 3; ++n) f[n] = v.ref[i * 3 + n]; });
+            each([&](u32 i, const float* f) { for (u32 n = 0; n < 3; ++n) v.under[i * 3 + n] = f[n] + (v.ref[i * 3 + n] - f[n]) * v.keep[i]; });
+            field([&](u32 i, float* f) { for (u32 n = 0; n < 3; ++n) f[n] = v.rgb[i * 3 + n] - v.ref[i * 3 + n]; });
+            each([&](u32 i, const float* f) {
+                for (u32 n = 0; n < 3; ++n) {
+                    float& q = v.rgb[i * 3 + n];
+                    q += (v.under[i * 3 + n] + f[n] - q) * (first ? 1.0f : 0.7f);
+                }
+            });
+        }
+        for (u32 row = r0; row < r1; ++row)
+            for (u32 i = (row * kSrcW + c0) * 3; i < (row * kSrcW + c1) * 3; ++i)
+                v.small[i] = static_cast<u8>(std::clamp(v.rgb[i] + 0.5f, 0.0f, 255.0f));
+        return true;
+    }
+
+    static void ounceWorkerMain(void*) {
+        const auto nap = [](u64 ns) { waitSingle(waiterForUEvent(&s_wake), ns); };
+        Live* const v = s_live;                            // (kept until the worker has been joined)
+        if (!v) {
+            s_failed.store(true, std::memory_order_release);
+            s_running.store(false, std::memory_order_release);
+            return;
+        }
+        std::memset(static_cast<void*>(v), 0, sizeof(Live));
+        OunceCapture cap;
+        u32 madeKey = ~0u, madeSession = ~0u, fails = 0, calm = 0;
+        u32 lastKey = ~0u;
+        u64 movedNs = 0;                                   // the overlay's place changed last
+        u8  madeBlur = 0;
+        u64 hiddenNs = 0, lastTakeNs = 0;
+        // Whether the pictures leave the overlay out: as the backend says, then as they show
+        int  outsideIs = -1, votes = 0;
+        u32  checks = 0;
+        // The pace with the overlay left out: every refresh, or every other for a while where the
+        // renderer takes longer than one for its frames
+        u64  slowUntilNs = 0, slowForNs = 5'000'000'000ULL;
+        u32  lateFor = 0;
+    #if VI_LOGGING
+        u64 statNs = 0, statTakeNs = 0;
+        u32 statN = 0, statPub = 0;
+    #endif
+
+        while (!s_quit.load(std::memory_order_acquire)) {
+            const bool sleeping = s_sysSleep.load(std::memory_order_acquire);
+            if (sleeping || !s_wantCapture.load(std::memory_order_acquire)) {
+                const u64 now = ult::nowNs();
+                if (!hiddenNs) hiddenNs = now;
+                if (cap.isOpen() && (sleeping || now - hiddenNs > kKeepOpenNs)) cap.close();
+                if (sleeping) s_sleepQuiet.store(true, std::memory_order_release);
+                nap(100'000'000ULL);
+                continue;
+            }
+            hiddenNs = 0;
+
+            const u32 session = s_session.load(std::memory_order_acquire);
+            if (s_noStillFor.load(std::memory_order_acquire) == session) { nap(100'000'000ULL); continue; }
+            if (uhBackendMovingOutside()) { nap(4'000'000ULL); continue; }   // (just switched on: once the overlay is out of the way)
+
+            const u64 t0 = ult::nowNs();
+            bool ok = cap.isOpen(), took = false;
+            if (!ok) {
+                ok = cap.open() && cap.take();             // a session's first picture can be an old one
+            } else if (t0 - lastTakeNs > 200'000'000ULL) {
+                ok = cap.take();                           // ... and so can the first after a pause
+            }
+            {
+                // What the crop reads, and some around it
+                const u32 k = s_stripX.load(std::memory_order_acquire);
+                u32 c0 = 0, c1 = kSrcW, r0 = 0, r1 = kSrcH;
+                keyCells(k, c0, c1);
+            #if ULT_GLASS_REGIONS
+                keyRows(k, r0, r1);
+            #endif
+                const bool outside = uhBackendOutsideCaptures() && outsideIs != 0;
+                if (outside) {
+                    // Room to move in; all of the screen while it does (dragged)
+                    if (k != std::exchange(lastKey, k)) movedNs = t0;
+                    const u32 room = t0 - movedNs < 1'000'000'000ULL ? kSrcW : kMoveRoom;
+                    c0 = c0 > room ? c0 - room : 0; c1 = std::min(c1 + room, kSrcW);
+                    r0 = r0 > room ? r0 - room : 0; r1 = std::min(r1 + room, kSrcH);
+                }
+                if (ok && outside) {
+                    ok = took = readBehind(cap, *v, session, c0, c1, r0, r1);
+                    if (ok && outsideIs < 0 && t0 - s_showNs.load(std::memory_order_acquire) > 500'000'000ULL &&
+                        uhBackendOwnCells(true, v->own)) {
+                        uhBackendCoveredCells(v->overB, v->sinceB);
+                        float like = 0;
+                        const int is = checkOutside(*v, c0, c1, r0, r1, like);
+                        if (is >= 0) votes += is ? 1 : -1;
+                        if (votes >= 8 || votes <= -8 || ++checks >= 600) {
+                            outsideIs = votes > -8;
+                            (void)uhBackendOwnCells(false, nullptr);
+                        #if VI_LOGGING
+                            char line[128];
+                            std::snprintf(line, sizeof(line), "[glass] the overlay is %s the pictures (likeness %.2f, %u looked at)\n",
+                                          outsideIs ? "left out of" : "IN", like, checks);
+                            uhBackendLog(line);
+                        #endif
+                        }
+                    }
+                } else if (ok) ok = readPicture(cap, *v, took, session, c0 > kAround ? c0 - kAround : 0, std::min(c1 + kAround, kSrcW),
+                                         r0 > kAround ? r0 - kAround : 0, std::min(r1 + kAround, kSrcH));
+                // Moved meanwhile: its own part (left out of the pictures, the new one was read too)
+                std::lock_guard<std::mutex> lk(s_mtx);
+                s_smallReady = ok && outside;
+                if (s_smallReady) {
+                    std::memcpy(s_small, v->small, sizeof(s_small));
+                    s_smallC0 = c0; s_smallC1 = c1;
+                #if ULT_GLASS_REGIONS
+                    s_smallR0 = r0; s_smallR1 = r1;
+                #endif
+                }
+                const u32 kNow = s_stripX.load(std::memory_order_acquire);
+                if (ok && kNow != k && !(outside && smallCovers(kNow))) continue;
+            }
+            const u64 t1 = ult::nowNs();
+            lastTakeNs = t1;
+            if (!ok) {
+            #if VI_LOGGING
+                char line[128];
+                std::snprintf(line, sizeof(line), "[glass] picture failed (request %u: 0x%x)\n",
+                              cap.failedAt(), cap.failedWith());
+                uhBackendLog(line);
+            #endif
+                cap.close();
+                // (made again at once after a failure: the system may still hold the old one's name)
+                const bool still = s_stillFor.load(std::memory_order_acquire) == session;
+                if (++fails >= (still ? 10u : 3u)) {       // none this showing: the normal background
+                    fails = 0;
+                    s_unavailable.store(true, std::memory_order_release);
+                    s_noStillFor.store(session, std::memory_order_release);
+                } else if (still) {
+                    nap(fails * 20'000'000ULL);            // (the glass stays as it is meanwhile)
+                }
+                continue;
+            }
+            fails = 0;
+            // Nothing readable yet (just put on screen, or all of it covered): what was there last, if recent
+            if (!took && !v->session) { nap(4'000'000ULL); continue; }
+
+            pollLiveSettings();
+            const u32 key = s_stripX.load(std::memory_order_acquire);
+            const u8 blur = ult::glassBlurRadius;
+            s_refresh.store(false, std::memory_order_release);
+            bool changed = madeSession != session || madeKey != key || madeBlur != blur;
+            {
+                std::lock_guard<std::mutex> lk(s_mtx);
+                if (s_session.load(std::memory_order_acquire) != session) continue;
+                cropTo(v->small, key, s_work);             // (its scratch memory is cropNow's too)
+                if (!s_gen) changed = true;
+                if (!changed) {                            // the same to the eye: nothing to draw again
+                    const u32 n = stripBytes(key);
+                    u32 diff = 0;
+                    for (u32 i = 0; i < n; ++i) {
+                        const s32 d = static_cast<s32>(s_work.rgb[i]) - s_cur.rgb[i];
+                        diff = std::max(diff, static_cast<u32>(d < 0 ? -d : d));
+                    }
+                    changed = diff > 1;
+                }
+                if (changed) {
+                    s_cur = s_work;
+                    s_curX = key;
+                    s_hasPrev = false;
+                    s_curTick = armGetSystemTick();
+                    s_curLive.store(true, std::memory_order_release);   // (shown at once, no fade)
+                    s_periodNs.store(kLivePeriodNs, std::memory_order_release);
+                    if (++s_gen == 0) s_gen = 1;
+                    madeKey = key;
+                    madeBlur = blur;
+                    madeSession = session;
+                    s_unavailable.store(false, std::memory_order_release);
+                    s_stillFor.store(session, std::memory_order_release);
+                }
+            }
+            if (changed) uhBackendGlassPicture();
+            calm = changed ? 0 : calm + 1;
+
+        #if VI_LOGGING
+            ++statN;
+            statPub += changed;
+            statTakeNs += t1 - t0;
+            if (!statNs) statNs = t0;
+            if (t1 - statNs > 10'000'000'000ULL) {
+                char line[200];
+                std::snprintf(line, sizeof(line), "[glass] %u pictures (%u new) in %llu ms, %llu us each with the wait (%u without their signal); a frame drawn every %u us%s\n",
+                              statN, statPub, static_cast<unsigned long long>((t1 - statNs) / 1000000), static_cast<unsigned long long>(statTakeNs / statN / 1000), cap.missedSignals(),
+                              s_drawNs.load(std::memory_order_relaxed) / 1000, uhBackendOutsideCaptures() ? "" : " (overlay on screen1)");
+                uhBackendLog(line);
+                statNs = t1; statTakeNs = 0; statN = statPub = 0;
+            }
+        #endif
+
+            // The rest of this picture's time, cut short by a setting (noteSettingEdit) or a new place
+            u64 until = t0 + (calm > 10 ? kCalmPeriodNs : kLivePeriodNs);
+            if (uhBackendOutsideCaptures() && outsideIs != 0) {
+                // The next once the renderer has this one, so what it draws is always the newest.
+                // Where its frames take longer than a refresh, every other: the overlay's own
+                // motion comes first (tried again after 5 s, then 10, ... 80 s).
+                const u32 drawNs = s_drawNs.load(std::memory_order_acquire);
+                if (t0 >= slowUntilNs) {
+                    lateFor = changed && drawNs > 19'500'000u ? lateFor + 1 : 0;
+                    if (lateFor > 20) {
+                        slowUntilNs = t0 + slowForNs;
+                        slowForNs = std::min<u64>(slowForNs * 2, 80'000'000'000ULL);
+                        lateFor = 0;
+                    }
+                }
+                until = t0 + (calm > 30 || t0 < slowUntilNs ? kHalfPeriodNs : kFullPeriodNs);
+                // (in step with the renderer, but not held up by it: a picture that takes longer than a
+                // refresh lands after the frame was drawn, and waiting for the next one to take it
+                // left every other refresh without a picture)
+                const u64 giveUp = t0 + 18'000'000ULL;
+                while (changed && s_readGen.load(std::memory_order_acquire) != s_gen && ult::nowNs() < giveUp &&
+                       !s_quit.load(std::memory_order_acquire) && s_session.load(std::memory_order_acquire) == session)
+                    nap(1'000'000ULL);                     // (fetch wakes it)
+            }
+            while (!s_quit.load(std::memory_order_acquire) && !s_refresh.load(std::memory_order_acquire) &&
+                   s_stripX.load(std::memory_order_acquire) == key) {
+                const u64 now = ult::nowNs();
+                if (now >= until) break;
+                nap(std::min<u64>(until - now, 8'000'000ULL));
+            }
+        }
+        cap.close();
+        s_running.store(false, std::memory_order_release);
+    }
+
+    bool holdForStill(u64 nowNs) {
+        static u32 s_forSession = ~0u;
+        static u64 s_sinceNs = 0;
+        const u32 session = s_session.load(std::memory_order_acquire);
+        if (s_forSession != session) {
+            s_forSession = session;
+            // (only right after opening: glass switched on later never blanks the overlay)
+            s_sinceNs = nowNs - s_showNs.load(std::memory_order_acquire) < 1'000'000'000ULL ? nowNs : 0;
+        }
+        return s_stillFor.load(std::memory_order_acquire) != session &&
+               s_noStillFor.load(std::memory_order_acquire) != session && nowNs - s_sinceNs < kStillHoldNs;
+    }
+
+    bool stillReady() {
+        return s_stillFor.load(std::memory_order_acquire) == s_session.load(std::memory_order_acquire);
+    }
+#endif
+
     // ── Requests ─────────────────────────────────────────────────────────────────
     Result request(Service* srv, u32 cmd, const void* in, u32 inSize, void* out, u32 outSize,
                    void* buf, size_t bufSize, Handle* outHandle) {
@@ -7530,8 +7992,12 @@ namespace ult::glass {
         void* poolAlloc(PoolUser user, size_t bytes) {
             if (!useSharedBlock || ult::limitedMemory || !s_drawBytes) return nullptr;   // (4 MB: neither; renderer not up)
             if (!s_pool) {
+            #ifdef __SWITCH2__
+                const size_t glassBytes = alignUp(sizeof(Mem)) + alignUp(sizeof(Live)) + alignUp(s_drawBytes);
+            #else
                 const size_t glassBytes = alignUp(sizeof(Mem)) + alignUp(CAPSSC_JPEG_BUFFER_SIZE) +
                                           alignUp(live::kBandBufBytes) + alignUp(s_drawBytes);
+            #endif
                 // The wallpaper as loaded on this heap (8-bit RGB in full colour) + the ring's
                 // cap (anim::startFromPath)
                 const size_t ringCap   = ult::furtherExpandedMemory ? (1024u << 10) : ult::expandedMemory ? (768u << 10) : (512u << 10);
@@ -7590,6 +8056,11 @@ namespace ult::glass {
             s_mem = m;
         }
 
+    #ifdef __SWITCH2__
+        if (!s_live) s_live = static_cast<Live*>(sharedAlloc(PoolUser::Glass, sizeof(Live)));
+        return s_live;   // (no screenshots and no game reads there)
+    #endif
+
     #if ULT_GLASS_ONE_BUFFER
         // One buffer for the screenshot and the live reads (480 KB less). Only the worker uses
         // them, never at the same time. The tile-row cache kept by the reads is dropped after
@@ -7610,7 +8081,11 @@ namespace ult::glass {
     }
 
     // All of the glass's memory is held.
+#ifdef __SWITCH2__
+    bool reserved() { return s_mem && s_live; }
+#else
     bool reserved() { return s_mem && s_jpeg && live::s_band; }
+#endif
 
     void (*s_onRelease)() = nullptr;
 
@@ -7650,6 +8125,10 @@ namespace ult::glass {
         s_jpeg = nullptr;
         sharedFree(live::s_band);
         live::s_band = nullptr;
+    #ifdef __SWITCH2__
+        sharedFree(s_live);
+        s_live = nullptr;
+    #endif
         if (s_onRelease) s_onRelease();
     }
 
@@ -7675,9 +8154,6 @@ namespace ult::glass {
     }
 
     void ensureRunning() {
-    #ifdef __SWITCH2__
-        return; // frosted glass reads other processes with syscalls a Switch 2 plugin lacks
-    #endif
         if (s_running.load(std::memory_order_acquire) || s_failed.load(std::memory_order_acquire)) return;
         s_heldKind.store(0, std::memory_order_release);
         s_unavailable.store(false, std::memory_order_release);   // (a stopped worker's reason is stale)
@@ -7698,6 +8174,23 @@ namespace ult::glass {
         }
 
         s_quit.store(false, std::memory_order_release);
+
+    #ifdef __SWITCH2__
+        // A few ms of work per picture: normal priority, off the game's cores
+        s_needExclude.store(false, std::memory_order_release);
+        if (R_FAILED(pluginThreadCreate(&s_thread, ounceWorkerMain, nullptr, nullptr, 0x4000, 0x2C))) {
+            s_failed.store(true, std::memory_order_release);
+            return;
+        }
+        pluginThreadFloat(s_thread.handle, PLUGIN_SYSTEM_CORES);
+        s_running.store(true, std::memory_order_release);
+        if (R_FAILED(threadStart(&s_thread))) {
+            threadClose(&s_thread);
+            s_running.store(false, std::memory_order_release);
+            s_failed.store(true, std::memory_order_release);
+        }
+        return;
+    #endif
 
         // Lowest priority (0x3F), preferring core 2 but allowed on all four, so it only runs
         // when nothing else wants a core. (Pinned to cores 0-2 a busy game like TotK keeps them
@@ -7779,6 +8272,12 @@ namespace ult::glass {
             s_hasStale = false;
         }
 
+    #ifdef __SWITCH2__
+        // The last frame stays up until the glass has its first one (see the overlay loop), a
+        // wallpaper under it or not. (A stopped worker's "nothing to show" would end that at once.)
+        if (!s_running.load(std::memory_order_acquire)) s_unavailable.store(false, std::memory_order_release);
+        glassStartPauseUntilNs.store(ult::nowNs() + 1'000'000'000ULL, std::memory_order_release);
+    #endif
         s_refresh.store(true, std::memory_order_release);
         if (s_wakeInit) ueventSignal(&s_wake);
     }
@@ -7856,7 +8355,31 @@ namespace ult::glass {
                s_curTick >= sinceTick && s_curX == x;
     }
 
+#ifdef __SWITCH2__
+    bool newerThan(u32 seenGen) {
+        std::lock_guard<std::mutex> lk(s_mtx);
+        return s_mem && s_gen && s_gen != seenGen && !s_unavailable.load(std::memory_order_acquire);
+    }
+
+    bool cropNow(u32 key, Strip& out) {
+        std::lock_guard<std::mutex> lk(s_mtx);
+        if (!s_mem || !s_gen || !s_smallReady || !smallCovers(key)) return false;
+        cropTo(s_small, key, out);
+        return true;
+    }
+#endif
+
     bool fetch(u32& seenGen, Strip& cur, Strip& prev, bool& hasPrev, u64& curTick, u32& curX) {
+    #ifdef __SWITCH2__
+        {
+            static u64 s_lastNs = 0;                       // (the renderer's thread only)
+            const u64 now = ult::nowNs(), d = now - std::exchange(s_lastNs, now);
+            if (d > 4'000'000ULL && d < 100'000'000ULL) {
+                const u32 avg = s_drawNs.load(std::memory_order_relaxed);
+                s_drawNs.store(avg ? (avg * 15u + static_cast<u32>(d)) / 16u : static_cast<u32>(d), std::memory_order_release);
+            }
+        }
+    #endif
         std::lock_guard<std::mutex> lk(s_mtx);
         if (!s_mem) {   // glass never started in this process
             seenGen = 0;
@@ -7896,6 +8419,10 @@ namespace ult::glass {
             curTick = s_curTick;
             curX = s_curX;
             seenGen = s_gen;
+        #ifdef __SWITCH2__
+            s_readGen.store(s_gen, std::memory_order_release);
+            if (s_wakeInit) ueventSignal(&s_wake);         // (the worker takes the next)
+        #endif
         }
 
         return true;

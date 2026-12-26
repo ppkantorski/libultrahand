@@ -179,6 +179,12 @@ namespace ult::glass {
     // A VIC copy of a new game frame started under maxAgeNs ago and not published yet: its strip is
     // a few ms away (the renderer may wait for it rather than show the last one again)
     bool copyInFlight(u64 nowNs, u64 maxAgeNs);
+#ifdef __SWITCH2__
+    // Switch 2: called by the render loop for each frame that would draw glass. true: this showing's
+    // first picture isn't there yet, the frame stays transparent (0.3 s at most from its start).
+    bool holdForStill(u64 nowNs);
+    bool stillReady();                             // this showing has its first picture
+#endif
     bool unavailable();                            // no glass for now (normal background): nothing to wait for
     // The game in front (or vi at HOME) is held by another debugger, so the glass can't show it
     // (Switch Frame Tap streaming, the cheat engine) and the VIC can't either. The renderer then
@@ -198,6 +204,12 @@ namespace ult::glass {
     bool hasStandIn();                             // a previous showing's frame can stand in until then
     // Copies the latest strips if they changed since `seenGen`; false if none.
     bool fetch(u32& seenGen, Strip& cur, Strip& prev, bool& hasPrev, u64& curTick, u32& curX);
+#ifdef __SWITCH2__
+    // Whether there is a newer strip than seenGen's
+    bool newerThan(u32 seenGen);
+    // A panel being moved: the strip for its new place, out of the last picture (false: not in it)
+    bool cropNow(u32 key, Strip& out);
+#endif
 
 #if USING_LIVE_LOGGING_DIRECTIVE
     namespace live {

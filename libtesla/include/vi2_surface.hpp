@@ -49,6 +49,19 @@ namespace ult {
         void setBlockLinear(bool on) { m_block_linear = on; }
         bool blockLinear() const     { return m_block_linear; }
 
+        // Where the overlay goes (before initialize). Normally screen1, which the system's video
+        // capture reads together with screen0 (the game, HOME). On: screen2, above both, which it
+        // never reads, so a picture of the screen is of what is behind the overlay (the frosted
+        // glass). A name that can't be opened there falls back to screen1, still shown.
+        void setOutsideCaptures(bool on) { m_want_outside = on; }
+        bool wantsOutside() const        { return m_want_outside; }
+        bool outsideCaptures() const     { return m_ready && m_outside; }   // (it really is there)
+
+        // Over to screen2 while shown on screen1, with the picture on screen as it is: nothing
+        // blinks, and the pictures of the screen are without the overlay when it returns (~60 ms).
+        // False: not possible; the surface is to be made again (shutdown, initialize).
+        bool moveOutside();
+
         // The surface's size (before initialize).
         void setResolution(uint32_t w, uint32_t h) { m_w = w; m_h = h; }
 
@@ -64,10 +77,22 @@ namespace ult {
 
         bool isReady() const { return m_ready; }
 
+        // A shutdown the display did not go along with: it still holds the old surface, and its
+        // memory with it, until the console restarts. This process should end, and the next
+        // surface go on screen1. (Only seen with screen2.)
+        bool leftBehind() const { return m_left_behind; }
+
         // Enables/disables the vi2:m2(0x8001) hardware overlay route on demand.
         // Kept OFF at idle so screen0 stays 100% under am's control; turned ON
         // while the overlay (or a notification) is shown.
         void setRouteEnabled(bool enable, bool prefer_home = false);
+
+        // The overlay off the screen: a transparent image, then the route off. Both buffers are left
+        // transparent as well: screen2 keeps the last picture it was given, and while a game loads
+        // a scene the display can be late, or still busy with the buffer the transparent image
+        // goes in. A notification then stayed on the screen until an overlay was opened and closed.
+        // quick: the route goes off at once, with no wait for the display (up to 0.1 s).
+        void clearAndHide(bool quick = false);
 
         // Until the display is done with the buffers after the route went off (it follows at its
         // next refresh, not in the call). Before they are freed for good.
@@ -87,6 +112,10 @@ namespace ult {
         // Whether the buffer the next beginFrame returns is free: VI2 has reclaimed its
         // slot, so the display no longer reads it. 1 free, 0 still in use, -1 unknown.
         int nextBufferFree();
+
+        // The display's refresh rate as VI2 reports it: its mode's, 60 or 120 (with VRR on, the
+        // rate moves below that one). 0: not known.
+        u32 refreshHz();
         u64 lastSlots() const    { return m_last_slots; }      // (for the log)
         u32 presentCount() const { return m_present_count; }
 
@@ -146,9 +175,39 @@ namespace ult {
         void* m_log_user = nullptr;
         bool  m_ready    = false;
         bool  m_block_linear = false;   // see setBlockLinear()
+        bool  m_want_outside = false;   // see setOutsideCaptures()
+        bool  m_outside      = false;   // the display opened is one of screen2's
+        bool  m_left_behind  = false;   // see leftBehind()
+        bool  m_presented    = false;   // a frame was presented since initialize
+        bool  m_was_shown    = false;   // the route was on since initialize
+        bool  m_prefer_home  = false;   // as refreshScreen0 was last told
+        bool  m_stand_in     = false;   // see takeOver(): its memory is another surface's
+        bool  m_always_mapped = false;  // the buffers stay mapped after closing on screen1 too: it means nothing
+        u64   m_client_id    = 0;       // the name the screens are routed by (see initialize)
         uint32_t m_w          = kWidth;            // landscape image size
         uint32_t m_h          = kHeight;
         uint32_t m_buf_bytes  = 0;                 // per buffer (set by initialize)
+
+        void closeOutside();             // (screen2's part of shutdown)
+
+        // On screen2, screen1 is ours as well but nothing of ours is there, and a screen keeps the
+        // last picture it was given: a game's startup banner stayed on it, over the game, while the
+        // overlay was shown. So a transparent image goes there, on a layer of its own.
+        void openCover();
+        void registerCover();            // (its image)
+        void presentCover();
+        bool coverSlotFree();
+        static constexpr u32 kCoverW = 64, kCoverH = 16, kCoverBytes = 0x1000;   // (after the buffers)
+        u64  m_cover_name  = 0;          // its display ("overlay"), 0: none
+        u64  m_cover_token = 0;          // its layer
+        u8   m_cover_slot  = 0;
+        bool m_cover_image = false;
+        bool m_cover_shown = false;
+        bool memoryInUse(size_t skipFrom = 0, size_t skipTo = 0) const;   // a device still maps the buffers (but for that part)
+        bool nameTaken() const;          // the display still has a surface of our name
+        bool stillHeld(u32 looks, size_t skipFrom = 0, size_t skipTo = 0);
+        void checkClosed(bool wasOutside);   // (after everything is closed)
+        void takeOver(size_t& from, size_t& to);
 
         // Rows padded to a 256-byte pitch, as display engines expect.
         static uint32_t alignPitch(uint32_t bytes) { return (bytes + 0xFFu) & ~0xFFu; }
