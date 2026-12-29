@@ -280,8 +280,6 @@ namespace ult::module {
                             readBool(word, length, read.requiresReboot);
                         else if (sameText(key, keyLength, "load_priority"))
                             readInteger(word, length, read.loadPriority);
-                        else if (sameText(key, keyLength, "attach"))
-                            readBool(word, length, read.attach);
                     }
                     if (take(c, '}')) break;
                     if (!take(c, ',')) return false;
@@ -291,12 +289,6 @@ namespace ult::module {
             if (c.at != c.end) return false;
             out = read;
             return true;
-        }
-
-        // A module for games: nothing for HEN to start or stop
-        bool attaches(const std::string& name) {
-            Settings read;
-            return parseToolbox(readToolboxText(name), read) && read.attach;
         }
 
         // The user's "don't start at boot": flags/manual.flag in the plugin's folder (kaiHEN
@@ -362,7 +354,6 @@ namespace ult::module {
                 log("module: " + text + " is Ultrahand's own process, not stopped");
                 return false;
             }
-            if (attaches(text)) return !restart && setAutoStart(text, false);
             if (refusedAsStatic(text)) return false;
             Hen hen;
             if (!hen.ok()) return false;
@@ -471,7 +462,6 @@ namespace ult::module {
     bool isActive(const std::string& text) {
         HenPluginName name;
         if (!makeName(text, name)) return false;
-        if (attaches(text)) return autoStarts(text);
         Hen hen;
         if (!hen.ok()) return false;
         HenPluginProcess process = {};
@@ -485,7 +475,6 @@ namespace ult::module {
         for (size_t i = 0; i < texts.size(); ++i) {
             HenPluginName name;
             if (!makeName(texts[i], name)) continue;
-            if (attaches(texts[i])) { out[i] = autoStarts(texts[i]); continue; }
             if (!hen.ok()) continue;
             HenPluginProcess process = {};
             if (R_FAILED(henGetPluginProcess(hen.get(), &name, &process))) continue;
@@ -497,7 +486,6 @@ namespace ult::module {
     bool start(const std::string& text) {
         HenPluginName name;
         if (!makeName(text, name)) return false;
-        if (attaches(text)) return setAutoStart(text, true);
         if (refusedAsStatic(text)) return false;
         Hen hen;
         if (!hen.ok()) return false;
@@ -671,6 +659,48 @@ namespace ult::module {
         rc = serviceDispatch(&plugin, command);
         serviceClose(&plugin);
         return rc;
+    }
+
+    namespace {
+        // Lite Salt's service (the caller closes it) and the game a loader runs in application; 0:
+        // none, and nothing is open. (Its lite_salt_service.h; loadedGame since version 2.)
+        u64 openLiteSalt(u64 application, Service& plugin) {
+            HenPluginName name;
+            if (!application || !makeName("lite-salt", name)) return 0;
+            Hen hen;
+            if (!hen.ok() || R_FAILED(henOpenPlugin(hen.get(), &name, &plugin))) return 0;   // (not running)
+            struct {
+                u32 version, result;
+                u64 runningGame, loadedGame;
+            } status = {};
+            if (R_SUCCEEDED(serviceDispatchOut(&plugin, 0, status)) &&   // GetStatus
+                status.version >= 2 && status.runningGame == application && status.loadedGame)
+                return status.loadedGame;
+            serviceClose(&plugin);
+            return 0;
+        }
+    }
+
+    u64 loadedGame(u64 application) {
+        Service plugin = {};
+        const u64 game = openLiteSalt(application, plugin);
+        if (game) serviceClose(&plugin);
+        return game;
+    }
+
+    bool loadedBuildId(u64 application, u8 (&id)[32]) {
+        std::memset(id, 0, sizeof(id));
+        Service plugin = {};
+        const u64 game = openLiteSalt(application, plugin);
+        if (!game) return false;
+        struct {
+            u64 game;
+            u8  id[32];
+        } build = {};
+        if (R_SUCCEEDED(serviceDispatchOut(&plugin, 2, build)) && build.game == game)   // GetLoadedBuildId
+            std::memcpy(id, build.id, sizeof(id));
+        serviceClose(&plugin);
+        return true;
     }
 }
 

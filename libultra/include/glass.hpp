@@ -23,6 +23,7 @@
 #pragma once
 
 #include <switch.h>
+#include <algorithm>
 #include <atomic>
 
 namespace ult::glass {
@@ -32,14 +33,25 @@ namespace ult::glass {
     Result request(Service* srv, u32 cmd, const void* in, u32 inSize, void* out = nullptr, u32 outSize = 0,
                    void* buf = nullptr, size_t bufSize = 0, Handle* outHandle = nullptr);
 
-    // Geometry: the overlay framebuffer is 448x720; at 1/8 scale that's 56x90.
-    inline constexpr u32 kScale   = 8;
-    inline constexpr u32 kStripW  = 448 / kScale;      // 56
-    inline constexpr u32 kStripH  = 720 / kScale;      // 90
+    // Geometry: the glass works on the screen as cells. Switch 1: 160x90, each 8x8 px of 1280x720.
+    // Switch 2: 240x135, each 8x8 px of its 1920x1080 (5 1/3 of 1280x720), out of a 960x540 picture.
+#ifdef __SWITCH2__
+    inline constexpr u32 kGridW   = 240, kGridH = 135;
+#else
+    inline constexpr u32 kGridW   = 160, kGridH = 90;
+#endif
+    inline constexpr u32 kScale   = 8;                      // (Switch 1's reads of the game's frame: px across a cell)
+    // The overlay framebuffer is 448x720: 56x90 cells (84x135)
+    inline constexpr u32 kStripW  = 448 * kGridW / 1280;
+    inline constexpr u32 kStripH  = kGridH;
+    inline constexpr float kCellPx = 1280.0f / kGridW;       // screen px (1280x720) across a cell
+    // Screen px (1280x720) <-> cells. A cell's px is the first one that is in it.
+    inline constexpr u32 cellOf(u32 px)   { return px * kGridW / 1280u; }
+    inline constexpr u32 cellAt(u32 cell) { return (cell * 1280u + kGridW - 1u) / kGridW; }
     inline constexpr u32 kStripCells = kStripW * kStripH;
 
 // Panel glass (Renderer::drawGlassPanel): Status Monitor's, or an overlay that asks for it with
-// USING_GLASS_PANEL_DIRECTIVE (and GLASS_PANEL_MAX_W / _H, its largest panel in cells, when
+// USING_GLASS_PANEL_DIRECTIVE (and GLASS_PANEL_MAX_W / _H, its largest panel in 8x8 px, when
 // that is more than the menus' column). Nothing of it is built otherwise.
 #if IS_STATUS_MONITOR_DIRECTIVE || USING_GLASS_PANEL_DIRECTIVE
     #define ULT_GLASS_REGIONS 1
@@ -59,43 +71,53 @@ namespace ult::glass {
     // region, see regionKey). Status Monitor's Full mode draws the menus' column, so its panels
     // (Mini, Micro, FPS Counter / Graph, Resolutions) get the menus' strip size too.
   #if defined(GLASS_PANEL_MAX_W) && defined(GLASS_PANEL_MAX_H)
-    inline constexpr u32 kPanelMaxW = GLASS_PANEL_MAX_W, kPanelMaxH = GLASS_PANEL_MAX_H;
+    inline constexpr u32 kPanelMaxW = (GLASS_PANEL_MAX_W * kGridW + 159) / 160;
+    inline constexpr u32 kPanelMaxH = (GLASS_PANEL_MAX_H * kGridH + 89) / 90;
   #else
     inline constexpr u32 kPanelMaxW = 0, kPanelMaxH = 0;
   #endif
     inline constexpr u32 kRegionCells = kPanelMaxW * kPanelMaxH > kStripCells ? kPanelMaxW * kPanelMaxH : kStripCells;
-    // A strip holds the largest of them, rounded up to 8 cells (the colour mix works in 8s)
-    inline constexpr u32 kStripCap = (kRegionCells + 7) & ~7u;
+    // A strip holds the largest of them
+    inline constexpr u32 kStripCap = (kRegionCells + 7) & ~7u;   // (rounded up: the colour mix works in 8s)
 #else
-    inline constexpr u32 kStripCap = kStripCells;
+    inline constexpr u32 kStripCap = (kStripCells + 7) & ~7u;
 #endif
-    // One blurred strip (the area behind the frame at 1/8 scale), RGB888, row-major.
+    // One blurred strip (the area behind the frame, in cells), RGB888, row-major.
     struct Strip { u8 rgb[kStripCap * 3]; };
 
 #if ULT_GLASS_REGIONS
     // ── Regions (Status Monitor) ─────────────────────────────────────────────────
-    // The area of the screen a strip covers: x, y in 1280x720 screen pixels, w, h in cells
-    // (8x8 screen px). A menu's strip is the 448x720 column at the layer (s_stripX = its x);
-    // a monitoring mode's panel is a region, keyed with bit 31 set: cell x (0..160), cell y
-    // (0..90), width (1..160) and height (1..90) in cells, width x height <= kRegionCells.
+    // The area of the screen a strip covers: x, y in 1280x720 screen pixels, w, h in cells. A
+    // menu's strip is the 448x720 column at the layer (s_stripX = its x); a monitoring mode's
+    // panel is a region, keyed with bit 31 set: its cell x and y, width and height in cells,
+    // width x height <= kRegionCells.
     struct Geo { u32 x, y, w, h; };
     // A region is blurred with kRegionMargin cells of the screen around it on all four sides;
-    // it and its margins must fit kRegionWorkCells: the menus' column work size (76x90; a
+    // it and its margins must fit kRegionWorkCells: the menus' column work size (76x90, Switch 2: 114x135; a
     // full-width bar, as Micro's: up to 18 cells = 144 px tall), or the largest panel's.
-    inline constexpr u32 kRegionMargin    = 10;
+    inline constexpr u32 kRegionMargin    = kGridW / 16;
     inline constexpr u32 kColumnWorkCells = (kStripW + 2 * kRegionMargin) * kStripH;
     inline constexpr u32 kPanelWorkCells  = kPanelMaxW ? (kPanelMaxW + 2 * kRegionMargin) * (kPanelMaxH + 2 * kRegionMargin) : 0;
     inline constexpr u32 kRegionWorkCells = kPanelWorkCells > kColumnWorkCells ? kPanelWorkCells : kColumnWorkCells;
     inline constexpr bool regionFits(u32 cw, u32 ch) {
-        return cw >= 1 && ch >= 1 && cw <= 160 && ch <= 90 && cw * ch <= kRegionCells &&
+        return cw >= 1 && ch >= 1 && cw <= kGridW && ch <= kGridH && cw * ch <= kRegionCells &&
                (cw + 2 * kRegionMargin) * (ch + 2 * kRegionMargin) <= kRegionWorkCells;
     }
     inline constexpr u32 regionKey(u32 cx, u32 cy, u32 cw, u32 ch) {
+    #ifdef __SWITCH2__
+        return (1u << 31) | ((((ch - 1) * kGridH + cy) * kGridW + (cw - 1)) * kGridW + cx);   // (below 2^31)
+    #else
         return (1u << 31) | cx | (cy << 8) | (cw << 15) | (ch << 23);
+    #endif
     }
     inline constexpr bool isRegion(u32 key) { return (key >> 31) != 0; }
     inline constexpr Geo geoOf(u32 key) {
+    #ifdef __SWITCH2__
+        const u32 k = key & 0x7FFFFFFFu, yh = k / (kGridW * kGridW);
+        return isRegion(key) ? Geo{ cellAt(k % kGridW), cellAt(yh % kGridH), k / kGridW % kGridW + 1, yh / kGridH + 1 }
+    #else
         return isRegion(key) ? Geo{ (key & 255u) * kScale, ((key >> 8) & 127u) * kScale, (key >> 15) & 255u, (key >> 23) & 127u }
+    #endif
                              : Geo{ key, 0, kStripW, kStripH };
     }
     // Set by the panel draw (Renderer::drawGlassPanel) on every frame it draws glass: the
@@ -123,9 +145,6 @@ namespace ult::glass {
     extern std::atomic<bool> s_curLive;           // newest frame was read live (game, or the HOME menu via vi)
     extern std::atomic<bool> s_drewLastSession;   // previous showing drew glass (open-hold)
     extern std::atomic<bool> s_gameInFront;       // a game is in front this showing (else HOME / applet)
-    // No game running, or it is out of focus (HOME / an applet in front): pm:dmnt + the
-    // play-event log, as the worker checks. A few IPC calls; false while the worker runs.
-    bool gameOutOfFocus();
     // What is in front: the AppletId of the newest "in focus" applet event of the play-event log
     // (AppletId_application, AppletId_SystemAppletMenu for HOME, or a library applet), -1 unknown.
     int frontApplet();

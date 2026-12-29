@@ -13,15 +13,16 @@
 #ifdef __SWITCH2__
 
 #include <switch.h>
+#include <glass.hpp>
 
 namespace ult {
     class OunceCapture {
       public:
-        static constexpr u32 kW = 160, kH = 90;       // cells
+        static constexpr u32 kW = glass::kGridW, kH = glass::kGridH;   // cells
 
         ~OunceCapture() { close(); }
 
-        // The session and its picture memory (~415 KB, 640x360, and 1 MB lent) until close()
+        // The session and its picture memory (~830 KB, 960x540, and 1 MB lent) until close()
         bool open();
         bool isOpen() const { return m_stream; }
         bool take();            // the next picture (waits for it, 0.3 s at most)

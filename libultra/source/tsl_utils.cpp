@@ -22,6 +22,7 @@
 #include <glass.hpp>
 #include <animated.hpp>
 #include <image_fx.hpp>
+#include "module_funcs.hpp"
 #if IS_LAUNCHER_DIRECTIVE
 #include <zlib.h>   // PNG wallpapers (convertPngToRgba)
 #endif
@@ -633,7 +634,24 @@ namespace ult {
 
     std::string getBuildIdAsString() {
         u64 pid = 0;
-        if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || R_FAILED(ldrDmntInitialize()))
+        if (R_FAILED(pmdmntGetApplicationProcessId(&pid)))
+            return NULL_STR;
+
+        u64 buildid;
+        char buildIdStr[17];
+    #if defined(__SWITCH2__)
+        // A homebrew loader's game: Lite Salt knows it (the process's modules are the loader's)
+        u64 tid = 0;
+        u8 id[32];
+        if (R_SUCCEEDED(pmdmntGetProgramId(&tid, pid)) && module::loadedBuildId(tid, id)) {
+            std::memcpy(&buildid, id, sizeof(u64));
+            if (!buildid) return NULL_STR;
+            snprintf(buildIdStr, sizeof(buildIdStr), "%016lX", __builtin_bswap64(buildid));
+            return std::string(buildIdStr);
+        }
+    #endif
+
+        if (R_FAILED(ldrDmntInitialize()))
             return NULL_STR;
         
         LoaderModuleInfo moduleInfos[2];
@@ -644,10 +662,8 @@ namespace ult {
         if (R_FAILED(rc) || count == 0)
             return NULL_STR;
         
-        u64 buildid;
         std::memcpy(&buildid, moduleInfos[1].build_id, sizeof(u64));
         
-        char buildIdStr[17];
         snprintf(buildIdStr, sizeof(buildIdStr), "%016lX", __builtin_bswap64(buildid));
         return std::string(buildIdStr);
     }
@@ -662,6 +678,20 @@ namespace ult {
         char tidStr[17];
         snprintf(tidStr, sizeof(tidStr), "%016lX", tid);
         return std::string(tidStr);
+    }
+
+    std::string getGameTitleIdAsString() {
+        std::string titleId = getTitleIdAsString();
+    #if defined(__SWITCH2__)
+        if (titleId != NULL_STR) {
+            if (const u64 game = module::loadedGame(std::strtoull(titleId.c_str(), nullptr, 16))) {
+                char tidStr[17];
+                snprintf(tidStr, sizeof(tidStr), "%016lX", game);
+                titleId = tidStr;
+            }
+        }
+    #endif
+        return titleId;
     }
 
     
@@ -724,7 +754,7 @@ namespace ult {
     bool useSwitch2Style = true;
     bool useFrostedGlass = false;
     std::atomic<bool> glassFallback{false};
-    u8 glassDarkness = 5;
+    u8 glassDarkness = kGlassDarknessDefault;
     u8 glassBlurRadius = 1;
     u8 glassRed = 0xFF, glassGreen = 0xFF, glassBlue = 0xFF;  // 0xFF: follow the theme
 #if USING_LIVE_LOGGING_DIRECTIVE
@@ -1632,7 +1662,6 @@ namespace ult {
 
     // ---- wallpaper adjustments: where they are applied (image_fx.hpp) ----
     std::atomic<bool> wallpaperAdjustLive{false};
-    std::atomic<bool> wallpaperAdjustSpread{false};
     s8 wallpaperBaked[WA_COUNT] = {};
     WallAdj wallpaperBakedAdj{};
 
@@ -1735,7 +1764,6 @@ namespace ult {
 
     void beginWallpaperAdjustEdit() {
         if (wallpaperAdjustLive.load(std::memory_order_acquire)) return;
-        wallpaperAdjustSpread.store(fullColorWallpaper && glass::gameOutOfFocus(), std::memory_order_release);   // (4-bit: drawWallpaper is spread already)
         withWallpaperLocked("live preview on", [] {
             wallpaperAdjustLive.store(true, std::memory_order_release);
             syncLocked(false);                            // target is now "none"

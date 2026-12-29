@@ -50,10 +50,6 @@ namespace ult::module {
     // its folder at boot) and /kaihen/plugins/.offload/<name>.nso (auto start off). Anything
     // that changes a plugin moves its file into the folder first (moveIntoFolder).
 
-    // A plugin with "attach": true in toolbox.json is a module that kaiHEN adds to games as they start, not a
-    // program. It is active when it has no flags/manual.flag: start and stop remove and make that
-    // file, which the next game to start goes by. It can't be restarted.
-
     // The plugin's file is on the SD card (its folder, or an older layout), running or not
     bool exists(const std::string& name);
 
@@ -69,7 +65,6 @@ namespace ult::module {
     struct Settings {
         bool autoStart      = true;
         bool requiresReboot = false;
-        bool attach         = false;   // a module for games, not a program
         s32  loadPriority   = 50;   // lower starts first; ties in name order, case ignored
     };
     Settings settings(const std::string& name);
@@ -121,6 +116,13 @@ namespace ult::module {
     // "<lineName> v<version>" line in that data (lineName: the plugin's name when empty;
     // nx-ovlloader's is "nx-ovlloader"). As written ("v2.0.4" stays so); "" when there is none.
     std::string version(const std::string& name, const std::string& lineName = "");
+
+    // The title ID of the game a homebrew loader (nx2-flow, N Launcher) runs inside application, as
+    // Lite Salt knows it; 0 when there is none, or Lite Salt doesn't run: application is the game.
+    u64 loadedGame(u64 application);
+
+    // The same game's build ID (all zero while Lite Salt doesn't know it). False: no such game.
+    bool loadedBuildId(u64 application, u8 (&id)[32]);
 }
 
 #endif

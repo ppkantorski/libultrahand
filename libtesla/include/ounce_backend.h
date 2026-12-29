@@ -109,15 +109,16 @@ typedef struct {
     const uint8_t* cut_bot;
     uint64_t       changed_from;
     uint16_t       changed_x0, changed_x1, changed_y0, changed_y1;
+    uint8_t        planar;   // each row R, G, B (w bytes each), not interleaved: at the frame's size only
 } UltrahandBackendWallRegion;
 void uhBackendFrameWallpaper(const uint8_t* rgb, uint16_t w, uint16_t h, uint8_t op8, uint8_t bgA8, uint64_t key,
                              const UltrahandBackendWallRegion* region);
 
-// For the frosted glass (glass.cpp): which cells of the screen (160x90, 12x12 pixels each) our
+// For the frosted glass (glass.cpp): which cells of the screen (240x135, 8x8 pixels each) our
 // frame is over now, as last presented: 1 where it is. And since when (armGetSystemTick in ms);
 // a present is on screen up to three refreshes later.
-#define UH_CELL_COLS 160u
-#define UH_CELL_ROWS 90u
+#define UH_CELL_COLS 240u
+#define UH_CELL_ROWS 135u
 void uhBackendCoveredCells(uint8_t* covered, uint32_t* sinceMs);
 
 // The overlay is to be kept out of the system's pictures of the screen (frosted glass on): it
@@ -136,6 +137,15 @@ uint32_t uhBackendDisplayHz(void);
 bool uhBackendOwnCells(bool on, uint8_t* luma);
 // The glass has a new picture: the overlay's next frame is drawn with it (vi2_backend.cpp, lateWait)
 void uhBackendGlassPicture(void);
+// The screen's refresh as the glass's pictures show it, in ns (the median time between them,
+// each taken at the next composition; VRR: the game's pace). The backend times its frames by it.
+void uhBackendRefreshSeen(uint32_t ns);
+// ... and whether that pace is steady (the game's frames evenly spaced): on a 120 Hz screen (VRR)
+// the late wait is used only then
+void uhBackendPaceSteady(bool steady);
+// Tesla starts a frame (Renderer::startFrame, after its frame limiter): the drawing time the
+// backend times its frames by is counted from here
+void uhBackendFrameStarted(void);
 
 // The wallpaper memory is about to be freed or reused: no frame reads it from now on (a copy
 // in progress is waited for). What is on screen stays until the next frame is handed over.

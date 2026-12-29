@@ -297,12 +297,6 @@ namespace ult {
     // True while the sliders are in use: the buffer is plain and the renderer adjusts it.
     extern std::atomic<bool> wallpaperAdjustLive;
 
-    // The live preview may spread its frames over the render threads when no game was in
-    // focus as it started (glass::gameOutOfFocus) and HOME hasn't been pressed since. Same
-    // rule as the frosted glass composition: with a game in front the frame stays on one
-    // thread.
-    extern std::atomic<bool> wallpaperAdjustSpread;
-
     // The adjustments baked into wallpaperData, as values and set up (wallpaperMutex). The
     // animated wallpaper decoder applies wallpaperBakedAdj to what it decodes.
     extern s8 wallpaperBaked[WA_COUNT];

@@ -2332,6 +2332,117 @@ namespace tsl {
 
         static std::pair<int, int> getUnderscanPixels();
 
+    #if USING_LIVE_LOGGING_DIRECTIVE
+        // Live log: ticks the helper threads ran on each core (frame log, per frame)
+        inline std::atomic<u64> s_helperCoreTicks[PLUGIN_CORE_COUNT] = {};
+    #endif
+
+        // Shared drawing of a full-colour frame: the calling thread draws too, and three helpers (kept
+        // asleep between frames, priority 0x3B, any core) take pieces beside it. A helper that gets no
+        // time from the game takes none and isn't waited for: only those that joined while the job was
+        // open are. Measured on Switch 1 against the calling thread alone / four threads it only waits
+        // for: glass over a game 5.2 / 4.4 / 3.7 ms, slowest 5% 7.9 / 8.3 / 7.4 ms.
+        struct DrawHelpers {
+            using Job = void (*)(const void* ctx, u32 piece, u32 who);
+            struct Arg { DrawHelpers* h; u32 i; };
+            static constexpr u32 kCount = 3, kShut = 1u << 31;
+            static constexpr size_t kStack = 0x2000;   // (see Renderer::kHelperStackSize)
+
+            Thread threads[kCount];
+            UEvent go[kCount];
+            Arg args[kCount];
+            u8* stacks = nullptr;
+            u32 up = 0;                                // helpers running
+            bool tried = false;
+            std::atomic<bool> quit{false};
+            std::atomic<u32> in{kShut};                // how many are in the job; kShut: not open (any more)
+            std::atomic<u32> next{0};                  // the next piece
+            Semaphore out;                             // the last one in left after it was shut
+            Job job = nullptr;
+            const void* ctx = nullptr;
+            u32 pieces = 0;
+
+            void take(u32 who) {
+                for (u32 i; (i = next.fetch_add(1, std::memory_order_relaxed)) < pieces;)
+                    job(ctx, i, who);
+            }
+
+            static void helperMain(void* p) {
+                DrawHelpers& h = *static_cast<Arg*>(p)->h;
+                const u32 i = static_cast<Arg*>(p)->i;
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                u64 ran[PLUGIN_CORE_COUNT] = {};
+            #endif
+                for (;;) {
+                    waitSingle(waiterForUEvent(&h.go[i]), UINT64_MAX);
+                    if (h.quit.load(std::memory_order_acquire)) return;
+                    u32 in = h.in.load(std::memory_order_acquire);
+                    while (!(in & kShut) && !h.in.compare_exchange_weak(in, in + 1u, std::memory_order_acq_rel)) {}
+                    if (in & kShut) continue;          // (too late for it)
+                    h.take(1u + i);
+                #if USING_LIVE_LOGGING_DIRECTIVE
+                    if (ult::glassLog)
+                        for (u64 c = 0; c < PLUGIN_CORE_COUNT; ++c) {
+                            u64 v = 0;
+                            if (R_FAILED(svcGetInfo(&v, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, c))) continue;
+                            s_helperCoreTicks[c].fetch_add(v - ran[c], std::memory_order_relaxed);
+                            ran[c] = v;
+                        }
+                #endif
+                    if (h.in.fetch_sub(1u, std::memory_order_acq_rel) == (kShut | 1u)) semaphoreSignal(&h.out);
+                }
+            }
+
+            // Without them (one core only, no memory, thread limit) the calling thread draws it all
+            void start() {
+                tried = true;
+                const u32 cores = pluginCores();
+                if (!(cores & (cores - 1u))) return;
+                stacks = static_cast<u8*>(aligned_alloc(0x1000, kCount * kStack));
+                if (!stacks) return;
+                semaphoreInit(&out, 0);
+                quit.store(false, std::memory_order_release);
+                for (; up < kCount; ++up) {
+                    args[up] = { this, up };
+                    ueventCreate(&go[up], true);
+                    if (R_FAILED(threadCreate(&threads[up], helperMain, &args[up], stacks + up * kStack, kStack,
+                                              pluginPriority(0x3B), -2))) return;
+                    pluginThreadFloat(threads[up].handle, cores);
+                    if (R_FAILED(threadStart(&threads[up]))) { threadClose(&threads[up]); return; }
+                }
+            }
+
+            // Before the overlay ends (no job is running)
+            void stop() {
+                quit.store(true, std::memory_order_release);
+                for (u32 i = 0; i < up; ++i)
+                    ueventSignal(&go[i]);
+                for (u32 i = 0; i < up; ++i) {
+                    threadWaitForExit(&threads[i]);
+                    threadClose(&threads[i]);
+                }
+                up = 0;
+                free(stacks);
+                stacks = nullptr;
+                tried = false;
+            }
+
+            // fn(piece, who): pieces 0 .. n - 1, who 0 (the calling thread) .. kCount
+            template<typename Fn>
+            void run(u32 n, const Fn& fn) {
+                if (!tried) start();
+                job = [](const void* c, u32 i, u32 who) { (*static_cast<const Fn*>(c))(i, who); };
+                ctx = &fn;
+                pieces = n;
+                next.store(0, std::memory_order_relaxed);
+                in.store(0, std::memory_order_release);
+                for (u32 i = 0; i < up; ++i)
+                    ueventSignal(&go[i]);
+                take(0);
+                if (in.fetch_or(kShut, std::memory_order_acq_rel)) semaphoreWait(&out);
+            }
+        };
+
         /**
          * @brief Manages the Tesla layer and draws raw data to the screen
          */
@@ -2340,7 +2451,7 @@ namespace tsl {
 
             using Glyph = FontManager::Glyph;
 
-            // HiDPI (Switch 2; claude/switch2-hidpi-renderer-plan.md). Layout stays in
+            // HiDPI (Switch 2). Layout stays in
             // cfg::FramebufferWidth x cfg::FramebufferHeight (448x720, "logical" pixels: every
             // element, overlay and Switch 1 lays out in them). The framebuffer itself is
             // s_physW x s_physH: the same, or 1.5x that (672x1080) with HiDPI on, decided once at
@@ -2454,7 +2565,8 @@ namespace tsl {
             static inline bool s_fullColorAnySize = false;
         #endif
             // Full colour options for overlays that draw a game (448x720 layer):
-            //   s_fcSpread       compose on the render threads even with a game in front
+            //   s_fcSpread       large fills on the render threads even with a game in front, and the
+            //                    compose of a few bands shared too
             //   s_fcClipY0/Y1    rows outside the clip are transparent
             //   s_fcCutTop/Bot   N x N corner coverage, 255 keeps the pixel (mirrored on the right)
             //   s_fcWallRowOff   8-bit wallpaper row offset
@@ -2646,9 +2758,14 @@ namespace tsl {
             }
 
             // The frosted glass as the backend takes it: a full-colour picture under the frame, as a
-            // wallpaper is (8-bit RGB, 448x720, upscaled there for a HiDPI frame). In the block the
-            // glass shares with the wallpaper, until ult::glass::release().
+            // wallpaper is (8-bit RGB at the frame's size: 448x720, or 672x1080 with HiDPI, so the
+            // backend has nothing to upscale each frame). In the block the glass shares with the
+            // wallpaper, until ult::glass::release().
             static constexpr size_t kOunceGlassBytes = 448u * 720u * 3u;
+            static constexpr u32    kOunceHiW = 672u, kOunceHiH = 1080u;
+            static constexpr size_t kOunceHiBytes = size_t(kOunceHiW) * kOunceHiH * 3u;
+            static inline bool s_ounceGlassHi = false;     // the glass made at 672x1080 (HiDPI, set once at init)
+            static size_t ounceGlassBytes() { return s_ounceGlassHi ? kOunceHiBytes : kOunceGlassBytes; }
             static inline u8* s_ounceGlass = nullptr;
             // The glass drawn into this frame (0 none, 1 the whole column's, 2 a panel's) and its picture:
             // made again at the end of the frame when a newer one came meanwhile (freshenGlass)
@@ -2718,9 +2835,9 @@ namespace tsl {
                     };
                     const auto tap = [](s32 i, u32 n) { return static_cast<u8>(i < 0 ? 0 : (i >= static_cast<s32>(n) ? n - 1 : i)); };
                     for (u32 i = 0; i < pw; ++i) {
-                        const float u = (ox + (static_cast<float>(cx0) + i + 0.5f) * sx - g.x) / 8.0f - 0.5f;
+                        const float u = (ox + (static_cast<float>(cx0) + i + 0.5f) * sx) / ult::glass::kCellPx - ult::glass::cellOf(g.x) - 0.5f;
                         const s32 iu = static_cast<s32>(__builtin_floorf(u));
-                        for (s32 k = 0; k < 4; ++k) tab[i * 8u + k] = tap(iu - 1 + k, g.w);
+                        tab[i * 8u] = static_cast<u8>(std::clamp<s32>(iu + 1, 0, static_cast<s32>(g.w)));   // (in the padded row)
                         weights(u - iu, tab + i * 8u + 4u);
                     }
                     const auto rows = [&](u32 r0, u32 r1, u16* ring) {
@@ -2729,18 +2846,32 @@ namespace tsl {
                             u16* const dst = ring + (cr & 3u) * 3u * ringVals;
                             if (slotRow[cr & 3u] == static_cast<s32>(cr)) return dst;
                             slotRow[cr & 3u] = static_cast<s32>(cr);
+                            // The row with its end cells twice more on each side: a pixel's 4 cells are
+                            // the 12 bytes from its first, put together by channel
+                            u8 pad[(ult::glass::kGridW + 4u) * 3u + 4u];
                             const u8* const src = mix + cr * g.w * 3u;
+                            std::memcpy(pad + 6, src, g.w * 3u);
+                            for (u32 c = 0; c < 3; ++c) {
+                                pad[c] = pad[3u + c] = src[c];
+                                pad[(g.w + 2u) * 3u + c] = pad[(g.w + 3u) * 3u + c] = src[(g.w - 1u) * 3u + c];
+                            }
+                            static const uint8x16_t byChannel = { 0,3,6,9, 1,4,7,10, 2,5,8,11, 255,255,255,255 };
                             for (u32 i = 0; i < pw; ++i) {
                                 const u8* const e = tab + i * 8u;
-                                for (u32 c = 0; c < 3; ++c)   // (at most 255 x 256)
-                                    dst[c * ringVals + i] = static_cast<u16>(e[4] * src[e[0] * 3u + c] + e[5] * src[e[1] * 3u + c] +
-                                                                             e[6] * src[e[2] * 3u + c] + e[7] * src[e[3] * 3u + c]);
+                                u32 w;
+                                std::memcpy(&w, e + 4, sizeof(w));
+                                const uint8x16_t v = vqtbl1q_u8(vld1q_u8(pad + e[0] * 3u), byChannel), wt = vreinterpretq_u8_u32(vdupq_n_u32(w));
+                                const uint16x8_t rg = vmull_u8(vget_low_u8(v), vget_low_u8(wt)), b = vmull_high_u8(v, wt);
+                                const uint16x8_t sum = vpaddq_u16(vpaddq_u16(rg, b), rg);   // (at most 255 x 256)
+                                vst1q_lane_u16(dst + i, sum, 0);
+                                vst1q_lane_u16(dst + ringVals + i, sum, 1);
+                                vst1q_lane_u16(dst + 2u * ringVals + i, sum, 2);
                             }
                             return dst;
                         };
                         for (u32 j = r0; j < r1; ++j) {
                             const u32 fy = static_cast<u32>(cy0) + j;
-                            const float v = (oy + (static_cast<float>(fy) + 0.5f) * sy - g.y) / 8.0f - 0.5f;
+                            const float v = (oy + (static_cast<float>(fy) + 0.5f) * sy) / ult::glass::kCellPx - ult::glass::cellOf(g.y) - 0.5f;
                             const s32 iv = static_cast<s32>(__builtin_floorf(v));
                             u8 wy[4];
                             weights(v - iv, wy);
@@ -3318,11 +3449,13 @@ namespace tsl {
             // Below this many visible pixels a rect is drawn on the calling thread.
             static constexpr s32 kThreadedMinPx = 448 * 256;
 
-            // With the glass over a game, large fills stay on this thread too: the helper threads
-            // would first have to win time on the game's cores (same rule as the full-colour compose).
+            // Full colour over the glass, large fills: on this thread while a game is in front, where the
+            // render threads would first have to win time on its cores while this one waits for the last
+            // of them, unless the overlay asks for them (s_fcSpread). (The compose: s_drawHelpers.)
             bool fillOnThisThread() const {
                 return this->m_cgOn && !s_fcSpread && ult::glass::s_gameInFront.load(std::memory_order_acquire);
             }
+            static inline DrawHelpers s_drawHelpers;
 
             // Helper threads for the multi-threaded drawing: made for each call and joined before it
             // returns, on 4 stacks reserved once (first use), so a draw allocates nothing. 8 KB each:
@@ -3342,10 +3475,6 @@ namespace tsl {
             // so a failed thread never aborts the draw. One copy for all callers (runParallel adapts
             // their lambdas).
             using HelperJob = void (*)(const void* ctx, u32 part);
-        #if USING_LIVE_LOGGING_DIRECTIVE
-            // Live log: ticks the helper threads ran on each core (frame log, per frame)
-            static inline std::atomic<u64> s_helperCoreTicks[PLUGIN_CORE_COUNT] = {};
-        #endif
             // The core a helper starts on, before it may move to any (Switch 2: one each, so they are
             // spread even where the policy does not let a thread's cores be changed)
             static s32 helperCore(u32 i) {
@@ -6272,11 +6401,13 @@ namespace tsl {
             // Z order, and at 256 levels the glass needs no visible dither. Without glass the same
             // pass is an exact 4444 -> 8888 copy.
             //
-            // Upscale, first half: 56x90 -> 112x180 with a cubic B-spline (C2-smooth, no flat tiles
-            // or creases), only when the glass changes. The second half (in composeFullColor) is a
-            // plain linear 4x, which shows no tiles between points of a smooth curve. Weights are
-            // the B-spline basis at t = 0.75 / 0.25 (the half-cell output centres), in 1/256.
-            static constexpr u32 kG2W = 112u, kG2H = 180u;
+            // Upscale, first half: 56x90 -> 112x180 (Switch 2: 84x135 -> 168x270) with a cubic
+            // B-spline (C2-smooth, no flat tiles or creases), only when the glass changes. The second
+            // half (in composeFullColor) is plain linear, 4x (8/3x), which shows no tiles between
+            // points of a smooth curve. Weights are the B-spline basis at t = 0.75 / 0.25 (the
+            // half-cell output centres), in 1/256.
+            static constexpr u32 kG2W = 2u * ult::glass::kStripW, kG2H = 2u * ult::glass::kStripH;
+            using GlassRow = std::conditional_t<(kG2H > 256u), u16, u8>;    // a row of it (s_iy4)
 
             // The glass drawing's big buffers (~220 KB), allocated the first time glass is drawn
             // and freed with the glass memory (see glassReleaseDraw). Both colour modes upscale
@@ -6288,9 +6419,9 @@ namespace tsl {
                 ult::glass::Strip shown, from;                             // drawGlassBackdrop
                 // (panel glass only: up to here, see s_glassPanelOnly)
                 alignas(16) u8  mix2[kG2W * kG2H * 3];                     // 2x B-spline glass
-                alignas(16) u16 bsTmp[ult::glass::kStripH * kG2W * 3];     // bsplineUp2 pass 1
+                alignas(16) u16 bsTmp[ult::glass::kStripH * kG2W * 3 + 48];     // bsplineUp2 pass 1
                 alignas(16) u16 h8[2][3][448];                             // linear-4x row ring: RGBA4444 pass / full-colour chunk 0
-                u16 (*h8More)[2][3][448] = nullptr;                        // full colour only: rings of row chunks 1-3 (16 KB)
+                u16 (*h8More)[2][3][448] = nullptr;                        // full colour only: rings of DrawHelpers 1-3 (16 KB)
             };
         #if ULT_GLASS_REGIONS
             // Set by an overlay that only draws panel glass, before its first glass frame (UltraGB's
@@ -6346,7 +6477,7 @@ namespace tsl {
                 s_gd = nullptr;
             }
 
-            // Linear 4x of one 112-wide row of the B-spline glass (second half of the upscale) into
+            // Linear 4x (Switch 2: 8/3x) of one row of the B-spline glass (the upscale's second half) into
             // 448 16-bit values per channel. Output px d samples source (4d - 6) / 16, so the source
             // pairs and weights repeat every 8 outputs (wB = 10,14,2,6,10,14,2,6) and
             // v = a*wA + b*wB with wA + wB = 16 (0..4080). k4444 scales for the RGBA4444 pass
@@ -6356,19 +6487,31 @@ namespace tsl {
             // with widening multiplies.
             template <bool k4444>
             __attribute__((optimize("O3"))) static void glassRow4x(const u8* row, u16 (*dst)[448]) {
-                alignas(16) u8 p[3][128];          // p[c][k] = source px clamp(k - 1), c = R,G,B
-                for (u32 i = 0; i < kG2W; i += 16) {
+                constexpr u32 kPad = (kG2W + 31u) & ~15u;
+                alignas(16) u8 p[3][kPad];         // p[c][k] = source px clamp(k - 1), c = R,G,B
+                for (u32 at = 0; at < kG2W; at += 16) {
+                    const u32 i = std::min(at, kG2W - 16u);
                     const uint8x16x3_t v = vld3q_u8(row + i * 3);
                     vst1q_u8(p[0] + 1 + i, v.val[0]); vst1q_u8(p[1] + 1 + i, v.val[1]); vst1q_u8(p[2] + 1 + i, v.val[2]);
                 }
                 for (u32 c = 0; c < 3; ++c) {
                     p[c][0] = p[c][1];
-                    std::memset(p[c] + 1 + kG2W, p[c][kG2W], 128 - 1 - kG2W);
+                    std::memset(p[c] + 1 + kG2W, p[c][kG2W], kPad - 1 - kG2W);
                 }
+            #ifdef __SWITCH2__
+                // Output px d samples source (6d - 5) / 16: 3 source px every 8 of output
+                static const uint8x16_t idxA = { 0,1,1,1,2,2,2,3, 3,4,4,4,5,5,5,6 };
+                static const uint8x16_t idxB = { 1,2,2,2,3,3,3,4, 4,5,5,5,6,6,6,7 };
+                static const uint8x8_t wB = { 11, 1, 7, 13, 3, 9, 15, 5 };
+                static const uint8x8_t wA = { 5, 15, 9, 3, 13, 7, 1, 11 };   // 16 - wB
+                constexpr u32 kSrcStep = 3;
+            #else
                 static const uint8x16_t idxA = { 0,0,1,1,1,1,2,2, 2,2,3,3,3,3,4,4 };
                 static const uint8x16_t idxB = { 1,1,2,2,2,2,3,3, 3,3,4,4,4,4,5,5 };
                 static const uint8x8_t wB = { 10, 14, 2, 6, 10, 14, 2, 6 };
                 static const uint8x8_t wA = { 6, 2, 14, 10, 6, 2, 14, 10 };   // 16 - wB
+                constexpr u32 kSrcStep = 2;
+            #endif
                 auto put = [](u16* d, uint16x8_t v) {
                     if constexpr (k4444) v = vsubq_u16(v, vshrq_n_u16(vmulq_n_u16(v, 15), 8));   // (<= 61200: no overflow)
                     vst1q_u16(d, v);
@@ -6376,7 +6519,7 @@ namespace tsl {
                 for (u32 c = 0; c < 3; ++c) {
                     u16* h = dst[c];
                     for (u32 j = 0; j < 448u / 8u; j += 2) {      // 16 output px per step
-                        const uint8x16_t win = vld1q_u8(p[c] + 2 * j);
+                        const uint8x16_t win = vld1q_u8(p[c] + kSrcStep * j);
                         const uint8x16_t A = vqtbl1q_u8(win, idxA), B = vqtbl1q_u8(win, idxB);
                         put(h + j * 8,     vmlal_u8(vmull_u8(vget_low_u8(A),  wA), vget_low_u8(B),  wB));
                         put(h + j * 8 + 8, vmlal_u8(vmull_u8(vget_high_u8(A), wA), vget_high_u8(B), wB));
@@ -6386,16 +6529,18 @@ namespace tsl {
 
         #ifdef ULTRAHAND_OUNCE_BACKEND
             // Rows [y0, y1) of the glass at 448x720 (s_ounceGlass, 8-bit RGB) from the B-spline image:
-            // linear 4x both ways, with frozen blue noise under one 8-bit step so its slow gradients
+            // linear 8/3x both ways, with frozen blue noise under one 8-bit step so its slow gradients
             // show no bands.
-            [[gnu::noinline]] static void ounceGlassRows(const u8* mix2, const u8* iy4, const u8* wy4, s32 shift, u32 y0, u32 y1) {
-                alignas(16) u16 ring[2][3][448];
+            // One row of it at a time (ring: the two wide rows it is blended from, kept for the next)
+            struct OunceGlass448 {
+                const u8* mix2; const GlassRow* iy4; const u8* wy4; s32 shift;
+                u16 (*ring)[3][448];
                 u32 at = 0, cur = ~0u;                 // ring[at] holds row cur, the other cur + 1
-                const auto make = [&](u32 slot, u32 row) {
+                ALWAYS_INLINE void make(u32 slot, u32 row) {
                     glassRow4x<false>(mix2 + row * kG2W * 3, ring[slot]);
                     if (shift) glassShiftRow(ring[slot], shift);
-                };
-                for (u32 y = y0; y < y1; ++y) {
+                }
+                ALWAYS_INLINE void row(u32 y, u8* out) {
                     const u32 iy = iy4[y];
                     if (iy != cur) {
                         if (cur != ~0u && iy == cur + 1) {
@@ -6408,19 +6553,105 @@ namespace tsl {
                     }
                     const u16 w1 = wy4[y], w0 = static_cast<u16>(16u - w1);
                     const u16* const noise = ult::glass::kBlueNoise64 + (y & 63u) * 64u;
-                    u8* out = s_ounceGlass + static_cast<size_t>(y) * 448u * 3u;
-                    for (u32 x = 0; x < 448u; x += 8, out += 24) {
-                        const uint16x8_t n = vshrq_n_u16(vld1q_u16(noise + (x & 63u)), 4);   // 0..255
-                        uint8x8x3_t px;
+                    for (u32 x = 0; x < 448u; x += 16) {   // (16 px a step: one 48-byte store, or three of 16)
+                        const uint16x8_t n0 = vshrq_n_u16(vld1q_u16(noise + (x & 63u)), 4);   // 0..255
+                        const uint16x8_t n1 = vshrq_n_u16(vld1q_u16(noise + ((x + 8u) & 63u)), 4);
+                        uint8x16x3_t px;
                         for (u32 c = 0; c < 3; ++c) {
                             // (at most 4080 x 16 + 255 = 65535)
-                            const uint16x8_t v = vmlaq_n_u16(vmulq_n_u16(vld1q_u16(ring[at][c] + x), w0),
-                                                             vld1q_u16(ring[at ^ 1u][c] + x), w1);
-                            px.val[c] = vshrn_n_u16(vaddq_u16(v, n), 8);
+                            const u16* const r0 = ring[at][c] + x;
+                            const u16* const r1 = ring[at ^ 1u][c] + x;
+                            const uint16x8_t v0 = vmlaq_n_u16(vmulq_n_u16(vld1q_u16(r0), w0), vld1q_u16(r1), w1);
+                            const uint16x8_t v1 = vmlaq_n_u16(vmulq_n_u16(vld1q_u16(r0 + 8), w0), vld1q_u16(r1 + 8), w1);
+                            px.val[c] = vshrn_high_n_u16(vshrn_n_u16(vaddq_u16(v0, n0), 8), vaddq_u16(v1, n1), 8);
                         }
-                        vst3_u8(out, px);
+                        vst3q_u8(out + x * 3u, px);
                     }
                 }
+            };
+            [[gnu::noinline]] static void ounceGlassRows(const u8* mix2, const GlassRow* iy4, const u8* wy4, s32 shift, u32 y0, u32 y1) {
+                alignas(16) u16 ring[2][3][448];
+                OunceGlass448 g{ mix2, iy4, wy4, shift, ring };
+                for (u32 y = y0; y < y1; ++y)
+                    g.row(y, s_ounceGlass + static_cast<size_t>(y) * 448u * 3u);
+            }
+            // HiDPI: the glass at 672x1080, 4x both ways from the B-spline image at once. Planar (each
+            // row R, G, B 672 bytes each: no interleaving here, none undone in the backend). shift:
+            // in its px. Row Y samples source row (4Y - 6) / 16: the 4 rows from 4k + 2 lie between
+            // source rows k and k + 1, at 2, 6, 10 and 14 / 16, and are made together.
+            // In parts (part of parts), each with its own ring.
+            [[gnu::noinline]] static void ounceGlassHi(const u8* mix2, s32 shift, u32 part, u32 parts) {
+                static_assert(kG2W * 4u == kOunceHiW && kG2H * 4u == kOunceHiH, "4x");
+                static const uint8x16_t idxA = { 0,0,1,1,1,1,2,2, 2,2,3,3,3,3,4,4 };
+                static const uint8x16_t idxB = { 1,1,2,2,2,2,3,3, 3,3,4,4,4,4,5,5 };
+                static const uint8x16_t wB = { 10, 14, 2, 6, 10, 14, 2, 6, 10, 14, 2, 6, 10, 14, 2, 6 };
+                static const uint8x16_t wA = { 6, 2, 14, 10, 6, 2, 14, 10, 6, 2, 14, 10, 6, 2, 14, 10 };   // 16 - wB
+                constexpr u32 kPad = kG2W + 24u;
+                // Source rows k and k + 1, 4x across, x 16 (bsplineUp2 is done with bsTmp; 8 KB is a
+                // lot for the stack)
+                static_assert(sizeof(s_gd->bsTmp) >= sizeof(u16[4][2][3][kOunceHiW]));   // (up to 4 parts)
+                u16 (*const ring)[3][kOunceHiW] = reinterpret_cast<u16 (*)[3][kOunceHiW]>(s_gd->bsTmp) + part * 2u;
+                const auto make = [&](u32 slot, u32 r) {
+                    alignas(16) u8 p[3][kPad];                     // p[c][i] = source px clamp(i - 1)
+                    for (u32 at = 0; at < kG2W; at += 16) {
+                        const u32 i = std::min(at, kG2W - 16u);
+                        const uint8x16x3_t v = vld3q_u8(mix2 + (r * kG2W + i) * 3u);
+                        vst1q_u8(p[0] + 1 + i, v.val[0]); vst1q_u8(p[1] + 1 + i, v.val[1]); vst1q_u8(p[2] + 1 + i, v.val[2]);
+                    }
+                    for (u32 c = 0; c < 3; ++c) {
+                        p[c][0] = p[c][1];
+                        std::memset(p[c] + 1 + kG2W, p[c][kG2W], kPad - 1 - kG2W);
+                        u16* const h = ring[slot][c];
+                        for (u32 x = 0; x < kOunceHiW; x += 16) {
+                            const uint8x16_t win = vld1q_u8(p[c] + x / 4u);
+                            const uint8x16_t A = vqtbl1q_u8(win, idxA), B = vqtbl1q_u8(win, idxB);
+                            vst1q_u16(h + x,      vmlal_u8(vmull_u8(vget_low_u8(A), vget_low_u8(wA)), vget_low_u8(B), vget_low_u8(wB)));
+                            vst1q_u16(h + x + 8u, vmlal_high_u8(vmull_high_u8(A, wA), B, wB));
+                        }
+                        if (shift) {                               // (h[x] = h[x + shift], the edge px repeated)
+                            const u32 n = static_cast<u32>(std::abs(shift));
+                            if (shift > 0) {
+                                std::memmove(h, h + n, (kOunceHiW - n) * sizeof(u16));
+                                std::fill(h + kOunceHiW - n, h + kOunceHiW, h[kOunceHiW - 1u - n]);
+                            } else {
+                                std::memmove(h + n, h, (kOunceHiW - n) * sizeof(u16));
+                                std::fill(h, h + n, h[n]);
+                            }
+                        }
+                    }
+                };
+                // Rows [Y, Y + rows) from the ring, the first at w0 / 16 of the way from row k to
+                // k + 1 and each one step / 16 further, with frozen blue noise under one 8-bit step
+                // (at most 255 x 256 + 255)
+                const auto put = [&](u32 slot, u32 Y, u32 rows, u16 w0, u16 step) {
+                    for (u32 c = 0; c < 3; ++c) {
+                        const u16* const r0 = ring[slot][c]; const u16* const r1 = ring[slot ^ 1u][c];
+                        u8* const out = s_ounceGlass + (static_cast<size_t>(Y) * 3u + c) * kOunceHiW;
+                        for (u32 x = 0; x < kOunceHiW; x += 16) {
+                            const uint16x8_t a0 = vld1q_u16(r0 + x), a1 = vld1q_u16(r0 + x + 8);
+                            const uint16x8_t d0 = vsubq_u16(vld1q_u16(r1 + x), a0), d1 = vsubq_u16(vld1q_u16(r1 + x + 8), a1);
+                            uint16x8_t v0 = vmlaq_n_u16(vshlq_n_u16(a0, 4), d0, w0), v1 = vmlaq_n_u16(vshlq_n_u16(a1, 4), d1, w0);
+                            const uint16x8_t s0 = vmulq_n_u16(d0, step), s1 = vmulq_n_u16(d1, step);
+                            for (u32 j = 0; j < rows; ++j) {
+                                const u16* const noise = ult::glass::kBlueNoise64 + ((Y + j) & 63u) * 64u + (x & 63u);
+                                const uint8x16_t n = vshrn_high_n_u16(vshrn_n_u16(vld1q_u16(noise), 4), vld1q_u16(noise + 8), 4);
+                                vst1q_u8(out + static_cast<size_t>(j) * 3u * kOunceHiW + x,
+                                         vshrn_high_n_u16(vshrn_n_u16(vaddw_u8(v0, vget_low_u8(n)), 8), vaddw_high_u8(v1, n), 8));
+                                v0 = vaddq_u16(v0, s0); v1 = vaddq_u16(v1, s1);
+                            }
+                        }
+                    }
+                };
+                const u32 k0 = (kG2H - 1u) * part / parts, k1 = (kG2H - 1u) * (part + 1u) / parts;
+                make(k0 & 1u, k0);
+                make((k0 & 1u) ^ 1u, k0 + 1);
+                if (!part) put(0, 0, 2, 0, 0);                     // (above the first source row: as it is)
+                for (u32 k = k0; k < k1; ++k) {
+                    const u32 slot = k & 1u;
+                    if (k > k0) make(slot ^ 1u, k + 1);
+                    put(slot, 4u * k + 2u, 4, 2, 4);
+                }
+                if (part + 1u == parts) put((kG2H - 2u) & 1u, kOunceHiH - 2u, 2, 16, 0);   // (below the last)
             }
         #endif
 
@@ -6444,7 +6675,7 @@ namespace tsl {
             // adds; pass 2 blends 4 rows 8 values at a time in 32-bit.)
             // Returns which 16-row bands show glass that changed since the last call. Each row of
             // the upscaled mix is hashed and compared with its previous hash. A still screen gives 0.
-            static u64 glassChangedBands(const u8* mix2, const u8* iy4, bool all) {
+            static u64 glassChangedBands(const u8* mix2, const GlassRow* iy4, bool all) {
                 static u64 s_h[kG2H];
                 static bool s_valid = false;
                 u64 rows[(kG2H + 63) / 64] = {};
@@ -6484,18 +6715,19 @@ namespace tsl {
             __attribute__((optimize("O3"))) static void bsplineUp2(const u8* src, u8* dst) {
                 using ult::glass::kStripW; using ult::glass::kStripH;
                 u16* const tmp = s_gd->bsTmp;                 // only called once s_gd exists
-                static_assert(kStripW == 56 && kStripH == 90, "bsplineUp2 is written for 56x90 strips");
+                static_assert(kStripW % 4 == 0 && kStripW >= 16, "bsplineUp2 goes over a row in steps of 8 (bsTmp has room for half of one more)");
+                constexpr u32 kPad = (kStripW + 31u) & ~15u, kBy16 = kStripW & ~15u;
                 // Pass 1 (horizontal): p[c][k] = s(clamp(k - 2)). Even output 2i takes
                 // s[i-2..i+1] * {1, 81, 156, 18}, odd 2i+1 takes s[i-1..i+2] * {18, 156, 81, 1}.
                 for (u32 y = 0; y < kStripH; ++y) {
                     const u8* row = src + y * kStripW * 3;
-                    alignas(16) u8 p[3][64];
-                    for (u32 i = 0; i < 48; i += 16) {
+                    alignas(16) u8 p[3][kPad];
+                    for (u32 i = 0; i < kBy16; i += 16) {
                         const uint8x16x3_t v = vld3q_u8(row + i * 3);
                         vst1q_u8(p[0] + 2 + i, v.val[0]); vst1q_u8(p[1] + 2 + i, v.val[1]); vst1q_u8(p[2] + 2 + i, v.val[2]);
                     }
-                    for (u32 i = 48; i < kStripW; ++i) for (u32 c = 0; c < 3; ++c) p[c][2 + i] = row[i * 3 + c];
-                    for (u32 c = 0; c < 3; ++c) { p[c][0] = p[c][1] = p[c][2]; std::memset(p[c] + 2 + kStripW, p[c][1 + kStripW], 64 - 2 - kStripW); }
+                    for (u32 i = kBy16; i < kStripW; ++i) for (u32 c = 0; c < 3; ++c) p[c][2 + i] = row[i * 3 + c];
+                    for (u32 c = 0; c < 3; ++c) { p[c][0] = p[c][1] = p[c][2]; std::memset(p[c] + 2 + kStripW, p[c][1 + kStripW], kPad - 2 - kStripW); }
                     u16* t = tmp + y * kG2W * 3;
                     for (u32 i = 0; i < kStripW; i += 8) {
                         uint16x8x3_t lo, hi;
@@ -6712,7 +6944,7 @@ namespace tsl {
                     s_n8Epoch = s_gdEpoch;
                 }
                 const u8* const msrc = this->m_cgMix;
-                const u8* const iyT = this->m_cgIy; const u8* const wyT = this->m_cgWy;
+                const GlassRow* const iyT = this->m_cgIy; const u8* const wyT = this->m_cgWy;
                 // Linear 4x of one 112-wide row (second half of the upscale): glassRow4x.
                 const s32 shift = this->m_cgShift;
                 auto hRow8 = [&](u32 r, u16 (*dst)[kW]) {
@@ -6730,9 +6962,9 @@ namespace tsl {
                 static std::atomic<u32> s_path[3] = {};
             #endif
                 // Rows [yBeg, yEnd) with their own upscale ring (h8): the frame can be composed
-                // in row chunks on the render threads.
-                // Horizontal upscale rings: chunk 0 h8, chunks 1-3 h8More (s_gd exists whenever
-                // glass is composed; no h8More -> no chunks, see below).
+                // in pieces by the DrawHelpers.
+                // Horizontal upscale rings: this thread h8, helpers 1-3 h8More (s_gd exists whenever
+                // glass is composed; no h8More -> no helpers, see below).
                 GlassDraw* const gd = s_gd;
                 auto ringFor = [gd](u32 t) -> u16 (*)[3][kW] {
                     if (!gd) return nullptr;
@@ -6747,7 +6979,7 @@ namespace tsl {
                 const ult::WallAdj waL = wa;
                 const uint16x8_t vMaskL = vMask, v15L = v15, v17L = v17, vGAL = vGA, vZeroL = vZero;
                 const u16* const uiL = ui; u32* const outL = out; const u8* const wsrcL = wsrc;
-                const u8* const iyTL = iyT; const u8* const wyTL = wyT; const u16* const n8L = n8;
+                const GlassRow* const iyTL = iyT; const u8* const wyTL = wyT; const u16* const n8L = n8;
                 auto overL = [v17L](uint16x8_t uc, uint16x8_t gc, uint16x8_t k) -> uint8x8_t {
                     uint16x8_t t = vmulq_u16(gc, k);                 // <= 255*255
                     t = vsraq_n_u16(t, t, 8);                        // t + t/256  (/255 correction)
@@ -6970,15 +7202,8 @@ namespace tsl {
                 }
             #endif
                 };
-                // With no game in front (HOME, applets) cores 0-2 are mostly idle while this thread
-                // shares core 3 with the system, so the compose runs in 4 parts on the render
-                // threads (any core, like the wallpaper): 4.1-4.6 ms instead of 6.5 ms at HOME. In games
-                // it stays on this thread unless s_fcSpread is set.
-                // Wallpaper live preview (colour sliders in use): the same when no game was in focus
-                // as it started (ult::wallpaperAdjustSpread).
-                // Only the bands in 'bands' are composed, in runs of adjacent bands.
-                const bool noGame = s_fcSpread || (glass ? !ult::glass::s_gameInFront.load(std::memory_order_acquire)
-                                                         : (wall && wa.on && ult::wallpaperAdjustSpread.load(std::memory_order_acquire)));
+                // Only the bands in 'bands' are composed, in runs of adjacent bands. Over a wallpaper a
+                // few of them (a highlight over a still one) aren't worth waking the helpers for.
                 // Composes n of the bands, starting at the k-th one, with upscale ring h8
                 auto runBands = [&](u32 k, u32 n, u16 (*h8)[3][kW]) {
                     u64 m = bands;
@@ -6996,9 +7221,9 @@ namespace tsl {
                     }
                 };
                 const u32 nb = static_cast<u32>(__builtin_popcountll(bands));
-                if (noGame && nb > 1u && (!glass || gd->h8More)) {
-                    const u32 per = (nb + 3u) / 4u;
-                    runParallel((nb + per - 1u) / per, [&](u32 t) { runBands(t * per, per, ringFor(t)); });
+                if (nb > (wall && !s_fcSpread ? 7u : 1u) && (glass ? gd->h8More != nullptr : wall || s_fcSpread)) {
+                    const u32 per = (nb + 14u) / 15u;   // up to 15 pieces
+                    s_drawHelpers.run((nb + per - 1u) / per, [&](u32 i, u32 who) { runBands(i * per, per, ringFor(who)); });
                 } else {
                     runBands(0, nb, ringFor(0));
                 }
@@ -7419,7 +7644,7 @@ namespace tsl {
                 }
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 if (!s_ounceGlass) {
-                    s_ounceGlass = static_cast<u8*>(ult::glass::sharedAlloc(ult::glass::PoolUser::Glass, kOunceGlassBytes));
+                    s_ounceGlass = static_cast<u8*>(ult::glass::sharedAlloc(ult::glass::PoolUser::Glass, ounceGlassBytes()));
                     if (!s_ounceGlass) return false;
                 }
             #endif
@@ -7504,9 +7729,9 @@ namespace tsl {
 
                 // The layer may have moved since this glass was captured (dragged, as UltraGB's free
                 // overlay is): shift it by that much so it stays in place on screen. A strip starts at
-                // the 8 px cell its x is in, so the rest of x shifts it too.
+                // the cell its x is in, so the rest of x shifts it too.
                 const u32 shownEdge = (s_moveLayerX >= 0 && s_moveReady) ? s_moveEdge : ult::layerEdge;
-                s32 shift = static_cast<s32>(shownEdge) - static_cast<s32>(s_shownX & ~7u);
+                s32 shift = static_cast<s32>(shownEdge) - static_cast<s32>(cellAt(cellOf(s_shownX)));
             #if USING_LIVE_LOGGING_DIRECTIVE
                 {   // Live log: strips shown at a place other than the one they were made for (first 8 per showing)
                     static u32 s_logSess = ~0u, s_logN = 0;
@@ -7563,7 +7788,8 @@ namespace tsl {
                         else { s_fadeTick = nowT; s_fadeT = t256; s_fadeGen = s_seenGen; }
                     }
                 }
-                for (u32 i = 0; i < kStripW * kStripH * 3; ++i)
+                if (t256 >= 256u) std::memcpy(s_shown.rgb, s_rCur.rgb, kStripW * kStripH * 3);
+                else for (u32 i = 0; i < kStripW * kStripH * 3; ++i)
                     s_shown.rgb[i] = s_fromTint ? s_rCur.rgb[i]
                                                 : static_cast<u8>((s_from.rgb[i] * (256u - t256) + s_rCur.rgb[i] * t256) >> 8);
                 s_haveShown = true;
@@ -7629,7 +7855,7 @@ namespace tsl {
                 // below stays within 16 bits: v * (256-k) + tint * k <= 255 * 256,
                 // dComp * Lm <= 252 * 255, m * sc <= 255 * 256, t * aScale <= 255 * 256.)
                 static_assert(kSat256 == 384, "the NEON colour mix assumes 1.5x saturation");
-                static_assert((kStripW * kStripH) % 8 == 0, "colour mix works in groups of 8 px");
+                static_assert(kStripCap % 8 == 0 && kStripCap >= kStripW * kStripH, "colour mix works in groups of 8 px");
                 if (dirty) {
                     const uint16x8_t vInvK = vdupq_n_u16(static_cast<u16>(256 - k256));
                     const uint16x8_t vT[3] = { vdupq_n_u16(static_cast<u16>(tint[0] * k256)),
@@ -7662,16 +7888,17 @@ namespace tsl {
 
                 // Upscale, both colour modes: 56x90 -> 112x180 cubic B-spline (C2-smooth: no
                 // 8x8 tiles), only when the glass changed, then linear 4x per pixel row
-                // (glassRow4x across, these tables down: source row (4y - 6)/16 in 1/16 px).
+                // (glassRow4x across, these tables down: source row (4y - 6)/16 in 1/16 px; Switch 2:
+                // 84x135 -> 168x270, then 8/3x, source row (6y - 5)/16).
                 static constexpr u32 kW = 448u, kH = 720u;
-                static u8 s_iy4[kH], s_wy4[kH];
+                static GlassRow s_iy4[kH]; static u8 s_wy4[kH];
                 static bool s_t4Ready = false; static u32 s_mix2Epoch = 0;   // s_gd->mix2 built for
                 if (__builtin_expect(!s_t4Ready, 0)) {
                     for (u32 y = 0; y < kH; ++y) {
-                        s32 p = 4 * (s32)y - 6; if (p < 0) p = 0;
+                        s32 p = kG2H == 180u ? 4 * (s32)y - 6 : 6 * (s32)y - 5; if (p < 0) p = 0;
                         s32 i = p >> 4, w = p & 15;
                         if (i >= (s32)kG2H - 1) { i = (s32)kG2H - 2; w = 16; }
-                        s_iy4[y] = static_cast<u8>(i); s_wy4[y] = static_cast<u8>(w);
+                        s_iy4[y] = static_cast<GlassRow>(i); s_wy4[y] = static_cast<u8>(w);
                     }
                     s_t4Ready = true;
                 }
@@ -7688,20 +7915,34 @@ namespace tsl {
                     // Switch 2: the picture, made only when it changed, is handed to the backend with
                     // this frame's fade, and the frame is cleared over it (as drawWallpaper does).
                     static s32 s_madeShift = 0;
-                    if (rebuilt || newMix2 || shift != s_madeShift || !s_ounceGlassKey) {
+                    // (HiDPI: at the frame's size, so the backend shows it 1:1)
+                    const bool hi = s_ounceGlassHi && s_physW == kOunceHiW && s_physH == kOunceHiH;
+                    static bool s_madeHi = false;
+                    if (rebuilt || newMix2 || shift != s_madeShift || hi != s_madeHi || !s_ounceGlassKey) {
                         s_madeShift = shift;
-                        dispatchRowChunks(kH, [&](u32 y0, u32 y1) {
-                            ounceGlassRows(s_mix2, s_iy4, s_wy4, shift, y0, y1);
-                        });
+                        s_madeHi = hi;
+                        if (hi) {
+                            // (a strip starts at a cell, 8 px of 672: the shift is exact in these)
+                            const s32 at = static_cast<s32>(shownEdge * 3u / 2u) - static_cast<s32>(cellOf(s_shownX) * 8u);
+                            const s32 by = shift && std::abs(at) < static_cast<s32>(kOunceHiW) ? at : 0;
+                            // (measured in games and at HOME: 1.1 -> 0.5-0.6 ms, 0.2 of it on this thread)
+                            runParallel(4, [&](u32 t) { ounceGlassHi(s_mix2, by, t, 4); });
+                        } else {
+                            dispatchRowChunks(kH, [&](u32 y0, u32 y1) {
+                                ounceGlassRows(s_mix2, s_iy4, s_wy4, shift, y0, y1);
+                            });
+                        }
                         ++s_ounceGlassKey;
                     }
+                    const uint16_t gw = s_madeHi ? kOunceHiW : 448u, gh = s_madeHi ? kOunceHiH : 720u;
                     s_ounceWallA = 0xF;     // (this frame's background is opaque: nothing for the backend to correct)
                     s_ounceGlassBy = 1;
                     s_ounceGlassGen = s_seenGen;
                     // (only where an overlay's window is, as the wallpaper: see s_fcClipY0)
                     static UltrahandBackendWallRegion rg{};
                     if (s_ounceGlassAgain) {                     // (where it was put before the UI was drawn)
-                        uhBackendFrameWallpaper(s_ounceGlass, 448, 720, a8, a8, s_ounceGlassKey | (1ull << 63), &rg);
+                        rg.planar = s_madeHi;
+                        uhBackendFrameWallpaper(s_ounceGlass, gw, gh, a8, a8, s_ounceGlassKey | (1ull << 63), &rg);
                         return true;
                     }
                     rg = UltrahandBackendWallRegion{};
@@ -7712,7 +7953,8 @@ namespace tsl {
                     rg.cut_bot = s_hidpi ? s_ounceCutBot : s_fcCutBot;
                     rg.cut_top_n = !rg.cut_top ? 0 : s_hidpi ? s_ounceCutTopN : s_fcCutTopN;
                     rg.cut_bot_n = !rg.cut_bot ? 0 : s_hidpi ? s_ounceCutBotN : s_fcCutBotN;
-                    uhBackendFrameWallpaper(s_ounceGlass, 448, 720, a8, a8, s_ounceGlassKey | (1ull << 63), &rg);
+                    rg.planar = s_madeHi;
+                    uhBackendFrameWallpaper(s_ounceGlass, gw, gh, a8, a8, s_ounceGlassKey | (1ull << 63), &rg);
                 #if IS_STATUS_MONITOR_DIRECTIVE
                     if (s_keepUiNow) return true;                // (the UI drawn last frame stays)
                 #endif
@@ -7858,7 +8100,7 @@ namespace tsl {
             // (cfg::LayerPos* / Layer* / Framebuffer*) and is asked of the worker as a region
             // (ult::glass::regionKey). Returns false, so the caller draws its normal background,
             // while there is no glass frame or the panel is too large for a region.
-            // Upscale: the strip's 8x8 cells by a cubic B-spline (no 8x8 tiles, as the menus'
+            // Upscale: the strip's cells by a cubic B-spline (no tiles, as the menus'
             // B-spline + linear 4x), separable: each cell row is resampled across once into a
             // 4-row ring, then every pixel takes the 4 rows' weighted sum, dithered with the
             // frozen blue noise, 8 pixels at a time. Large panels are split over the helper
@@ -7907,8 +8149,8 @@ namespace tsl {
                 const float oy = (720.0f  * cfg::LayerPosY) / cfg::ScreenHeight;
                 {
                     auto cell = [](float v, s32 lo, s32 hi) { const s32 c = static_cast<s32>(v); return c < lo ? lo : (c > hi ? hi : c); };
-                    const s32 qx0 = cell((ox + cx0 * sx) / 8.0f, 0, 159), qy0 = cell((oy + cy0 * sy) / 8.0f, 0, 89);
-                    const s32 qx1 = cell((ox + cx1 * sx) / 8.0f + 0.999f, qx0 + 1, 160), qy1 = cell((oy + cy1 * sy) / 8.0f + 0.999f, qy0 + 1, 90);
+                    const s32 qx0 = cell((ox + cx0 * sx) / kCellPx, 0, kGridW - 1), qy0 = cell((oy + cy0 * sy) / kCellPx, 0, kGridH - 1);
+                    const s32 qx1 = cell((ox + cx1 * sx) / kCellPx + 0.999f, qx0 + 1, kGridW), qy1 = cell((oy + cy1 * sy) / kCellPx + 0.999f, qy0 + 1, kGridH);
                     if (!regionFits(qx1 - qx0, qy1 - qy0)) { why(4, regionKey(qx0, qy0, std::min(qx1 - qx0, 255), std::min(qy1 - qy0, 127))); return false; }
                     const u32 key = regionKey(qx0, qy0, qx1 - qx0, qy1 - qy0);
                     s_regionKey.store(key, std::memory_order_release);
@@ -9981,7 +10223,7 @@ namespace tsl {
             bool   m_fcSlotOk[2] = {};
             u8     m_cgA8 = 0;
             const u8* m_cgMix = nullptr;
-            const u8 *m_cgIy = nullptr, *m_cgWy = nullptr;
+            const GlassRow *m_cgIy = nullptr; const u8 *m_cgWy = nullptr;
             s32    m_cgShift = 0;         // px the glass is shifted by (the layer moved since it was captured)
         #if IS_STATUS_MONITOR_DIRECTIVE
             // Full colour, any size: this frame's panel, set by drawGlassPanel for composePanel
@@ -10222,6 +10464,7 @@ namespace tsl {
                     // and only at 448x720 builds with ULTRAHAND_NO_HIDPI_WALLPAPER.
                     ult::wallpaperHiDPI = s_hidpi;
                 #endif
+                    s_ounceGlassHi = s_hidpi;   // (the glass at 672x1080: sized for in the shared block below)
                 #if VI_LOGGING
                     char line[128];
                     std::snprintf(line, sizeof(line), "[ultrahand] hidpi: %s (setting %s, memory free %llu KiB)\n",
@@ -10444,7 +10687,7 @@ namespace tsl {
                 // Sizes the block the glass shares with the wallpaper (ult::glass::sharedAlloc)
                 ult::glass::s_drawBytes = sizeof(GlassDraw) + (this->m_fullColor ? sizeof(H8More) + 64 : 0)
                 #ifdef ULTRAHAND_OUNCE_BACKEND
-                                            + kOunceGlassBytes + 64
+                                            + ounceGlassBytes() + 64
                 #endif
                     ;
                 if (ult::useFrostedGlass && !ult::limitedMemory) {
@@ -10489,6 +10732,7 @@ namespace tsl {
             #if USING_LIVE_LOGGING_DIRECTIVE
                 const u64 tExit0 = ult::glassLog ? armGetSystemTick() : 0;
             #endif
+                s_drawHelpers.stop();
                 ult::glass::shutdown(); // stop the frosted glass capture thread
             #if USING_LIVE_LOGGING_DIRECTIVE
                 const u64 tExit1 = ult::glassLog ? armGetSystemTick() : 0;
@@ -10759,10 +11003,9 @@ namespace tsl {
             
 
         #if defined(ULTRAHAND_OUNCE_BACKEND) && VI_LOGGING
-            // Switch 2, HiDPI plan phase 0 (claude/switch2-hidpi-renderer-plan.md): how long Tesla
+            // Switch 2, logging builds only: how long Tesla
             // itself takes to draw a frame (startFrame to the hand-over in endFrame), wall time and
             // this thread's own run time, with the free memory; one line every 10 s of drawing.
-            // (To be removed or folded into the backend's statistics once the plan is decided.)
             struct OunceDrawStats { u64 start, runStart, wall, run, maxWall, t0; u32 n; };
             static inline OunceDrawStats s_ounceDraw{};
             static u64 ounceRunTicks() {
@@ -10857,6 +11100,9 @@ namespace tsl {
                     // Just wait - touch thread will signal if needed
                     leventWait(&renderingStopEvent, cachedIntervalNs);
                 }
+            #endif
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                uhBackendFrameStarted();   // (the drawing starts here: see g_drawNs in vi2_backend.cpp)
             #endif
                 // Closing with the wallpaper colour sliders still in live preview: bake the values
                 // in once now, so the fade-out frames don't each re-apply them to the whole
@@ -22328,15 +22574,28 @@ namespace tsl {
         // Shows the notification files waiting in NOTIFICATIONS_PATH (every 300 ms; both
         // backgroundEventPoller variants). notifWatchTick / notifWatchTime: when the poller
         // started (notifications written before that waited unseen: notificationIsStale).
+        // Shown live ones ("update") are read again every 100 ms on Switch 2, so a progress
+        // report's new text shows up to 0.2 s sooner (one small file read each, only while shown);
+        // elsewhere with the scan, as always.
         static void pollNotificationFiles(u64 nowTick, u64& lastNotifCheck, u64 notifWatchTick, time_t notifWatchTime) {
-            if (armTicksToNs(nowTick - lastNotifCheck) >= 300'000'000ULL) {
+            const bool scanDue = armTicksToNs(nowTick - lastNotifCheck) >= 300'000'000ULL;
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            static u64 lastLiveCheck = 0;
+            const bool liveDue = armTicksToNs(nowTick - lastLiveCheck) >= 100'000'000ULL;
+        #else
+            const bool liveDue = scanDue;
+        #endif
+            if (scanDue || liveDue) {
                 std::lock_guard<std::mutex> jsonLock(notificationJsonMutex);
                 if (!powerOffPending.load(std::memory_order_acquire)) {
-                    lastNotifCheck = nowTick;
+                    if (scanDue) lastNotifCheck = nowTick;
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    if (liveDue) lastLiveCheck = nowTick;
+                #endif
 
                     // Shown notifications whose file may change ("update"): their file read
                     // again (only these: a progress report or two, a few hundred bytes)
-                    if (ult::useNotifications && notification) {
+                    if (liveDue && ult::useNotifications && notification) {
                         static std::string updFiles[NotificationPrompt::MAX_VISIBLE];
                         const int updCount = notification->updatableFiles(updFiles, NotificationPrompt::MAX_VISIBLE);
                         for (int i = 0; i < updCount; ++i) {
@@ -22365,7 +22624,7 @@ namespace tsl {
                         }
                     }
 
-                    DIR* dir = opendir(ult::NOTIFICATIONS_PATH.c_str());
+                    DIR* dir = scanDue ? opendir(ult::NOTIFICATIONS_PATH.c_str()) : nullptr;
                     if (dir) {
 
                         if (ult::useNotifications) {
@@ -23157,7 +23416,8 @@ namespace tsl {
                         }
                     }
 
-                    // Process notification files every 300ms (the lock only when it is due)
+                    // Process notification files every 300ms, live ones' every 100 ms on Switch 2
+                    // (the lock only when one is due)
                     pollNotificationFiles(nowTick, lastNotifCheck, notifWatchTick, notifWatchTime);
                     
                     // Combine inputs from both controllers
@@ -23352,7 +23612,6 @@ namespace tsl {
                         #else
                             ult::glass::screenChanged(shData->overlayOpen);   // (still open here: it stays up)
                         #endif
-                            ult::wallpaperAdjustSpread.store(false, std::memory_order_release);   // a game may come to the front
                             writeHomeEventFlag();
                             wakeSysTune();
                             // If the overlay stays open across this HOME transition
