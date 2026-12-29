@@ -68,7 +68,7 @@ namespace ult {
     // applies the console's time zone as newlib's localtime did with the TZ libnx sets (a fixed offset,
     // read by readTimeZone() at startup), and formatTime() is newlib's C-locale strftime (same
     // conversions, flags, widths, results and 0 on overflow or an unknown conversion), %z / %Z / %s
-    // from that zone.
+    // from that zone, plus glibc's '-' flag: a number without its leading zeros or spaces ("%-d").
     void readTimeZone();                         // (__appInit, with the time service open)
     struct tm* localTime(time_t t, struct tm* out);
     size_t formatTime(char* s, size_t maxsize, const char* format, const struct tm* t);
@@ -106,7 +106,11 @@ namespace ult {
     
     std::string getBuildIdAsString();
 
-    std::string getTitleIdAsString();
+    std::string getTitleIdAsString();   // the running process's (what the focus checks compare)
+
+    // The game's, to show or to find its files. On Switch 2 a homebrew loader's game runs in another
+    // title's process: with Lite Salt running, this is the game and not that title.
+    std::string getGameTitleIdAsString();
     
     extern std::string lastTitleID;
     extern std::atomic<bool> resetForegroundCheck;
@@ -184,7 +188,12 @@ namespace ult {
     extern std::atomic<bool> glassFallback;   // glass released for the wallpaper: another debugger holds the game / vi
     extern bool useGlassLayer;    // full-colour (RGBA8888) output with glass on >8 MB heaps (ini full_color_glass)
     extern u8 glassDarkness;      // 0..12: highlight compression of the glass (ini glass_darkness)
-    extern u8 glassBlurRadius;    // 1..7: box radius of the 3-pass blur, in 1/8 px (ini glass_blur_radius)
+#ifdef __SWITCH2__
+    inline constexpr u8 kGlassDarknessDefault = 3;
+#else
+    inline constexpr u8 kGlassDarknessDefault = 5;
+#endif
+    extern u8 glassBlurRadius;    // 1..7, 1 the sharpest: box radius of the 3-pass blur in 1/8 px (Switch 2: glass.cpp, kKernels; ini glass_blur_radius)
     extern u8 glassRed, glassGreen, glassBlue;  // 0..15: glass tint color (ini glass_red / glass_green / glass_blue), 0xFF: theme background color
     // Live logging (live_logging.log, frame-time lines): only in builds with
     // -DUSING_LIVE_LOGGING_DIRECTIVE=1. Without it none of the logging exists, so every
@@ -422,6 +431,9 @@ namespace ult {
     extern std::string BUTTON_HAPTICS;
     extern std::string TOUCH_HAPTICS;
     #if IS_LAUNCHER_DIRECTIVE
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+    extern std::string HOLD_C_TO_OPEN;
+    #endif
     extern std::string HOME_SHORTCUT;
     extern std::string NO_CONTROLLER_SLOT;
     #endif
@@ -452,6 +464,8 @@ namespace ult {
     extern std::string VERSION_SETTINGS;
     extern std::string LABEL_COLORS;
     extern std::string SWITCH_2_STYLE;
+    extern std::string HIDPI;
+    extern std::string ON_LOCK_SCREEN;
     extern std::string UNIFORM_LOGO;
     extern std::string TEXT_BORDER;
     extern std::string LIGHT;
@@ -529,6 +543,8 @@ namespace ult {
     extern std::string SOUND_SUPPORT_ENABLED;
     extern std::string FULL_COLOR_SUPPORT_ENABLED;
     extern std::string FULL_COLOR_SUPPORT_DISABLED;
+    extern std::string IMAGE_QUALITY_DEGRADED;
+    extern std::string IMAGE_QUALITY_RESTORED;
     extern std::string EXIT_OVERLAY_SYSTEM;
 
     extern std::string ULTRAHAND_ABOUT;
@@ -599,6 +615,8 @@ namespace ult {
     #endif
 
     extern std::string INCOMPATIBLE_WARNING;
+    extern std::string SWITCH2_INCOMPATIBLE;
+    extern std::string SWITCH1_INCOMPATIBLE;
     extern std::string OVERLAY_DOES_NOT_EXIST;
     extern std::string SYSTEM_RAM;
     extern std::string FREE;
@@ -715,6 +733,12 @@ namespace ult {
     };
     extern WallpaperBuffer wallpaperData;
     extern bool fullColorWallpaper;               // full-colour output: wallpaper kept as 8-bit pre-multiplied RGB
+    // Switch 2 HiDPI (672x1080 frame): set by the renderer (Renderer::init) when its frame is
+    // 672x1080. A wallpaper may be 448x720 or 672x1080 (read from the file: .rgba size, PNG
+    // header, .uaw header). A 672x1080 one is drawn pixel for pixel when this is set; a still
+    // one is otherwise scaled to 448x720 as it is loaded.
+    extern bool wallpaperHiDPI;
+    inline constexpr u32 kHiWallW = 672, kHiWallH = 1080;
     extern std::atomic<u32> wallpaperGeneration;  // bumped on every wallpaper (re)load / free
     extern std::atomic<bool> inPlot;
     
@@ -754,6 +778,7 @@ namespace ult {
     // wallpaper format too. False, with outPath untouched, on any error.
     bool convertPngToRgba(const std::string& pngPath, const std::string& outPath, u32 width = 448, u32 height = 720, u8* wallDst = nullptr);
     // Sets a PNG as the wallpaper in one pass (file + memory); false keeps the current one.
+    // Switch 2: a 672x1080 PNG is taken too (written as a 672x1080 .rgba).
     bool setWallpaperFromPng(const std::string& pngPath);
     #endif
 
@@ -871,6 +896,11 @@ namespace ult {
 
     // Implementation
     OverlayHeapSize getCurrentHeapSize();
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    // Switch 2: the memory free in this process's heap now (what malloc has not taken, plus
+    // what it took and holds free), as getCurrentHeapSize measures it at start
+    u64 ounceFreeHeapBytes();
+#endif
     
     extern OverlayHeapSize currentHeapSize;
     
@@ -883,6 +913,11 @@ namespace ult {
 
     extern const std::string loaderInfo;
     extern std::string loaderTitle;
+
+    // nx-ovlloader's version, clean ("2.0.4"). Switch 2: from the version field in its
+    // plugin's header (/kaihen/plugins/ovll/ovll.nso, see ult::module::version), else from its
+    // loader info, as on Switch 1.
+    std::string loaderVersion();
     extern bool expandedMemory;
     extern bool furtherExpandedMemory;
     extern bool limitedMemory;

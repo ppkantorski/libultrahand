@@ -1,5 +1,5 @@
 # ☆ libultrahand
-[![platform](https://raw.githubusercontent.com/ppkantorski/ppkantorski/main/.github/badges/static/platform-switch.svg)](https://gbatemp.net/forums/nintendo-switch.283/?prefix_id=44)
+[![platform](https://img.shields.io/badge/platform-Switch%201%20%7C%202-898c8c?logo=C++.svg)](https://gbatemp.net/forums/nintendo-switch.283/?prefix_id=44)
 [![language](https://raw.githubusercontent.com/ppkantorski/ppkantorski/main/.github/badges/static/language-cpp.svg)](https://github.com/topics/cpp)
 [![GPLv2 License](https://raw.githubusercontent.com/ppkantorski/ppkantorski/main/.github/badges/static/license-gplv2.svg)](https://www.gnu.org/licenses/old-licenses/gpl-2.0.en.html)
 [![Latest Version](https://raw.githubusercontent.com/ppkantorski/ppkantorski/main/.github/badges/libultrahand-latest-label.svg)](https://github.com/ppkantorski/libultrahand/releases/latest)
@@ -19,6 +19,8 @@ An enhanced fork of [**libtesla**](https://github.com/WerWolv/libtesla) (origina
 - Fully anti-aliased rendering of rounded rects, uniform rounded rects, bordered rounded rects, and circles
 - Frosted glass backdrop: a blurred, tinted copy of whatever is behind the overlay (live in games, and on the HOME menu and in applets). Every libultrahand overlay gets it automatically when `Frosted Glass` is on in Ultrahand (6 MB of overlay memory or more)
 - Full color (8-bit) wallpapers and glass, and a sharper glass capture, with more than 8 MB of overlay memory
+- Large full-color frames are shared between the drawing thread and helper threads that sleep in between, so a frame never waits for a helper that gets no time from the game
+- Nintendo Switch 2 support from the same source, drawn at 672×1080 (HiDPI) through a VI2 backend ([below](#switch-2-kaihen))
 - NEON fills, blending, and glyph drawing; small shapes are drawn without spawning render threads
 - Global alpha limiter for smooth show/hide transitions and glyph rendering
 - Rewritten `List` class with `jumpToItem`, proper wall handling, and no pointer caching
@@ -34,7 +36,7 @@ An enhanced fork of [**libtesla**](https://github.com/WerWolv/libtesla) (origina
 ### Theming & Appearance
 - Full `theme.ini` system with extensive color variables covering every UI surface
 - Per-overlay theme overrides via `UI_OVERRIDE_PATH`, scoped to `/config/<OVERLAY_NAME>/`
-- Wallpaper support (`.rgba`, 448×720 px) with heap-aware loading and optimized rendering
+- Wallpaper support (`.rgba` and `.png`, 448×720 px; also 672×1080 on Switch 2) with heap-aware loading and optimized rendering
 - Animated wallpapers (`.uaw`) streamed from the SD card, made with Ultrahand's `extra/make_uaw.py` or the [Ultrahand Wallpaper Designer](https://ppkantorski.github.io/Ultrahand-Wallpaper/)
 - Ultrahand's per-wallpaper `Light` and `Color` presets (`wallpaper.ini`) are applied in every overlay
 - Status bar widget with clock, temperature, battery, backdrop, and border (opt-in via `USING_WIDGET_DIRECTIVE`)
@@ -54,10 +56,13 @@ An enhanced fork of [**libtesla**](https://github.com/WerWolv/libtesla) (origina
 ### Notifications
 - Multi-slot toast notification system (up to 8 concurrent; 4 on 4MB heap)
 - JSON-based API notifications written to `/config/ultrahand/notifications/` by any app
-- Optional notification icons (50×50 RGBA), titles, timestamps, duration, alignment, and font size
+- Optional notification icons (any square RGBA8888 from 8 to 128 px, shown in a 50×50 box; in full 8-bit colour when the full-colour layer is on, and at screen resolution on Switch 2), titles, timestamps, duration, alignment, and font size
 - Per-app notification filtering via flag files; API toggle hotkey for live enable/disable
 - `tsl::notification->show` and `tsl::notification->showNow` for queued and immediate display
 - Optional Switch 2 style notifications with their own outline color (`notification_border_color`)
+- Live notifications that change in place while shown, e.g. progress: `.notify` files with `"update": true` (or `ult::LiveNotification`), carried across overlays; or directly in an overlay with `tsl::notification->showLive` / `updateLive` / `finishLive` / `dismissLive`
+- Scrolling lines (`"scroll": true`): a line too wide slides sideways instead of wrapping
+- Full `.notify` file reference for any homebrew: [NOTIFICATIONS.md](NOTIFICATIONS.md)
 
 ### Input
 - Full touch support alongside controller input: tap, hold, swipe, drag, and fling
@@ -82,10 +87,10 @@ An enhanced fork of [**libtesla**](https://github.com/WerWolv/libtesla) (origina
 - **Debug**: thread-safe timestamped logging via `USING_LOGGING_DIRECTIVE`
 
 ### Compatibility & Integration
-- Full drop-in replacement for libtesla. Existing Tesla overlays work without modification
+- Full drop-in replacement for libtesla. Existing Tesla overlays work without modification on Switch 1; Switch 2 needs a build of its own
 - All overlays act as combo launchers for any overlay registered in Ultrahand's `overlays.ini`
 - Launch Recall: combo re-entry returns to the exact overlay/package previously launched
-- Ultrahand signature (`ULTR`) embedded at link time to enable first-class Ultrahand integration
+- Ultrahand signature (`ULTR`, or `ULTR2` for Switch 2) embedded at link time to enable first-class Ultrahand integration
 - Unsupported overlay warning when launching overlays compiled against incompatible AMS versions
 
 ---
@@ -217,13 +222,11 @@ LDFLAGS := -specs=$(DEVKITPRO)/libnx/switch.specs \
 
 ### Link-Time Optimization
 
-LTO is highly recommended and should use parallel LTRANS jobs for faster builds. The simplest approach is to auto-detect the available CPU count:
+LTO is highly recommended and should use parallel LTRANS jobs for faster builds. `ultrahand_rules.mk` detects the CPU count as `ULTRA_NPROC` (and runs make with that many jobs unless `-j` is given):
 
 ```makefile
-NPROC := $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
-
-CXXFLAGS += -flto=$(NPROC)
-LDFLAGS  += -flto=$(NPROC) -fuse-linker-plugin
+CXXFLAGS += -flto=$(ULTRA_NPROC)
+LDFLAGS  += -flto=$(ULTRA_NPROC) -fuse-linker-plugin
 ```
 
 Or specify a fixed thread count (e.g. for CI environments):
@@ -235,13 +238,78 @@ LDFLAGS  += -flto=6 -fuse-linker-plugin
 
 ### Ultrahand Signature
 
-All libultrahand overlays should append the `ULTR` four-byte signature to the final `.ovl` binary. This is how Ultrahand identifies libultrahand-compiled overlays in the overlay menu:
+All libultrahand overlays should append the Ultrahand signature to the final `.ovl` binary. This is how Ultrahand identifies libultrahand-compiled overlays in the overlay menu. `ultrahand.mk` sets it in `ULTRA_SIGNATURE`: `ULTR` for a Switch 1 build, `ULTR2` for a Switch 2 build (`make ounce`). `ultrahand_overlay.mk` (below) already has this rule:
 
 ```makefile
 $(OUTPUT).ovl: $(OUTPUT).elf $(OUTPUT).nacp
 	@elf2nro $< $@ $(NROFLAGS)
-	@printf 'ULTR' >> $@
+	@printf '$(ULTRA_SIGNATURE)' >> $@
 ```
+
+On Switch 2, Ultrahand and nx-ovlloader only launch overlays that end in `ULTR2`. Overlays with the Switch 1 `ULTR` signature, or with none, are listed as unsupported ("Incompatible on Switch 2") and can't be forced to launch.
+
+### Switch 2 (kaiHEN)
+
+The same overlay source builds for Switch 2, where kaiHEN's nx-ovlloader loads it; Switch 1 builds are unaffected. Your `main()`, GUIs and `tsl::loop` stay as they are: on Switch 2 libtesla draws through its VI2 backend (`libtesla/source/vi2_*.cpp`) instead of vi. It needs [ounce-devkit](https://github.com/ouncebrew/ounce-devkit)'s libounce installed in devkitPro.
+
+Three lines in a standard overlay Makefile:
+
+```makefile
+# At the top, in place of: include $(DEVKITPRO)/libnx/switch_rules
+include ${TOPDIR}/lib/libultrahand/ultrahand_rules.mk
+
+# After ARCH, CFLAGS, CXXFLAGS, LDFLAGS and LIBS are set (just before LIBDIRS)
+include ${TOPDIR}/lib/libultrahand/ultrahand_switch2.mk
+
+# At the end, after LIBDIRS, in place of the template's "no real need to edit
+# anything past this point" part
+include ${TOPDIR}/lib/libultrahand/ultrahand_overlay.mk
+```
+
+Then the overlay builds with:
+
+| Command | Result |
+|---|---|
+| `make` / `make nx` | Switch 1 overlay, laid out in `out/` as it goes on the SD card |
+| `make ounce` | Switch 2 overlay, laid out in `out/` |
+| `make ounce sdout` | also `out/` zipped as `<TARGET>-ounce.zip` (`make nx sdout`: `<TARGET>-nx.zip`; `dist` is the same) |
+| `make clean` | both consoles (`make ounce clean` / `make nx clean`: just that one) |
+
+The consoles build in their own folders (`build`, `build_switch2`) but write the same file names, so build one at a time. `SWITCH2=1` / `SWITCH2=0` pick the console as well. `ultrahand_overlay.mk` also takes `OUT_EXTRA` (files or folders copied into `out/` as they are, such as `config`) and `EXCLUDE_SOURCES` (source file names left out of the build).
+
+For Switch 2, `ultrahand_switch2.mk` swaps `ARCH` for the Switch 2's CPU flags, links libounce's specs, replaces `-lnx` with `-lounce_core -lm` (libounce without mimalloc, whose fixed costs do not fit an overlay's heap) and turns on the VI2 backend.
+
+Optional Switch 2 flags:
+
+```makefile
+ifeq ($(SWITCH2),1)
+CFLAGS += -DULTRAHAND_NO_CURL=1             # downloads nothing: build without curl/mbedtls
+CFLAGS += -DULTRAHAND_OUNCE_MIN_HEAP_MB=10  # lowest heap size getCurrentHeapSize() reports
+CFLAGS += -DULTRAHAND_NO_HIDPI=1            # draw at 448x720 (overlays that write the framebuffer)
+CFLAGS += -DULTRAHAND_NO_HIDPI_WALLPAPER=1  # load wallpapers at 448x720 (overlays that draw their own)
+endif
+```
+
+#### What's different
+
+| | Switch 1 | Switch 2 |
+|---|---|---|
+| **Resolution** | 448×720 | 672×1080 (HiDPI), same 448×720 layout units |
+| **UI color** | RGBA4444 | RGBA8888 when memory allows, else RGBA4444 |
+| **Wallpapers** | 448×720 | 448×720 or 672×1080 |
+| **Overlay memory** | The overlay's own heap | 32–64 MB (default 48), shared with the loader and display buffers |
+| **System modules** | Title IDs | kaiHEN plugins, by folder name (`/kaihen/plugins/<name>/`) |
+
+- **HiDPI** needs no changes: text, shapes and images are scaled for you. It applies when at least 10 MB is free as the overlay starts, and `hidpi = false` in `config.ini` turns it off.
+- **Images at full resolution:** size them with `Renderer::physLength(len)` and draw them with `drawBitmapRGBA4444Native` or `drawBitmapNative` (RGBA8888).
+- **8-bit colors:** use `renderer->withColor8888(...)` and `renderer->drawGradientRect8888(...)`. Both fall back to the nearest 4-bit colors.
+- **Writing the framebuffer yourself:** `getCurrentFramebuffer()` keeps the overlay in RGBA4444. With HiDPI on, write `physWidth()` × `physHeight()` pixels, or build with `ULTRAHAND_NO_HIDPI`.
+- **Memory:** `ult::getCurrentHeapSize()` returns what is free after the display buffers, about 28 MB at the default 48 MB.
+- **Lock screen:** overlays stay hidden there unless `on_lock_screen = true` in `config.ini`.
+- **Plugins:** `ult::module` (`module_funcs.hpp`) starts, stops and restarts them. `ipc_exists` and `ipc-exec` only reach services that plugins publish through kaiHEN.
+- **Debugging:** `make ounce VI_LOGGING=1` logs to `/kaihen/vi2.log`. The display settings for `config.ini` are listed at the top of `vi2_backend.cpp`.
+
+Movable windows and other advanced options are documented in `tesla.hpp`.
 
 ---
 

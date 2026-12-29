@@ -23,8 +23,10 @@
 #include <switch.h>
 
 #include <sys/select.h>
+#ifndef ULTRAHAND_NO_CURL
 #define CURL_DISABLE_DEFLATE
 #include <curl/curl.h>
+#endif
 #include <zlib.h>
 #include <minizip/unzip.h>
 

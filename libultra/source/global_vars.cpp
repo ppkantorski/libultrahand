@@ -93,7 +93,16 @@ namespace ult {
     const std::string ULTRAHAND_REPO_URL            = GITHUB_BASE_URL + "Ultrahand-Overlay/";
     const std::string INCLUDED_THEME_FOLDER_URL     = GITHUB_RAW_BASE_URL + "Ultrahand-Overlay/main/themes/";
     const std::string LATEST_RELEASE_INFO_URL       = GITHUB_RAW_BASE_URL + "Ultrahand-Overlay/main/RELEASE.ini";
-    const std::string LATEST_UPDATER_INI_URL        = ULTRAHAND_REPO_URL + "releases/latest/download/update.ini";
+#if defined(__SWITCH2__)
+    // Switch 2: its own assets on the same release (update-ounce.ini, sdout-ounce.zip)
+    const std::string UPDATER_INI_NAME              = "update-ounce.ini";
+    const std::string UPDATER_SDOUT_NAME            = "sdout-ounce.zip";
+#else
+    const std::string UPDATER_INI_NAME              = "update.ini";
+    const std::string UPDATER_SDOUT_NAME            = "sdout.zip";
+#endif
+    const std::string LATEST_UPDATER_INI_URL        = ULTRAHAND_REPO_URL + "releases/latest/download/" + UPDATER_INI_NAME;
+    const std::string LATEST_SDOUT_ZIP_URL          = ULTRAHAND_REPO_URL + "releases/latest/download/" + UPDATER_SDOUT_NAME;
     const std::string UPDATER_PAYLOAD_URL           = GITHUB_RAW_BASE_URL + "Ultrahand-Overlay/main/payloads/ultrahand_updater.bin";
 
     // Launch options

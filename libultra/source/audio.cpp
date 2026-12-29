@@ -41,6 +41,12 @@ namespace ult {
     uint32_t                      Audio::m_playBufCap       = 0;
     AudioOutBuffer                Audio::m_audoutBuf        = {};
 
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    // Last submission (exit() lets it finish playing)
+    static u64      s_lastSubmitTick  = 0;
+    static uint32_t s_lastSubmitBytes = 0;
+
+#endif
     // 4 KB — required by Switch audout DMA
     static constexpr uint32_t AUDIO_ALIGN  = 0x1000;
     static constexpr uint32_t TARGET_RATE  = 48000;
@@ -69,6 +75,23 @@ namespace ult {
     void Audio::exit() {
         std::lock_guard<std::mutex> lock(m_audioMutex);
 
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // Switch 2: let the last sound (the close sound, as the overlay exits) play to its
+        // end before audout is stopped and its buffer freed. Timed from its length (48 kHz
+        // stereo s16) plus the output's latency: audout can hand a buffer back before it has
+        // been heard (waiting for the release alone still cut the sound). At most 1.5 s.
+        if (m_initialized && m_audoutBuf.buffer && s_lastSubmitTick) {
+            constexpr u64 kLatencyNs = 150'000'000ULL;
+            const u64 playNs  = static_cast<u64>(s_lastSubmitBytes) * 1'000'000'000ULL / (TARGET_RATE * 4u);
+            const u64 elapsed = armTicksToNs(armGetSystemTick() - s_lastSubmitTick);
+            u64 waitNs = (playNs + kLatencyNs > elapsed) ? playNs + kLatencyNs - elapsed : 0;
+            if (waitNs > 1'500'000'000ULL) waitNs = 1'500'000'000ULL;
+            if (waitNs) svcSleepThread(waitNs);
+        }
+        s_lastSubmitTick  = 0;
+        s_lastSubmitBytes = 0;
+
+    #endif
         for (auto& s : m_cachedSounds) {
             free(s.rawBuf);
             s = CachedSound{};
@@ -356,6 +379,10 @@ namespace ult {
         m_audoutBuf.data_offset = 0;
         m_audoutBuf.next        = nullptr;
         AudioOutBuffer* rel     = nullptr;
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        s_lastSubmitTick        = armGetSystemTick();
+        s_lastSubmitBytes       = outBytes;
+    #endif
         audoutPlayBuffer(&m_audoutBuf, &rel);
     }
 

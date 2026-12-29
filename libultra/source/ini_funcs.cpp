@@ -119,10 +119,12 @@ namespace ult {
             {";credits=", &packageHeader.credits},
             {";color=", &packageHeader.color},
             {";show_version=", &packageHeader.show_version},
-            {";show_widget=", &packageHeader.show_widget}
+            {";show_widget=", &packageHeader.show_widget},
+            {";system=", &packageHeader.system}
         };
         
         int fieldsFound = 0;
+        bool inHeader = true;
         const int totalFields = static_cast<int>(sizeof(fieldMap) / sizeof(fieldMap[0]));
         
         size_t startPos, endPos, first, last;
@@ -143,6 +145,12 @@ namespace ult {
                 }
             }
             
+            // ;system= belongs to the header only: past the first section it is a
+            // command's own option
+            if (!line.empty() && line[0] == '[') {
+                inHeader = false;
+            }
+
             // Skip empty lines and non-comment lines
             if (line.empty() || line[0] != ';') {
                 line.clear(); // Clear to reuse capacity
@@ -152,6 +160,9 @@ namespace ult {
             // Process each prefix in the map
             for (const auto& [prefix, field] : fieldMap) {
                 if (line.compare(0, prefix.length(), prefix) == 0) {
+                    if (field == &packageHeader.system && !inHeader) {
+                        break;
+                    }
                     startPos = prefix.length();
                     endPos = line.find_first_of(";\r\n", startPos);
                     if (endPos == std::string::npos) {

@@ -4,7 +4,8 @@
  * Description: 
  *   'animated.cpp' implements animated wallpapers (.uaw) for the Ultrahand Overlay
  *   project: streaming the frame records from the SD card on a low-priority reader
- *   thread and decoding them into the wallpaper buffer on the render thread.
+ *   thread and decoding them ahead of time on a decoder thread (on the render thread
+ *   when there is not enough memory for the back buffer, or when the decoder falls behind).
  *   The file format is documented in extra/make_uaw.py.
  *
  *   For the latest updates and contributions, visit the project's GitHub repository:
@@ -21,11 +22,15 @@
 #include <tsl_utils.hpp>
 #include <glass.hpp>
 #include <image_fx.hpp>
+#include <plugin_cores.h>
 #include <cstdio>
 #include <sys/stat.h>
 #include <cstring>
 #include <cstdlib>
 #include <arm_neon.h>
+#ifdef ULTRAHAND_OUNCE_BACKEND
+#include "ounce_backend.h"   // uhBackendLog
+#endif
 
 namespace ult::anim {
 
@@ -35,10 +40,43 @@ namespace ult::anim {
     namespace {
 
         // ── Format and playback state ──────────────────────────────────────────
-        constexpr u32 kW = 448, kH = 720, kBW = kW / 4, kBH = kH / 4, kBlocks = kBW * kBH;
+        // The picture size comes from the file: 448x720, or 672x1080 on a HiDPI frame
+        // (Switch 2, ult::wallpaperHiDPI). Set by setSize() in startFromPath, while stopped.
         constexpr u32 kBlockBytes = 10;
-        constexpr u32 kKeyBytes = 1 + kBlocks * kBlockBytes;      // a KEY record's payload
+        u32 kW = 448, kH = 720, kBW = kW / 4, kBH = kH / 4, kBlocks = kBW * kBH;
+        u32 kKeyBytes = 1 + kBlocks * kBlockBytes;                 // a KEY record's payload
+        u32 kMaskBytes = kBW / 8;                                  // packBand: one bit per block of a band
+        u32 kBandMax = kMaskBytes + kBW * 48;                      // a band at its largest
+
+        void setSize(u32 w, u32 h) {
+            kW = w; kH = h; kBW = w / 4; kBH = h / 4; kBlocks = kBW * kBH;
+            kKeyBytes = 1 + kBlocks * kBlockBytes;
+            kMaskBytes = (kBW + 7) / 8;
+            kBandMax = kMaskBytes + kBW * 48;
+        }
         constexpr u32 kWrap = 0xFFFFFFFFu;                         // ring marker: continue at 0
+
+        // Block rows a decode wrote (lo..hi): only those need copying between the buffers. And
+        // the block columns (clo..chi), for the renderer: only that rectangle is composed again.
+        struct RowSpan {
+            u32 lo = ~0u, hi = 0, clo = ~0u, chi = 0;
+
+            void add(u32 block) {
+                const u32 row = block / kBW, col = block - row * kBW;
+                if (row < lo) lo = row;
+                if (row > hi) hi = row;
+                if (col < clo) clo = col;
+                if (col > chi) chi = col;
+            }
+            // Blocks first..last in order (a run): whole rows between
+            void addRun(u32 first, u32 last) {
+                add(first);
+                add(last);
+                if (first / kBW != last / kBW) { clo = 0; chi = kBW - 1; }
+            }
+            void all() { lo = 0; hi = kBH - 1; clo = 0; chi = kBW - 1; }
+            bool empty() const { return lo > hi; }
+        };
 
         FILE*  s_file = nullptr;
         u32    s_frames = 0, s_first = 0, s_maxRec = 0;
@@ -54,7 +92,30 @@ namespace ult::anim {
         bool   s_threadUp = false;
         std::atomic<bool> s_quit{false};
         UEvent s_space;                                            // consumer -> producer: room freed
+        UEvent s_data;                                             // producer -> decoder: record added
         bool   s_eventInit = false;
+
+        // Decoder thread state. The decoder peeks the next record and decodes it into s_back
+        // (a copy of the frame on screen); frame() copies it in when due and pops the record.
+        // s_backState: Free = unclaimed, Busy = decoder decoding, Ready = decoded,
+        // Render = the render thread decoding the due frame itself (the decoder fell behind).
+        enum : u32 { kBackFree = 0, kBackReady = 1, kBackBusy = 2, kBackRender = 3 };
+        u8*    s_back = nullptr;
+        size_t s_backSize = 0;
+        bool   s_backFull = false;
+        std::atomic<u32> s_backState{kBackFree};
+        u32    s_readyLen = 0;                                     // valid when Ready
+        bool   s_readyBad = false;
+        RowSpan s_readySpan;                                       // rows the decode changed
+        u32    s_chgGen = 0;                                       // wallpaperGeneration frame() set last,
+        RowSpan s_chgSpan;                                         // and the block rows that changed for it
+        u32    s_readyGen = 0;                                     // wallpaperGeneration at decode time
+        u32    s_syncGen = 0;                                      // wallpaperGeneration s_back was copied from
+        Thread s_decThread{};
+        bool   s_decUp = false;
+        std::atomic<bool> s_decQuit{false};
+        UEvent s_decWake;                                          // render -> decoder: s_back is free
+        UEvent s_decReady;                                         // decoder -> render: s_back is Ready
 
         // Where the reader starts (set by startFromPath)
         u32    s_readIdx = 0, s_readLen = 0;
@@ -130,6 +191,7 @@ namespace ult::anim {
                 u32 nextLen = 0;
                 if (!last) memcpy(&nextLen, dst + 4 + len, 4);      // (unaligned: memcpy)
                 s_wPos.store(w + 4 + len, std::memory_order_release);
+                ueventSignal(&s_data);
 
                 if (last) {
                     // Loop: back to record 0 (a KEY)
@@ -277,9 +339,9 @@ namespace ult::anim {
 
         // Decodes one record (payload p, len bytes) into wall, adjusted with adj (nullptr:
         // none). A shift moves pixels that are already adjusted, so it needs nothing.
-        // False if the record is malformed.
+        // span (optional) collects the block rows written. False if the record is malformed.
         template <bool kFull>
-        bool decodeRecord(u8* wall, const u8* p, u32 len, const WallAdj* adj) {
+        bool decodeRecord(u8* wall, const u8* p, u32 len, const WallAdj* adj, RowSpan* span = nullptr) {
             const u8* const end = p + len;
 
             switch (p[0]) {
@@ -287,6 +349,7 @@ namespace ult::anim {
 
                 case 1:                                                      // KEY
                     if (len != kKeyBytes) return false;
+                    if (span) span->all();
                     for (u32 b = 0; b < kBlocks; ++b) putBlock<kFull>(wall, b, p + 1 + b * kBlockBytes, adj);
                     return true;
 
@@ -294,22 +357,26 @@ namespace ult::anim {
                     if (len < 3) return false;
 
                     const int dx = static_cast<s8>(p[1]), dy = static_cast<s8>(p[2]);
-                    if (dx || dy) shiftPicture(wall, dx, dy, kFull ? 3 : 2);
+                    if (dx || dy) {
+                        shiftPicture(wall, dx, dy, kFull ? 3 : 2);
+                        if (span) span->all();
+                    }
 
                     if (p[0] == 2) {
                         // Changed blocks as a bitmap
                         const u8* const bm = p + 3;
-                        constexpr u32 kBmBytes = (kBlocks + 7) / 8;          // 2520 = 315 x 8
+                        const u32 kBmBytes = (kBlocks + 7) / 8;              // 2520 = 315 x 8 (5670 at 672x1080)
                         const u8* q = bm + kBmBytes;
                         if (q > end) return false;
 
                         for (u32 i = 0; i < kBmBytes; i += 8) {             // 64 blocks per step
-                            u64 m;
-                            memcpy(&m, bm + i, 8);
+                            u64 m = 0;                                       // (the last step may be short)
+                            memcpy(&m, bm + i, kBmBytes - i < 8 ? kBmBytes - i : 8);
                             while (m) {
                                 const u32 b = i * 8 + static_cast<u32>(__builtin_ctzll(m));
                                 m &= m - 1;
                                 if (b >= kBlocks || q + kBlockBytes > end) return false;
+                                if (span) span->add(b);
                                 putBlock<kFull>(wall, b, q, adj);
                                 q += kBlockBytes;
                             }
@@ -332,6 +399,9 @@ namespace ult::anim {
                             pos += sk;
                             if (pos + cnt > kBlocks || q + size_t(cnt) * kBlockBytes > end) return false;
 
+                            if (span && cnt) {
+                                span->addRun(pos, pos + cnt - 1);
+                            }
                             for (u32 j = 0; j < cnt; ++j) {
                                 putBlock<kFull>(wall, pos++, q, adj);
                                 q += kBlockBytes;
@@ -351,8 +421,7 @@ namespace ult::anim {
         // way. Per band of 112 blocks (4 rows): a 14-byte mask (bit set = packed), then each block
         // packed (4 colours + the 2-bit indices: 16 B full colour, 12 B RGBA4444) or as it is
         // (48 / 32 B; a shift can leave more colours in a block). The picture comes back exactly.
-        constexpr u32 kMaskBytes = kBW / 8;
-        constexpr u32 kBandMax = kMaskBytes + kBW * 48;           // a band at its largest
+        // (kMaskBytes, kBandMax: with the size, above)
 
         // Copies one 4-pixel row (12 or 8 bytes)
         inline void copyRow(u8* dst, const u8* src, bool full) {
@@ -500,7 +569,98 @@ namespace ult::anim {
             s_threadUp = false;
         }
 
+        // ── Decoder thread ─────────────────────────────────────────────────────
+        // Claims s_back (Free -> Busy), decodes the next record into it and marks it Ready.
+        // The record stays in the ring until frame() pops it. Whoever holds the claim is the
+        // only one reading the ring.
+        void decoderMain(void*) {
+            while (!s_decQuit.load(std::memory_order_acquire)) {
+                u32 expected = kBackFree;
+                if (!s_backState.compare_exchange_strong(expected, kBackBusy, std::memory_order_acq_rel)) {
+                    waitSingle(waiterForUEvent(&s_decWake), 50'000'000ULL);
+                    continue;
+                }
+                u32 len = 0;
+                const u8* const rec = peek(len);
+                if (!rec) {                                        // reader is behind
+                    s_backState.store(kBackFree, std::memory_order_release);
+                    waitSingle(waiterForUEvent(&s_data), 10'000'000ULL);
+                    continue;
+                }
+                // Read the generation before the adjustments: if they change meanwhile, the
+                // generation changes too and frame() discards this decode.
+                const u32 gen = wallpaperGeneration.load(std::memory_order_acquire);
+                const WallAdj a = wallpaperBakedAdj;
+                const WallAdj* const adj = a.on ? &a : nullptr;
+                bool ok = true;
+                RowSpan span;
+                if (rec[0] != 0)
+                    ok = s_backFull ? decodeRecord<true>(s_back, rec, len, adj, &span)
+                                    : decodeRecord<false>(s_back, rec, len, adj, &span);
+                s_readySpan = span;
+                s_readyLen = len;
+                s_readyBad = !ok;
+                s_readyGen = gen;
+                s_backState.store(kBackReady, std::memory_order_release);
+                ueventSignal(&s_decReady);
+            }
+        }
+
+        // Raises the decoder to our priority so it exits promptly. Only free s_back when
+        // the render thread can no longer be inside frame().
+        void quitDecoder(bool freeBack) {
+            if (s_decUp) {
+                s_decQuit.store(true, std::memory_order_release);
+                ueventSignal(&s_decWake);
+                ueventSignal(&s_data);
+                s32 prio = 0x2C;
+                svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+                svcSetThreadPriority(s_decThread.handle, prio);
+                threadWaitForExit(&s_decThread);
+                threadClose(&s_decThread);
+                s_decUp = false;
+            }
+            if (freeBack && s_back) {
+                free(s_back);
+                s_back = nullptr;
+                s_backSize = 0;
+            }
+        }
+
+        // Returns false when there is no memory or thread for it; frame() then decodes itself.
+        bool startDecoder(bool full) {
+            if (limitedMemory || !(expandedMemory || furtherExpandedMemory)) return false;
+            const size_t bytes = wallpaperData.size();
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // A 672x1080 clip's back buffer is another 1.4 MB: only with room to spare (it is a
+            // speed-up; frame() decodes without it). 4 MB stays free for the frame's caches.
+            if (kW != 448 && ounceFreeHeapBytes() < bytes + (4u << 20)) return false;
+        #endif
+            s_back = static_cast<u8*>(aligned_alloc(64, (bytes + 63) & ~size_t(63)));
+            if (!s_back) return false;
+            s_backSize = bytes;
+            s_backFull = full;
+            memcpy(s_back, wallpaperData.data(), bytes);
+            s_syncGen = wallpaperGeneration.load(std::memory_order_acquire);
+            s_backState.store(kBackFree, std::memory_order_release);
+            s_decQuit.store(false, std::memory_order_release);
+
+            // Lowest priority, like the reader: it only uses time nothing else wants, on any core
+            // (the render thread and its row helpers, 0x3B, must never wait behind a decode).
+            const bool created = R_SUCCEEDED(pluginIdleThreadCreate(&s_decThread, decoderMain, nullptr, nullptr, 0x4000));
+            if (!created || R_FAILED(threadStart(&s_decThread))) {
+                if (created) threadClose(&s_decThread);
+                free(s_back);
+                s_back = nullptr;
+                s_backSize = 0;
+                return false;
+            }
+            s_decUp = true;
+            return true;
+        }
+
         void closeAll() {
+            quitDecoder(true);                                     // before the ring goes away
             quitReader();
 
             if (s_file) {
@@ -539,6 +699,9 @@ namespace ult::anim {
         if (!s_active.load(std::memory_order_acquire) || s_path.empty() || !s_ring) return;
 
         // The overlay is closing: no more reading ahead, so the write has the card to itself
+        // and the ring (used below) to itself. The saved state is the frame on screen, so a
+        // frame decoded ahead but not shown yet is decoded again on resume.
+        quitDecoder(false);
         quitReader();
 
     #if USING_LIVE_LOGGING_DIRECTIVE
@@ -682,8 +845,10 @@ namespace ult::anim {
     }
 
     void stopForPowerOff() {
-        // frame() stops decoding. The ring stays allocated: the render thread may be reading it.
+        // frame() stops decoding. The ring and s_back stay allocated: the render thread may
+        // still be reading them.
         s_active.store(false, std::memory_order_release);
+        quitDecoder(false);
         quitReader();
 
         if (s_file) {
@@ -691,6 +856,19 @@ namespace ult::anim {
             s_file = nullptr;
         }
     }
+
+#if defined(ULTRAHAND_OUNCE_BACKEND) && VI_LOGGING
+    // Into vi2.log: an animated wallpaper that found no room (drawn black until the next one)
+    static void animLogNoRoom(const char* what, u64 bytes) {
+        char line[128];
+        std::snprintf(line, sizeof(line), "[ultrahand] animated wallpaper: no room for its %s (%llu KiB, %llu KiB free)\n",
+                      what, static_cast<unsigned long long>(bytes / 1024),
+                      static_cast<unsigned long long>(ounceFreeHeapBytes() / 1024));
+        uhBackendLog(line);
+    }
+#else
+    #define animLogNoRoom(what, bytes) ((void)0)   // (the VI2 log: VI_LOGGING=1 only)
+#endif
 
     [[gnu::noinline]] bool startFromPath(const std::string& path, bool resume) {
         stop();
@@ -725,7 +903,10 @@ namespace ult::anim {
         memcpy(&s_maxRec, hdr + 16, 4);
         memcpy(&s_first, hdr + 20, 4);
 
-        if (w != kW || h != kH || !num || !den || !s_frames || s_maxRec < kKeyBytes || s_maxRec > (1u << 20)) {
+        // 448x720, or 672x1080 when the frame is (HiDPI; without it such a clip isn't played)
+        const bool sizeOk = (w == 448 && h == 720) || (wallpaperHiDPI && w == kHiWallW && h == kHiWallH);
+        if (sizeOk) setSize(w, h);
+        if (!sizeOk || !num || !den || !s_frames || s_maxRec < kKeyBytes || s_maxRec > (1u << 20)) {
             closeAll();
             return false;
         }
@@ -748,6 +929,38 @@ namespace ult::anim {
             s_ringSize = static_cast<u32>((want + 0xFFFFu) & ~u64(0xFFFFu));
         }
 
+        const bool full = fullColorWallpaper;
+        const size_t pictureBytes = size_t(kW) * kH * (full ? 3 : 2);
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // Switch 2 (no shared pool: plain malloc): the picture, the largest block (2.1 MB for a
+        // 672x1080 clip in full colour), is taken first, while the hole the last wallpaper left
+        // is still whole; the ring taken first could split it and leave no room for the picture
+        // (a black wallpaper). A ring that finds no room at its size is tried at its smallest.
+        if (!wallpaperData.resize(pictureBytes)) {               // no memory: no wallpaper
+            animLogNoRoom("picture", pictureBytes);
+            closeAll();
+            return false;
+        }
+        s_ring = static_cast<u8*>(glass::sharedAlloc(glass::PoolUser::Wallpaper, s_ringSize));
+        if (!s_ring) {
+            u64 least = 256u * 1024u;
+            if (least < u64(s_maxRec) + 8) least = u64(s_maxRec) + 8;
+            least = (least + 0xFFFFu) & ~u64(0xFFFFu);
+            if (least < s_ringSize) {
+                s_ringSize = static_cast<u32>(least);
+                s_ring = static_cast<u8*>(glass::sharedAlloc(glass::PoolUser::Wallpaper, s_ringSize));
+            }
+        }
+        if (!s_ring) {
+            animLogNoRoom("ring", s_ringSize);
+            closeAll();
+            wallpaperData.release();
+            setWallpaperBaked(kNoWallAdjust);
+            return false;
+        }
+        s_wPos.store(0);
+        s_rPos.store(0);
+    #else
         s_ring = static_cast<u8*>(glass::sharedAlloc(glass::PoolUser::Wallpaper, s_ringSize));   // the block shared with the glass
         if (!s_ring) {
             closeAll();
@@ -756,14 +969,15 @@ namespace ult::anim {
         s_wPos.store(0);
         s_rPos.store(0);
 
-        // Resume where the last overlay left off if its state matches. Otherwise decode the
-        // first frame (a KEY) right now, so the wallpaper is complete from the start, and the
-        // reader carries on from record 1 (read here together with this one's payload).
-        const bool full = fullColorWallpaper;
-        if (!wallpaperData.resize(size_t(kW) * kH * (full ? 3 : 2))) {   // no memory: no wallpaper
+        if (!wallpaperData.resize(pictureBytes)) {               // no memory: no wallpaper
             closeAll();
             return false;
         }
+    #endif
+
+        // Resume where the last overlay left off if its state matches. Otherwise decode the
+        // first frame (a KEY) right now, so the wallpaper is complete from the start, and the
+        // reader carries on from record 1 (read here together with this one's payload).
 
         // The adjustments are baked into every decoded block (image_fx.hpp)
         s8 want[WA_COUNT];
@@ -800,15 +1014,16 @@ namespace ult::anim {
 
         if (!s_eventInit) {
             ueventCreate(&s_space, true);
+            ueventCreate(&s_data, true);
+            ueventCreate(&s_decWake, true);
+            ueventCreate(&s_decReady, true);
             s_eventInit = true;
         }
         s_quit.store(false, std::memory_order_release);
 
-        // Lowest priority, preferring core 2 like the glass worker: it mostly waits on the
-        // SD card, and the ring holds a few hundred ms of frames.
-        bool created = R_SUCCEEDED(threadCreate(&s_thread, readerMain, nullptr, nullptr, 0x4000, 0x3F, 2));
-        if (created) svcSetThreadCoreMask(s_thread.handle, 2, 0xF);
-        else created = R_SUCCEEDED(threadCreate(&s_thread, readerMain, nullptr, nullptr, 0x4000, 0x3F, -2));
+        // Lowest priority, on any core (preferring core 2 on Switch 1, like the glass worker): it
+        // mostly waits on the SD card, and the ring holds a few hundred ms of frames.
+        const bool created = R_SUCCEEDED(pluginIdleThreadCreate(&s_thread, readerMain, nullptr, nullptr, 0x4000));
 
         if (!created || R_FAILED(threadStart(&s_thread))) {
             if (created) threadClose(&s_thread);
@@ -817,13 +1032,15 @@ namespace ult::anim {
         }
 
         s_threadUp = true;
+        startDecoder(full);                                        // on failure frame() decodes
         s_nextDueNs = 0;                                           // set by the first frame()
         s_active.store(true, std::memory_order_release);
 
     #if USING_LIVE_LOGGING_DIRECTIVE
-        if (ult::glassLog) glass::live::log("anim: playing %s (%u frames, %u/%u fps, ring %u KB), %s record %u",
+        if (ult::glassLog) glass::live::log("anim: playing %s (%u frames, %u/%u fps, ring %u KB), %s record %u, decoding %s",
                                             path.c_str(), s_frames, num, den, s_ringSize / 1024,
-                                            resumed ? "resumed at" : "from", resumed ? s_playIdx : 0u);
+                                            resumed ? "resumed at" : "from", resumed ? s_playIdx : 0u,
+                                            s_decUp ? "ahead (decoder thread)" : "on the render thread");
     #endif
         return true;
     }
@@ -854,11 +1071,134 @@ namespace ult::anim {
         // 30 fps lands on every second 60 Hz refresh instead of drifting.
         constexpr u64 kSlackNs = 8'000'000ULL;
 
+        // Decoder thread path: show the decoded frame when due, one frame per call
+        if (s_decUp) {
+            if (now + kSlackNs < s_nextDueNs) return;
+            if (s_backSize != wallpaperData.size()) return;
+
+            u32 state = s_backState.load(std::memory_order_acquire);
+            if (state == kBackBusy) {
+                // Started but preempted (it runs at the lowest priority): let it finish, for at
+                // most 4 ms (about a decode), rather than showing this frame a refresh late
+                const u64 until = now + 4'000'000ULL;
+                for (u64 t = now; state == kBackBusy && t < until; t = nowNs()) {
+                    waitSingle(waiterForUEvent(&s_decReady), until - t);
+                    state = s_backState.load(std::memory_order_acquire);
+                }
+            }
+            bool self = false;                                     // decoding it here instead
+            if (state != kBackReady) {
+                // Still Busy: hold this frame. Free: the decoder hasn't started it (no CPU time
+                // left over), so decode it here, as without the thread.
+                u32 expected = kBackFree;
+                if (state == kBackBusy ||
+                    !s_backState.compare_exchange_strong(expected, kBackRender, std::memory_order_acq_rel)) {
+                #if USING_LIVE_LOGGING_DIRECTIVE
+                    ++s_statUnder;
+                #endif
+                    return;
+                }
+                self = true;
+            }
+
+            const u32 gen = wallpaperGeneration.load(std::memory_order_acquire);
+            if (!self && (gen != s_syncGen || s_readyGen != s_syncGen)) {
+                // Wallpaper changed since s_back was copied (e.g. adjustments baked in):
+                // resync s_back and decode the same record again
+                memcpy(s_back, wallpaperData.data(), s_backSize);
+                s_syncGen = gen;
+                s_backState.store(kBackFree, std::memory_order_release);
+                ueventSignal(&s_decWake);
+                return;
+            }
+
+        #if USING_LIVE_LOGGING_DIRECTIVE
+            const u64 t0 = ult::glassLog ? armGetSystemTick() : 0;
+        #endif
+            u32 len = s_readyLen;
+            bool ok = !s_readyBad;
+            RowSpan span = s_readySpan;
+            if (self) {
+                const u8* const rec = peek(len);
+                if (!rec) {                                        // reader is behind
+                    s_backState.store(kBackFree, std::memory_order_release);
+                #if USING_LIVE_LOGGING_DIRECTIVE
+                    ++s_statUnder;
+                #endif
+                    return;
+                }
+                span = RowSpan{};
+                if (rec[0] != 0)
+                    ok = full ? decodeRecord<true>(wallpaperData.data(), rec, len, adj, &span)
+                              : decodeRecord<false>(wallpaperData.data(), rec, len, adj, &span);
+            }
+
+            // Malformed: keep the last frame
+            if (!ok) {
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                if (ult::glassLog) glass::live::log("anim: bad record, playback stopped");
+            #endif
+                s_active.store(false, std::memory_order_release);
+                closeAll();
+                return;
+            }
+
+            const s64 err = static_cast<s64>(now) - static_cast<s64>(s_nextDueNs);   // + late, - early
+            if (!span.empty()) {
+                // Only the rows the record changed: the rest of both buffers already match.
+                // Decoded here: s_back follows (all of it if the picture changed meanwhile).
+                const size_t rowBytes = s_backSize / kBH;
+                const size_t off = size_t(span.lo) * rowBytes;
+                const size_t n   = size_t(span.hi - span.lo + 1) * rowBytes;
+                if (!self)
+                    memcpy(wallpaperData.data() + off, s_back + off, n);
+                else if (gen == s_syncGen)
+                    memcpy(s_back + off, wallpaperData.data() + off, n);
+                else
+                    memcpy(s_back, wallpaperData.data(), s_backSize);
+                s_syncGen = wallpaperGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+                s_chgGen  = s_syncGen;
+                s_chgSpan = span;
+            } else if (self && gen != s_syncGen) {
+                memcpy(s_back, wallpaperData.data(), s_backSize);
+                s_syncGen = gen;
+            }
+            pop(len);
+            s_playOff += 4 + len;                                  // resume position
+            if (++s_playIdx == s_frames) {
+                s_playIdx = 0;
+                s_playOff = s_first;
+            }
+            s_backState.store(kBackFree, std::memory_order_release);
+            ueventSignal(&s_decWake);
+
+            // Same timing as the synchronous path below
+            if (err > static_cast<s64>(s_periodNs / 2)) s_nextDueNs = now + s_periodNs;
+            else s_nextDueNs += s_periodNs + err / 8;
+        #if USING_LIVE_LOGGING_DIRECTIVE
+            ++s_statFrames;
+            if (ult::glassLog) {
+                s_statDecNs += armTicksToNs(armGetSystemTick() - t0);
+                if (!s_statT0) s_statT0 = now;
+                else if (now - s_statT0 >= 5'000'000'000ULL) {
+                    glass::live::log("anim: %u frames in %lu ms, %lu us per frame on the render thread (decoded ahead), %u underruns",
+                                     s_statFrames, (unsigned long)((now - s_statT0) / 1'000'000ULL),
+                                     (unsigned long)(s_statDecNs / 1000 / (s_statFrames ? s_statFrames : 1)), s_statUnder);
+                    s_statFrames = s_statUnder = 0;
+                    s_statDecNs = 0;
+                    s_statT0 = now;
+                }
+            }
+        #endif
+            return;
+        }
+
     #if USING_LIVE_LOGGING_DIRECTIVE
         const u64 t0 = ult::glassLog ? armGetSystemTick() : 0;
     #endif
         bool changed = false;
         u32 decoded = 0;
+        RowSpan span;                                              // rows changed, all decodes
 
         while (now + kSlackNs >= s_nextDueNs && decoded < 3) {
             const s64 err = static_cast<s64>(now) - static_cast<s64>(s_nextDueNs);   // + late, - early
@@ -875,8 +1215,8 @@ namespace ult::anim {
             }
 
             if (rec[0] != 0) {
-                const bool ok = full ? decodeRecord<true>(wallpaperData.data(), rec, len, adj)
-                                     : decodeRecord<false>(wallpaperData.data(), rec, len, adj);
+                const bool ok = full ? decodeRecord<true>(wallpaperData.data(), rec, len, adj, &span)
+                                     : decodeRecord<false>(wallpaperData.data(), rec, len, adj, &span);
 
                 // Malformed: keep the last frame
                 if (!ok) {
@@ -914,8 +1254,11 @@ namespace ult::anim {
         #endif
         }
 
-        // Full colour: compose again
-        if (changed) wallpaperGeneration.fetch_add(1, std::memory_order_acq_rel);
+        // Full colour: compose again (only the rows that changed: changedRows)
+        if (changed) {
+            s_chgGen  = wallpaperGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+            s_chgSpan = span;
+        }
 
     #if USING_LIVE_LOGGING_DIRECTIVE
         // One line every ~5 s
@@ -932,6 +1275,15 @@ namespace ult::anim {
             }
         }
     #endif
+    }
+
+    bool changedRect(u32 gen, u32& x0, u32& x1, u32& y0, u32& y1) {
+        if (gen != s_chgGen || s_chgSpan.empty() || !s_active.load(std::memory_order_acquire)) return false;
+        x0 = s_chgSpan.clo * 4;
+        x1 = (s_chgSpan.chi + 1) * 4;
+        y0 = s_chgSpan.lo * 4;
+        y1 = (s_chgSpan.hi + 1) * 4;
+        return true;
     }
 
 } // namespace ult::anim

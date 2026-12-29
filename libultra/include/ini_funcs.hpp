@@ -60,6 +60,7 @@ namespace ult {
         std::string color;
         std::string show_version;
         std::string show_widget;
+        std::string system;      // ;system= in the header (before the first section)
 
         [[gnu::noinline]] PackageHeader();               // (ini_funcs.cpp: one copy, not one per use)
 
@@ -73,6 +74,7 @@ namespace ult {
             color.clear();
             show_version.clear();
             show_widget.clear();
+            system.clear();
         }
     };
     

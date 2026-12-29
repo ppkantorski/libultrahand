@@ -8,7 +8,8 @@ $(error "Please set DEVKITPRO in your environment. export DEVKITPRO=<path to>/de
 endif
 
 TOPDIR ?= $(CURDIR)
-include $(DEVKITPRO)/libnx/switch_rules
+# devkitPro's rules: Switch 1 with make, Switch 2 with make SWITCH2=1
+include ${TOPDIR}/lib/libultrahand/ultrahand_rules.mk
 
 
 #---------------------------------------------------------------------------------
@@ -136,6 +137,9 @@ LDFLAGS  += -flto=$(NPROC)
 # For Ensuring Parallel LTRANS Jobs w/ Clang, make -j6
 #CXXFLAGS += -flto -flto-jobs=6
 #LDFLAGS += -flto-jobs=6
+
+# Switch 2 settings (make SWITCH2=1); nothing changes for Switch 1
+include ${TOPDIR}/lib/libultrahand/ultrahand_switch2.mk
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing
@@ -272,7 +276,7 @@ all : $(OUTPUT).ovl
 $(OUTPUT).ovl: $(OUTPUT).elf $(OUTPUT).nacp 
 	@elf2nro $< $@ $(NROFLAGS)
 	@echo "built ... $(notdir $(OUTPUT).ovl)"
-	@printf 'ULTR' >> $@
+	@printf '$(ULTRA_SIGNATURE)' >> $@
 	@printf "Ultrahand signature has been added.\n"
 
 

@@ -113,6 +113,26 @@ namespace ult {
     
     
     /**
+     * @brief Paths nothing may delete or move away (see path_funcs.cpp): the SD card's root,
+     *        the top-level system and firmware folders, the console's content and saves, emuMMC
+     *        (but its album) and the files the firmware boots from. Compared without case;
+     *        a path with a "." or ".." segment is refused.
+     *
+     * @param path The path to check.
+     * @return True if the path is protected.
+     */
+    bool isProtectedPath(const std::string& path);
+
+    /**
+     * @brief Paths nothing may write over: a path with a "." or ".." segment, and on Switch 2
+     *        kaiHEN's own binaries (sdmc:/kaihen/bin/, sdmc:/kaihen/system.json).
+     *
+     * @param path The path to check.
+     * @return True if the path must not be written.
+     */
+    bool isProtectedWriteTarget(const std::string& path);
+
+    /**
      * @brief Deletes a file or directory.
      *
      * This function deletes the file or directory specified by `path`. It can delete both files and directories.

@@ -33,6 +33,18 @@ extern "C" TimeServiceType __nx_time_service_type;
 namespace ult {
 
 
+#ifdef ULTRAHAND_NO_CURL
+size_t DOWNLOAD_READ_BUFFER  = 32 * 1024;
+size_t DOWNLOAD_WRITE_BUFFER = 32 * 1024;
+size_t UNZIP_READ_BUFFER     = 32 * 1024;
+size_t UNZIP_WRITE_BUFFER    = 32 * 1024;
+std::atomic<bool> abortDownload(false);
+std::atomic<bool> abortUnzip(false);
+std::atomic<int>  downloadPercentage(-1);
+std::atomic<int>  unzipPercentage(-1);
+bool syncNtp(const std::string&) { return false; }
+bool downloadFile(const std::string&, const std::string&, bool, bool) { return false; }
+#else
 // Quick connectivity pre-check before spinning up curl
 static bool hasInternetAccess() {
     if (R_FAILED(nifmInitialize(NifmServiceType_User)))
@@ -490,6 +502,18 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
         downloadPercentage.store(100, std::memory_order_release);
     }
 
+    // Never written over (see isProtectedWriteTarget)
+    if (isProtectedWriteTarget(destination)) {
+        #if USING_LOGGING_DIRECTIVE
+        if (!disableLogging)
+            logMessage("Protected path, download not saved: " + destination);
+        #endif
+        deleteFileOrDirectory(tempFilePath);
+        if (!noPercentagePolling)
+            downloadPercentage.store(-1, std::memory_order_release);
+        return false;
+    }
+
     // CHECK FOR PROTECTED FILES AND ADD .ultra EXTENSION IF NEEDED
     if (PROTECTED_FILES.find(destination) != PROTECTED_FILES.end()) {
         destination += ".ultra";
@@ -505,6 +529,7 @@ bool downloadFile(const std::string& url, const std::string& toDestination, bool
     return true;
 }
 
+#endif // ULTRAHAND_NO_CURL
 
 /**
  * @brief Custom I/O function for opening files with larger buffer
@@ -781,6 +806,16 @@ bool unzipFile(const std::string& zipFilePath, const std::string& toDestination)
             extractedFilePath.erase(std::remove_if(it, extractedFilePath.end(), [](char c) {
                 return c == ':' || c == '*' || c == '?' || c == '\"' || c == '<' || c == '>' || c == '|';
             }), extractedFilePath.end());
+        }
+
+        // Never written over, or written outside the destination ("../" in the archive)
+        if (isProtectedWriteTarget(extractedFilePath)) {
+            #if USING_LOGGING_DIRECTIVE
+            if (!disableLogging)
+                logMessage("Protected path, not extracted: " + extractedFilePath);
+            #endif
+            result = unzGoToNextFile(zipFile);
+            continue;
         }
 
         // CHECK FOR PROTECTED FILES AND ADD .ultra EXTENSION IF NEEDED

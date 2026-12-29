@@ -22,8 +22,15 @@
 #include <glass.hpp>
 #include <animated.hpp>
 #include <image_fx.hpp>
+#include "module_funcs.hpp"
 #if IS_LAUNCHER_DIRECTIVE
 #include <zlib.h>   // PNG wallpapers (convertPngToRgba)
+#endif
+#ifdef ULTRAHAND_OUNCE_BACKEND
+#include <malloc.h>   // mallinfo (getCurrentHeapSize on Switch 2)
+#include "ounce_backend.h"
+extern "C" char* fake_heap_start;   // libnx: the heap newlib's malloc grows in
+extern "C" char* fake_heap_end;
 #endif
 
 //#include <cstdlib>
@@ -209,6 +216,10 @@ namespace ult {
             ++format;
             char pad = '\0';
             unsigned long width = 0;
+            // '-' (glibc / BSD): a number without its leading zeros or spaces ("%-d": "1", not "01")
+            const bool noPad = *format == '-';
+            if (noPad) ++format;
+            const size_t fieldStart = count;
 
             // POSIX-1.2008: '0' / '+' and a minimum width (used by %C %F %G %Y %v)
             if (*format == '0' || *format == '+') pad = *format++;
@@ -462,6 +473,14 @@ namespace ult {
                 default:
                     return 0;
             }
+            if (noPad) {   // (one digit at least)
+                size_t z = fieldStart;
+                while (z + 1 < count && (s[z] == '0' || s[z] == ' ')) ++z;
+                if (z > fieldStart) {
+                    memmove(&s[fieldStart], &s[z], count - z);
+                    count -= z - fieldStart;
+                }
+            }
 
             if (*format) ++format;
             else break;
@@ -615,7 +634,24 @@ namespace ult {
 
     std::string getBuildIdAsString() {
         u64 pid = 0;
-        if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) || R_FAILED(ldrDmntInitialize()))
+        if (R_FAILED(pmdmntGetApplicationProcessId(&pid)))
+            return NULL_STR;
+
+        u64 buildid;
+        char buildIdStr[17];
+    #if defined(__SWITCH2__)
+        // A homebrew loader's game: Lite Salt knows it (the process's modules are the loader's)
+        u64 tid = 0;
+        u8 id[32];
+        if (R_SUCCEEDED(pmdmntGetProgramId(&tid, pid)) && module::loadedBuildId(tid, id)) {
+            std::memcpy(&buildid, id, sizeof(u64));
+            if (!buildid) return NULL_STR;
+            snprintf(buildIdStr, sizeof(buildIdStr), "%016lX", __builtin_bswap64(buildid));
+            return std::string(buildIdStr);
+        }
+    #endif
+
+        if (R_FAILED(ldrDmntInitialize()))
             return NULL_STR;
         
         LoaderModuleInfo moduleInfos[2];
@@ -626,10 +662,8 @@ namespace ult {
         if (R_FAILED(rc) || count == 0)
             return NULL_STR;
         
-        u64 buildid;
         std::memcpy(&buildid, moduleInfos[1].build_id, sizeof(u64));
         
-        char buildIdStr[17];
         snprintf(buildIdStr, sizeof(buildIdStr), "%016lX", __builtin_bswap64(buildid));
         return std::string(buildIdStr);
     }
@@ -644,6 +678,20 @@ namespace ult {
         char tidStr[17];
         snprintf(tidStr, sizeof(tidStr), "%016lX", tid);
         return std::string(tidStr);
+    }
+
+    std::string getGameTitleIdAsString() {
+        std::string titleId = getTitleIdAsString();
+    #if defined(__SWITCH2__)
+        if (titleId != NULL_STR) {
+            if (const u64 game = module::loadedGame(std::strtoull(titleId.c_str(), nullptr, 16))) {
+                char tidStr[17];
+                snprintf(tidStr, sizeof(tidStr), "%016lX", game);
+                titleId = tidStr;
+            }
+        }
+    #endif
+        return titleId;
     }
 
     
@@ -706,7 +754,7 @@ namespace ult {
     bool useSwitch2Style = true;
     bool useFrostedGlass = false;
     std::atomic<bool> glassFallback{false};
-    u8 glassDarkness = 5;
+    u8 glassDarkness = kGlassDarknessDefault;
     u8 glassBlurRadius = 1;
     u8 glassRed = 0xFF, glassGreen = 0xFF, glassBlue = 0xFF;  // 0xFF: follow the theme
 #if USING_LIVE_LOGGING_DIRECTIVE
@@ -921,6 +969,9 @@ namespace ult {
     std::string BUTTON_HAPTICS;
     std::string TOUCH_HAPTICS;
     #if IS_LAUNCHER_DIRECTIVE
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+    std::string HOLD_C_TO_OPEN;
+    #endif
     std::string HOME_SHORTCUT;
     std::string NO_CONTROLLER_SLOT;
     #endif
@@ -951,6 +1002,8 @@ namespace ult {
     std::string VERSION_SETTINGS;
     std::string LABEL_COLORS;
     std::string SWITCH_2_STYLE;
+    std::string HIDPI;
+    std::string ON_LOCK_SCREEN;
     std::string UNIFORM_LOGO;
     std::string TEXT_BORDER;
     std::string LIGHT;
@@ -1027,6 +1080,8 @@ namespace ult {
     std::string SOUND_SUPPORT_ENABLED;
     std::string FULL_COLOR_SUPPORT_ENABLED;
     std::string FULL_COLOR_SUPPORT_DISABLED;
+    std::string IMAGE_QUALITY_DEGRADED;
+    std::string IMAGE_QUALITY_RESTORED;
     std::string EXIT_OVERLAY_SYSTEM;
     std::string ULTRAHAND_ABOUT;
     std::string ULTRAHAND_CREDITS_START;
@@ -1090,6 +1145,8 @@ namespace ult {
     #endif
 
     std::string INCOMPATIBLE_WARNING;
+    std::string SWITCH2_INCOMPATIBLE;
+    std::string SWITCH1_INCOMPATIBLE;
     std::string OVERLAY_DOES_NOT_EXIST;
     std::string SYSTEM_RAM;
     std::string FREE;
@@ -1268,6 +1325,9 @@ namespace ult {
     WallpaperBuffer wallpaperData;
 
     bool WallpaperBuffer::resize(size_t n) {
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        uhBackendWallpaperGone();   // full colour: the backend reads no frame's wallpaper from here
+    #endif
         if (n > m_cap) {
             release();
             m_data = static_cast<u8*>(glass::sharedAlloc(glass::PoolUser::Wallpaper, n));
@@ -1280,11 +1340,16 @@ namespace ult {
     }
 
     void WallpaperBuffer::release() {
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        if (m_data) uhBackendWallpaperGone();   // (see resize)
+    #endif
         glass::sharedFree(m_data);
         m_data = nullptr;
         m_size = m_cap = 0;
     }
     bool fullColorWallpaper = false;
+    bool wallpaperHiDPI = false;
+
     std::atomic<u32> wallpaperGeneration{0};
     std::atomic<bool> inPlot(false);
     
@@ -1471,6 +1536,91 @@ namespace ult {
         wallpaperAlpha.store(static_cast<s8>(a), std::memory_order_relaxed);
     }
 
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    // ---- 672x1080 wallpapers (Switch 2 HiDPI frame) ----
+    // The size of a file (-1: none)
+    static long wallpaperFileBytes(const std::string& path) {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) return -1;
+        const long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+        fclose(f);
+        return n;
+    }
+
+    // A 672x1080 RGBA8888 file into wallpaperData as 448x720 RGBA4444 (no HiDPI frame, or no
+    // memory for the larger picture). Every 3x3 pixels become 2x2, each the area average of
+    // what it covers (weights 4, 2, 2, 1 of 9); the adjustments go in as with loadWallpaperFile.
+    static void loadHidpiWallpaperScaled(const std::string& filePath) {
+        constexpr u32 SW = kHiWallW, DW = 448, DH = 720;
+        constexpr size_t kIn = size_t(SW) * 4 * 3, kOut = size_t(DW) * 4 * 2;   // 3 rows in, 2 out
+        // Full colour: 8-bit pre-multiplied RGB (as loadWallpaperFile), the adjustments baked in
+        // after the load (bakeLoadedWallpaper)
+        const bool full = fullColorWallpaper;
+        s8 t[WA_COUNT];
+        wallpaperAdjustTarget(t);
+        if (full) setWallpaperBaked(kNoWallAdjust);
+        else      setWallpaperBaked(t);
+        const WallAdj* const adj = (!full && wallpaperBakedAdj.on) ? &wallpaperBakedAdj : nullptr;
+        FILE* f = fopen(filePath.c_str(), "rb");
+        u8* const buf = static_cast<u8*>(malloc(kIn + kOut));
+        bool ok = f && buf && wallpaperData.resize(size_t(DW) * DH * (full ? 3 : 2));
+        if (f) setvbuf(f, nullptr, _IOFBF, 32768);
+        u8* dst = ok ? wallpaperData.data() : nullptr;
+        const uint8x8_t mask = vdup_n_u8(0xF0);
+        for (u32 y = 0; ok && y < DH; y += 2) {
+            if (fread(buf, 1, kIn, f) != kIn) { ok = false; break; }
+            const u8* const r0 = buf;
+            const u8* const r1 = buf + SW * 4;
+            const u8* const r2 = buf + SW * 8;
+            u8* const d0 = buf + kIn;
+            u8* const d1 = d0 + DW * 4;
+            for (u32 x = 0; x < DW; x += 2) {
+                const u32 sx = (x / 2) * 12, d = x * 4;   // 3 source px (12 bytes) per 2 out
+                for (u32 c = 0; c < 4; ++c) {
+                    const u32 p00 = r0[sx + c], p01 = r0[sx + 4 + c], p02 = r0[sx + 8 + c];
+                    const u32 p10 = r1[sx + c], p11 = r1[sx + 4 + c], p12 = r1[sx + 8 + c];
+                    const u32 p20 = r2[sx + c], p21 = r2[sx + 4 + c], p22 = r2[sx + 8 + c];
+                    d0[d + c]     = static_cast<u8>((4 * p00 + 2 * p01 + 2 * p10 + p11 + 4) / 9);
+                    d0[d + 4 + c] = static_cast<u8>((2 * p01 + 4 * p02 + p11 + 2 * p12 + 4) / 9);
+                    d1[d + c]     = static_cast<u8>((2 * p10 + p11 + 4 * p20 + 2 * p21 + 4) / 9);
+                    d1[d + 4 + c] = static_cast<u8>((p11 + 2 * p12 + 2 * p21 + 4 * p22 + 4) / 9);
+                }
+            }
+            if (full) {                                    // the two rows, pre-multiplied RGB
+                for (u32 i = 0; i < kOut; i += 32) {
+                    const uint8x8x4_t v = vld4_u8(d0 + i);
+                    auto pm = [&](uint8x8_t c) {          // c * a / 255, rounded
+                        const uint16x8_t t = vmull_u8(c, v.val[3]);
+                        return vrshrn_n_u16(vsraq_n_u16(t, t, 8), 8);
+                    };
+                    vst3_u8(dst, uint8x8x3_t{{ pm(v.val[0]), pm(v.val[1]), pm(v.val[2]) }});
+                    dst += 24;
+                }
+                continue;
+            }
+            // The two rows to RGBA4444 (as loadRGBA8888toRGBA4444), 8 px at a time
+            for (u32 i = 0; i < kOut; i += 32) {
+                uint8x8x4_t v = vld4_u8(d0 + i);
+                uint8x8x3_t c{{ v.val[0], v.val[1], v.val[2] }};
+                if (adj) wallAdj8(*adj, c);
+                const uint8x8_t lo = vorr_u8(vand_u8(c.val[0], mask), vshr_n_u8(c.val[1], 4));
+                const uint8x8_t hi = vorr_u8(vand_u8(c.val[2], mask), vshr_n_u8(v.val[3], 4));
+                vst2_u8(dst, uint8x8x2_t{{ lo, hi }});
+                dst += 16;
+            }
+        }
+        if (f) fclose(f);
+        free(buf);
+        if (!ok) {
+            wallpaperData.release();
+            setWallpaperBaked(kNoWallAdjust);
+        } else if (full) {
+            bakeLoadedWallpaper();
+        }
+        wallpaperGeneration.fetch_add(1, std::memory_order_acq_rel);
+    }
+#endif
+
     // Glass memory and wallpaper take turns in one block (glass::sharedAlloc): with glass off
     // and a wallpaper about to load, the glass memory goes first (it is taken back when glass
     // is switched on again).
@@ -1491,13 +1641,27 @@ namespace ult {
         if (readAdjust) setAdjustFromIni(ini);
         // An overlay's own wallpaper.uaw (UI override folder) comes first.
         if (!WALLPAPER_ANIM_OVERRIDE.empty() && anim::startFromPath(WALLPAPER_ANIM_OVERRIDE, resume)) return;
-        if (isFile(WALLPAPER_PATH)) loadWallpaperFile(WALLPAPER_PATH);
+        if (isFile(WALLPAPER_PATH)) {
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // The file's size says which it is: a 672x1080 wallpaper is drawn pixel for pixel on a
+            // HiDPI frame, and otherwise scaled to 448x720 as it is read (also when there is no
+            // memory for the larger one). A 448x720 one is upscaled as it is drawn.
+            if (wallpaperFileBytes(WALLPAPER_PATH) == long(kHiWallW) * kHiWallH * 4) {
+                if (wallpaperHiDPI) {
+                    loadWallpaperFile(WALLPAPER_PATH, kHiWallW, kHiWallH);
+                    if (!wallpaperData.empty()) return;
+                }
+                loadHidpiWallpaperScaled(WALLPAPER_PATH);
+                return;
+            }
+        #endif
+            loadWallpaperFile(WALLPAPER_PATH);
+        }
         else if (const std::string* animPath = iniValue(ini, "wallpaper", "animated")) anim::startFromPath(*animPath, resume);
     }
 
     // ---- wallpaper adjustments: where they are applied (image_fx.hpp) ----
     std::atomic<bool> wallpaperAdjustLive{false};
-    std::atomic<bool> wallpaperAdjustSpread{false};
     s8 wallpaperBaked[WA_COUNT] = {};
     WallAdj wallpaperBakedAdj{};
 
@@ -1530,6 +1694,13 @@ namespace ult {
     }
 
     static constexpr size_t kFullWallBytes = size_t(448) * 720 * 3;
+    // An 8-bit wallpaper's size: 448x720, or 672x1080 (Switch 2 HiDPI, full colour)
+    static inline bool fullWallSize(size_t n) {
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        if (n == size_t(kHiWallW) * kHiWallH * 3) return true;
+    #endif
+        return n == kFullWallBytes;
+    }
     static bool anyAdjustValues(const s8 (&v)[WA_COUNT]) {
         for (u32 i = 0; i < WA_COUNT; ++i) if (v[i]) return true;
         return false;
@@ -1538,9 +1709,9 @@ namespace ult {
     void bakeLoadedWallpaper() {
         s8 t[WA_COUNT];
         wallpaperAdjustTarget(t);
-        if (wallpaperData.size() != kFullWallBytes) { setWallpaperBaked(kNoWallAdjust); return; }
+        if (!fullWallSize(wallpaperData.size())) { setWallpaperBaked(kNoWallAdjust); return; }
         setWallpaperBaked(t);
-        wallAdjBuffer(wallpaperBakedAdj, wallpaperData.data(), kFullWallBytes / 3);
+        wallAdjBuffer(wallpaperBakedAdj, wallpaperData.data(), wallpaperData.size() / 3);
     }
 
     // Runs f with the wallpaper to itself (same handshake as reloadWallpaper: no frame
@@ -1575,12 +1746,14 @@ namespace ult {
         s8 t[WA_COUNT];
         wallpaperAdjustTarget(t);
         if (memcmp(t, wallpaperBaked, sizeof(t)) == 0) return;
-        const bool fourBit = !fullColorWallpaper && wallpaperData.size() == size_t(448) * 720 * 2;
-        if (!fourBit && wallpaperData.size() != kFullWallBytes) { setWallpaperBaked(kNoWallAdjust); return; }   // nothing drawn
+        // (4-bit: 448x720, or 672x1080 on a HiDPI frame)
+        const bool fourBit = !fullColorWallpaper && (wallpaperData.size() == size_t(448) * 720 * 2 ||
+                                                     wallpaperData.size() == size_t(kHiWallW) * kHiWallH * 2);
+        if (!fourBit && !fullWallSize(wallpaperData.size())) { setWallpaperBaked(kNoWallAdjust); return; }   // nothing drawn
         if (!anyAdjust(wallpaperBaked)) {                 // plain picture: bake in place
             setWallpaperBaked(t);
-            if (fourBit) wallAdjBuffer4444(wallpaperBakedAdj, wallpaperData.data(), size_t(448) * 720);
-            else         wallAdjBuffer(wallpaperBakedAdj, wallpaperData.data(), kFullWallBytes / 3);
+            if (fourBit) wallAdjBuffer4444(wallpaperBakedAdj, wallpaperData.data(), wallpaperData.size() / 2);
+            else         wallAdjBuffer(wallpaperBakedAdj, wallpaperData.data(), wallpaperData.size() / 3);
             return;
         }
         // Something else is baked in: the plain wallpaper again (a still one from the SD card,
@@ -1591,7 +1764,6 @@ namespace ult {
 
     void beginWallpaperAdjustEdit() {
         if (wallpaperAdjustLive.load(std::memory_order_acquire)) return;
-        wallpaperAdjustSpread.store(fullColorWallpaper && glass::gameOutOfFocus(), std::memory_order_release);   // (4-bit: drawWallpaper is spread already)
         withWallpaperLocked("live preview on", [] {
             wallpaperAdjustLive.store(true, std::memory_order_release);
             syncLocked(false);                            // target is now "none"
@@ -1963,7 +2135,18 @@ namespace ult {
     }
 
     bool setWallpaperFromPng(const std::string& pngPath) {
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // Switch 2: a 672x1080 PNG too (shown 1:1 with HiDPI, see loadCurrentWallpaper)
+        const bool hiPng = pngHeaderOk(pngPath, kHiWallW, kHiWallH);
+        if (!hiPng && !pngHeaderOk(pngPath, 448, 720)) return false;   // nothing touched
+        if (hiPng) {                                              // file first; the load picks the size
+            if (!convertPngToRgba(pngPath, WALLPAPER_PATH, kHiWallW, kHiWallH)) return false;
+            reloadWallpaper();
+            return true;
+        }
+    #else
         if (!pngHeaderOk(pngPath, 448, 720)) return false;       // nothing touched
+    #endif
         if (glassReplacesWallpaper() || limitedMemory) {          // not shown: file only
             if (!convertPngToRgba(pngPath, WALLPAPER_PATH)) return false;
             reloadWallpaper();
@@ -2021,7 +2204,11 @@ namespace ult {
         // Freed for the glass (they share one block): keep the last frame up until the glass
         // draws (at most 500 ms) instead of drawing a frame with neither (see the overlay loop).
         if (hadWallpaper && glassReplacesWallpaper())
+        #ifdef __SWITCH2__
+            glassStartPauseUntilNs.store(ult::nowNs() + 1'000'000'000ULL, std::memory_order_release);   // (the overlay changes layers first)
+        #else
             glassStartPauseUntilNs.store(ult::nowNs() + 500'000'000ULL, std::memory_order_release);
+        #endif
         
         // Reload the wallpaper unless frosted glass replaces it. A still image wins;
         // otherwise an animated wallpaper (.uaw), if one is set.
@@ -2242,15 +2429,44 @@ namespace ult {
         
         return 0;
     }
+#ifdef __SWITCH2__
+    
+    // Switch 2 has no TMP451 to read over I2C: ask the ts service (tsInitialize
+    // is done with the other services). The session is closed again, so nothing
+    // stays open in the loader's process.
+    static Result ReadTsTemperature(float *temperature, u32 deviceCode, bool integerOnly) {
+        TsSession session{};
+        Result res = tsOpenSession(&session, deviceCode);
+        if (R_FAILED(res))
+            return res;
+
+        float celsius = 0.0f;
+        res = tsSessionGetTemperature(&session, &celsius);
+        tsSessionClose(&session);
+        if (R_FAILED(res))
+            return res;
+
+        *temperature = integerOnly ? static_cast<float>(static_cast<s32>(celsius)) : celsius;
+        return 0;
+    }
+#endif
     
     // Function to get the SOC temperature
     Result ReadSocTemperature(float *temperature, bool integerOnly) {
+    #ifdef __SWITCH2__
+        return ReadTsTemperature(temperature, TsDeviceCode_LocationExternal, integerOnly);
+    #else
         return ReadTemperature(temperature, TMP451_SOC_TEMP_REG, TMP451_SOC_TMP_DEC_REG, integerOnly);
+    #endif
     }
     
     // Function to get the PCB temperature
     Result ReadPcbTemperature(float *temperature, bool integerOnly) {
+    #ifdef __SWITCH2__
+        return ReadTsTemperature(temperature, TsDeviceCode_LocationInternal, integerOnly);
+    #else
         return ReadTemperature(temperature, TMP451_PCB_TEMP_REG, TMP451_PCB_TMP_DEC_REG, integerOnly);
+    #endif
     }
     
     
@@ -2316,12 +2532,56 @@ namespace ult {
         }
     }
     
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    u64 ounceFreeHeapBytes() {
+        // Free = the heap malloc has not taken yet (its whole size less what it took:
+        // mallinfo().arena) plus what it took and holds free (fordblks).
+        const struct mallinfo mi = mallinfo();
+        const u64 heapBytes = (fake_heap_start && fake_heap_end > fake_heap_start)
+                              ? static_cast<u64>(fake_heap_end - fake_heap_start) : 0;
+        const u64 taken     = static_cast<u64>(mi.arena);
+        const u64 untouched = heapBytes > taken ? heapBytes - taken : 0;
+        return untouched + static_cast<u64>(mi.fordblks);
+    }
+#endif
+
     // Implementation
     OverlayHeapSize getCurrentHeapSize() {
         // Fast path: return cached value if already loaded
         if (heapSizeCache.initialized) {
             return heapSizeCache.cachedSize;
         }
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+
+        // Switch 2: heap_size.bin sizes nx-ovlloader's whole heap (32-64 MB), not the
+        // overlay's own, which is what is left of it. The memory Ultrahand really has is
+        // what is free now: the loader's heap less the display buffers, which the
+        // backend took before Ultrahand started. Its features follow that, rounded down
+        // to 2 MB (4 MB at least), as they follow the heap size on Switch 1.
+        {
+            const u64 freeBytes = ounceFreeHeapBytes();
+            constexpr u64 twoMB = 0x200000;
+            u64 size = (freeBytes / twoMB) * twoMB;
+            if (size < static_cast<u64>(OverlayHeapSize::Size_4MB))
+                size = static_cast<u64>(OverlayHeapSize::Size_4MB);
+        #ifdef ULTRAHAND_OUNCE_MIN_HEAP_MB
+            // The overlay asks for at least this (its Makefile): its features as with that
+            // heap, whatever is measured free.
+            if (size < static_cast<u64>(ULTRAHAND_OUNCE_MIN_HEAP_MB) * 0x100000)
+                size = static_cast<u64>(ULTRAHAND_OUNCE_MIN_HEAP_MB) * 0x100000;
+        #endif
+            heapSizeCache.cachedSize  = static_cast<OverlayHeapSize>(size);
+            heapSizeCache.initialized = true;
+        #if VI_LOGGING
+            char line[96];
+            std::snprintf(line, sizeof(line), "[ultrahand] memory free %llu KiB: treated as a %llu MB heap\n",
+                          static_cast<unsigned long long>(freeBytes / 1024),
+                          static_cast<unsigned long long>(size / (1024 * 1024)));
+            uhBackendLog(line);
+        #endif
+            return heapSizeCache.cachedSize;
+        }
+    #endif
         
         // Slow path: read from file (only happens once)
         FILE* f = fopen(ult::OVL_HEAP_CONFIG_PATH.c_str(), "rb");
@@ -2367,8 +2627,12 @@ namespace ult {
         
         // Update cache on successful write
         if (success) {
+        #ifndef ULTRAHAND_OUNCE_BACKEND
+            // (Switch 2: the file is nx-ovlloader's whole heap; the cache stays the
+            // memory measured free, which the features follow.)
             heapSizeCache.cachedSize = heapSize;
             heapSizeCache.initialized = true;
+        #endif
 
             // Create reloading flag to indicate this was an intentional restart
             ult::createDirectory(ult::FLAGS_PATH);
@@ -2419,8 +2683,32 @@ namespace ult {
         return success;
     }
 
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    // (kaiHEN's loader may give no loader info)
+    const std::string loaderInfo = []() -> std::string {
+        const char* info = envGetLoaderInfo();
+        return (info && info[0]) ? std::string(info) : std::string("nx-ovlloader");
+    }();
+#else
     const std::string loaderInfo = envGetLoaderInfo();
+#endif
     std::string loaderTitle = extractTitle(loaderInfo);
+
+    std::string loaderVersion() {
+    #if defined(__SWITCH2__)
+        // Read once found (the SD card may not be mounted yet on an early call: asked again)
+        static std::string s_version;
+        if (s_version.empty())
+        {
+            s_version = cleanVersionLabel(ult::module::version("nx-ovlloader", "nx-ovlloader"));
+            if (s_version.empty())   // (up to 2.0.4 its plugin was "ovll")
+                s_version = cleanVersionLabel(ult::module::version("ovll", "nx-ovlloader"));
+        }
+        if (!s_version.empty())
+            return s_version;
+    #endif
+        return cleanVersionLabel(loaderInfo);
+    }
 
     bool expandedMemory = false;
     bool furtherExpandedMemory = false;

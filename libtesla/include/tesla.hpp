@@ -65,7 +65,30 @@
 #include <ultra.hpp>
 #include <image_fx.hpp>   // wallpaper adjustments (composeFullColor live preview)
 #include <switch.h>
+#include <plugin_cores.h>   // which cores the threads go on
 #include <arm_neon.h>
+#ifdef ULTRAHAND_OUNCE_BACKEND
+#include <cstdarg>
+#include <cstdio>
+#include "ounce_backend.h"
+#include "s1_ext_boxes.hpp"
+namespace tsl {
+    // Switch 2 text is laid out and sized as on Switch 1. Every Switch 1 shared font is
+    // drawn at font size / units-per-em (its ascent - descent is its em: 901 + 123 = 1024),
+    // and its metrics are the standard font's: ascent 901, descent -123, no line gap, per
+    // 1024. Switch 2's fonts are measured differently, which moved and resized all text.
+    // The standard font also gets its capitals to Switch 1's height (807 / 1024 em):
+    // ounceStdScale, against its own em, set by initFonts for the font data at ounceStdData.
+    inline constexpr float kS1Ascent  = 901.0f / 1024.0f;
+    inline constexpr float kS1Descent = -123.0f / 1024.0f;
+    inline constexpr float kS1CapH    = 807.0f / 1024.0f;
+    inline const unsigned char* ounceStdData = nullptr;
+    inline float ounceStdScale = 1.0f;
+    // The extended font's (buttons, icons) data: its glyphs are placed and sized to Switch 1's
+    // (s1_ext_boxes.hpp), whose shapes overlays lay out around (UltraGB's on-screen buttons).
+    inline const unsigned char* ounceExtData = nullptr;
+}
+#endif
 
 #include <strings.h>
 #include <math.h>
@@ -252,6 +275,8 @@ inline void signalSound()    { leventSignal(&soundEvent); }
 inline void signalFeedback() { leventSignal(&hapticsEvent); leventSignal(&soundEvent); }
 
 inline std::atomic<bool> feedbackPollerStop{false};
+// The input thread has tried to start audio (the sound thread's first sound waits for it)
+inline std::atomic<bool> soundStartupDone{false};
 //inline std::atomic<bool> hidReinitInProgress{false};
 
 // ─── Shallow-sleep coordination ───────────────────────────────────────────────
@@ -350,7 +375,9 @@ inline bool feedbackFromTouch() {
 __attribute__((noinline)) static void triggerFeedbackImpl(
         std::atomic<bool>& rumble, std::atomic<bool>& sound) {
     rumble.store(true, std::memory_order_release);
-    sound.store(true, std::memory_order_release);
+    // (once the next overlay is on its way, the feedback is that one's: no second sound from here)
+    if (!ult::launchingOverlay.load(std::memory_order_acquire))
+        sound.store(true, std::memory_order_release);
     signalFeedback();
 }
 // Steps made while a direction is held play the lighter hold sound.
@@ -421,6 +448,35 @@ bool detectLNY2FromBuffers(const uint8_t* frontBuf, size_t frontReadSize,
 bool usingLNY2(const std::string& filePath);
 
 /**
+ * @brief Checks if an overlay is a Switch 2 build (ends with the "ULTR2" signature).
+ *
+ * @param filePath The path to the overlay file.
+ * @return true if the last 5 bytes of the file are "ULTR2", false otherwise.
+ * Defined in tesla.cpp.
+ */
+bool usingULTR2(const std::string& filePath);
+
+/**
+ * @brief Checks if an overlay can be launched.
+ *
+ * Switch 2 requires the ULTR2 signature. Switch 1 (AMS v1.10+) requires LNY2.
+ */
+inline bool overlaySupported(const std::string& filePath) {
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    return usingULTR2(filePath);
+#else
+    return usingLNY2(filePath);
+#endif
+}
+
+// Force support is not available on Switch 2 (Switch 1 overlays cannot run there).
+#ifdef ULTRAHAND_OUNCE_BACKEND
+inline constexpr bool forceSupportAllowed = false;
+#else
+inline constexpr bool forceSupportAllowed = true;
+#endif
+
+/**
  * @brief Checks if the current AMS version is at least the specified version.
  *
  * @param major Minimum major version required
@@ -437,7 +493,12 @@ inline bool amsVersionAtLeast(uint8_t major, uint8_t minor, uint8_t patch) {
     return ((packed_version >> 40) & 0xFFFFFF) >= static_cast<u32>((major << 16) | (minor << 8) | patch);
 }
 
+// Set at startup on AMS v1.10+. Always set on Switch 2, where every overlay is checked for ULTR2.
+#ifdef ULTRAHAND_OUNCE_BACKEND
+inline bool requiresLNY2 = true;
+#else
 inline bool requiresLNY2 = false;
+#endif
 
 
 // Page scroll memory: a page rebuilt by a swap comes back where it was scrolled (on by default;
@@ -521,6 +582,55 @@ namespace tsl {
         constexpr inline Color() : rgba(0) {}
         constexpr inline Color(u16 raw) : rgba(raw) {}
         constexpr inline Color(u8 r, u8 g, u8 b, u8 a) : r(r), g(g), b(b), a(a) {}
+    };
+
+    // The frame the UI is drawn into is RGBA8888 instead of RGBA4444 (Switch 2, when the memory
+    // allows: see Renderer::init). Colours are still given as tsl::Color (each 4-bit step x 17), but
+    // edges, blends, fades and gradients get 256 levels instead of 16. Same pixel order in both
+    // (Renderer::getPixelOffset), 4 bytes a pixel instead of 2.
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    inline bool g_canvas8 = false;
+#else
+    constexpr bool g_canvas8 = false;
+#endif
+
+    // RGBA8888 blending (R in the low byte)
+    namespace px8 {
+        constexpr inline u32 expand(const u16 c) {   // each channel x 17
+            const u32 v = (c & 0xFu) | (c & 0xF0u) << 4 | (c & 0xF00u) << 8 | (c & 0xF000u) << 12;
+            return v * 17u;
+        }
+        constexpr inline u32 pack(u32 r, u32 g, u32 b, u32 a) { return r | g << 8 | b << 16 | a << 24; }
+        // The nearest tsl::Color (what an RGBA4444 frame draws)
+        constexpr inline u16 nearest4(const u32 c) {
+            const auto n = [](u32 v) { return (v + 8u) / 17u; };
+            return static_cast<u16>(n(c & 255u) | n(c >> 8 & 255u) << 4 | n(c >> 16 & 255u) << 8 | n(c >> 24) << 12);
+        }
+        inline u64 __attribute__((always_inline)) spread(u64 v) {   // 4 bytes -> 4 x 16 bits
+            v = (v | v << 16) & 0x0000FFFF0000FFFFull;
+            return (v | v << 8) & 0x00FF00FF00FF00FFull;
+        }
+        // rgb over dst at alpha a (0..255): each channel round((dst (255 - a) + colour a) / 255), the
+        // alpha a + round(dst.a (255 - a) / 255), as the 4-bit blends. A lane stays below 2^16.
+        inline u32 __attribute__((always_inline)) blend(const u32 dst, const u32 rgb, const u32 a) {
+            const u64 t = spread(dst) * (255u - a) + spread(rgb | 0xFF000000u) * a + 0x0080008000800080ull;
+            u64 q = (t + (t >> 8 & 0x00FF00FF00FF00FFull)) >> 8 & 0x00FF00FF00FF00FFull;
+            q |= q >> 8;
+            return static_cast<u32>((q & 0xFFFFu) | (q >> 16 & 0xFFFF0000u));
+        }
+        // The same rounding for 8 lanes
+        inline uint8x8_t __attribute__((always_inline)) div255(const uint16x8_t t) {
+            return vrshrn_n_u16(vrsraq_n_u16(t, t, 8), 8);
+        }
+    }
+
+    // A colour with its 8-bit value when it has one (c8 != 0: the colour wheel's): opaque
+    struct Ink {
+        Color c;
+        u32   c8 = 0;
+        constexpr inline Ink(const Color& c) : c(c) {}
+        constexpr inline Ink(const Color& c, u32 c8) : c(c), c8(c8) {}
+        constexpr inline operator Color() const { return c; }
     };
     
     struct TempGradientRange {
@@ -762,7 +872,11 @@ namespace tsl {
         base[2] = c0[2] + (c1[2] - c0[2]) * f;
     }
 
-    static inline Color switch2WheelDither(const float base[3], s32 px, s32 py) noexcept {
+    static inline Ink switch2WheelDither(const float base[3], s32 px, s32 py) noexcept {
+        if (g_canvas8) {   // 256 levels: no dithering needed
+            const auto q = [](float v) { return static_cast<u32>(std::max(0.0f, std::min(255.0f, v * 17.0f + 0.5f))); };
+            return Ink(Color(0xFFFFu), px8::pack(q(base[0]), q(base[1]), q(base[2]), 255u));
+        }
         // --- Ordered (Bayer 4x4) dither for smooth gradients -----------------
         // RGBA4444 has only 16 levels per channel; without dithering, a 200px
         // gradient produces a visible band every ~11px. The Bayer matrix shifts
@@ -787,7 +901,7 @@ namespace tsl {
         return Color(r, g, b, 0xF);
     }
 
-    static Color switch2WheelColorFromS(const Switch2Wheel& w, float s, s32 px, s32 py) noexcept {
+    static Ink switch2WheelColorFromS(const Switch2Wheel& w, float s, s32 px, s32 py) noexcept {
         float base[3];
         switch2WheelBaseFromS(w, s, base);
         return switch2WheelDither(base, px, py);
@@ -913,7 +1027,7 @@ namespace tsl {
         return s;
     }
 
-    static inline Color switch2WheelColorAt(
+    static inline Ink switch2WheelColorAt(
             const Switch2Wheel& w,
             s32 px, s32 py,
             s32 cxL, s32 cxR, s32 ccyT, s32 ccyB, s32 Ri) noexcept {
@@ -925,7 +1039,7 @@ namespace tsl {
     // matching the same phase convention (s=0 at 225deg UL diagonal) as the rect
     // sampler -- so the circle handle and the surrounding rounded-rect border
     // share one Switch2Wheel and their colour crosshairs stay in sync.
-    static inline Color switch2WheelColorAtCircle(
+    static inline Ink switch2WheelColorAtCircle(
             const Switch2Wheel& w, s32 px, s32 py, s32 cx, s32 cy) noexcept {
         const float dx = static_cast<float>(px - cx);
         const float dy = static_cast<float>(py - cy);
@@ -1016,7 +1130,7 @@ namespace tsl {
         return s;
     }
 
-    static inline Color switch2WheelColorAtPill(
+    static inline Ink switch2WheelColorAtPill(
             const Switch2Wheel& w,
             s32 px, s32 py,
             s32 cxL, s32 cxR, s32 ccyT, s32 ccyB) noexcept {
@@ -1164,6 +1278,7 @@ namespace tsl {
     inline bool overrideBackButton = false; // for properly overriding the automatic "go back" functionality of KEY_B button presses
     inline bool disableHiding = false; // for manually disabling the hide overlay functionality
     inline std::atomic<bool> homeButtonPressedInGame{false}; ///< Set by the background poller when home fires during a game session (disableHiding=true); consumed each frame by the player GUI to release foreground.
+    inline std::atomic<bool> powerButtonPressedInGame{false}; ///< Set by the background poller when power fires during a game session (disableHiding=true); consumed by the player GUI (UltraGB pauses the game).
 
     // Theme color variable definitions — defined once in tesla.cpp
     extern Color logoColor1;
@@ -1409,9 +1524,13 @@ namespace tsl {
          */
         template<typename F>
         [[gnu::noinline]] static inline void doWithSmSession(F f) {
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            f();
+        #else
             smInitialize();
             f();
             smExit();
+        #endif
         }
         
         /**
@@ -1651,6 +1770,14 @@ namespace tsl {
 
     // Renderer
     
+    // HiDPI drawing (Switch 2): compiled in where the VI2 backend is and the overlay does not opt
+    // out (ULTRAHAND_NO_HIDPI: it writes the framebuffer itself). See Renderer::s_hidpi.
+    #if defined(ULTRAHAND_OUNCE_BACKEND) && !defined(ULTRAHAND_NO_HIDPI)
+        #define TSL_HIDPI 1
+    #else
+        #define TSL_HIDPI 0
+    #endif
+
     namespace gfx {
         TESLA_OPT_SPEED_PUSH
 
@@ -1664,6 +1791,10 @@ namespace tsl {
 
         // Forward declarations
         class Renderer;
+
+        // RGBA8888 (straight alpha) resized to dw x dh: an area average where it shrinks, bilinear
+        // where it grows. dst: dw * dh * 4 bytes. (Slow: for when an image is loaded.)
+        void resampleRGBA8888(const u8* src, u32 sw, u32 sh, u8* dst, u32 dw, u32 dh);
 
         inline static std::shared_mutex s_translationCacheMutex;
 
@@ -1765,6 +1896,7 @@ namespace tsl {
                 u8 *glyphBmp;
                 int width, height;
                 u32 codepoint = 0;
+                float shiftX = 0.0f, shiftY = 0.0f;   // its outline's offset in pixels (stbtt's shift)
                 // Outline coverage for the banner logo, built on first use (glyphOutline); its box
                 // (outlineX/Y) is relative to the pen, like bounds.
                 mutable u8 *outlineBmp = nullptr;
@@ -1789,6 +1921,7 @@ namespace tsl {
                     , width(other.width), height(other.height), codepoint(other.codepoint), outlineBmp(other.outlineBmp)
                     , outlineX(other.outlineX), outlineY(other.outlineY), outlineW(other.outlineW), outlineH(other.outlineH)
                     , border(std::move(other.border)) {
+                    shiftX = other.shiftX; shiftY = other.shiftY;
                     memcpy(bounds, other.bounds, sizeof(bounds));
                     other.glyphBmp = nullptr;
                     other.outlineBmp = nullptr;
@@ -1810,6 +1943,8 @@ namespace tsl {
                         glyphBmp     = other.glyphBmp;
                         width        = other.width;
                         height       = other.height;
+                        shiftX       = other.shiftX;
+                        shiftY       = other.shiftY;
                         memcpy(bounds, other.bounds, sizeof(bounds));
                         other.glyphBmp = nullptr;
                     }
@@ -1831,6 +1966,15 @@ namespace tsl {
                 FontMetrics() : ascent(0), descent(0), lineGap(0), lineHeight(0), font(nullptr), fontSize(0.0f) {}
         
                 FontMetrics(stbtt_fontinfo* f, float size) : font(f), fontSize(size) {
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    if (font) {   // Switch 1's metrics (see tsl::kS1Ascent), as Switch 1 rounds them
+                        ascent     = static_cast<int>(901.0f * (fontSize / 1024.0f));
+                        descent    = static_cast<int>(-123.0f * (fontSize / 1024.0f));
+                        lineGap    = 0;
+                        lineHeight = ascent - descent + lineGap;
+                        return;
+                    }
+                #endif
                     if (font) {
                         stbtt_GetFontVMetrics(font, &ascent, &descent, &lineGap);
                         const float scale = stbtt_ScaleForPixelHeight(font, fontSize);
@@ -1856,7 +2000,8 @@ namespace tsl {
         
             static constexpr size_t MAX_CACHE_SIZE              = 600;
             static constexpr size_t CLEANUP_THRESHOLD           = 500;
-            static constexpr size_t MAX_NOTIFICATION_CACHE_SIZE = 200;
+            // HiDPI keeps two glyphs per character (1x to measure, 1.5x to draw)
+            static constexpr size_t MAX_NOTIFICATION_CACHE_SIZE = TSL_HIDPI ? 400 : 200;
         
             inline static stbtt_fontinfo* s_stdFont     = nullptr;
             inline static stbtt_fontinfo* s_localFont   = nullptr;
@@ -1925,15 +2070,15 @@ namespace tsl {
                 StringHold(const StringHold&) = delete;
                 StringHold& operator=(const StringHold&) = delete;
 
-                const Glyph* get(u32 character, bool monospace, u32 fontSize, bool notification) {
+                const Glyph* get(u32 character, bool monospace, u32 fontSize, bool notification, bool phys = false) {
                     auto& cache = notification ? s_notificationGlyphCache : s_sharedGlyphCache;
                     if (s_initialized) {
-                        const auto it = cache.find(generateCacheKey(character, monospace, fontSize));
+                        const auto it = cache.find(generateCacheKey(character, monospace, fontSize) | (phys ? kPhysKey : 0ULL));
                         if (it != cache.end()) return it->second.get();
                     }
                     s_cacheMutex.unlock_shared(); m_held = false;
                     m_miss = getOrCreateGlyphInternal(character, monospace, fontSize,
-                                                      notification ? CacheType::Notification : CacheType::Regular);
+                                                      notification ? CacheType::Notification : CacheType::Regular, phys);
                     s_cacheMutex.lock_shared(); m_held = true;
                     return m_miss.get();
                 }
@@ -1960,8 +2105,12 @@ namespace tsl {
             };
         private:
         
-            static std::shared_ptr<Glyph> getOrCreateGlyphInternal(u32 character, bool monospace, u32 fontSize, CacheType cacheType) {
-                const u64 key = generateCacheKey(character, monospace, fontSize);
+            // phys: the glyph rasterised at 1.5x the size (HiDPI; its own cache key, kPhysKey)
+            static constexpr u64 kPhysKey = 1ULL << 62;
+            static std::shared_ptr<Glyph> getOrCreateGlyphInternal(u32 character, bool monospace, u32 fontSize, CacheType cacheType,
+                                                                   bool phys = false) {
+                const u64 key = generateCacheKey(character, monospace, fontSize) | (phys ? kPhysKey : 0ULL);
+                const float fs = phys ? static_cast<float>(fontSize) * 1.5f : static_cast<float>(fontSize);
                 auto& targetCache = (cacheType == CacheType::Notification)
                                   ? s_notificationGlyphCache : s_sharedGlyphCache;
         
@@ -1988,19 +2137,50 @@ namespace tsl {
                 glyph->currFont = selectFontForCharacterUnsafe(character);
                 if (!glyph->currFont) return nullptr;
         
-                glyph->currFontSize = stbtt_ScaleForPixelHeight(glyph->currFont, fontSize);
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // As Switch 1 sizes its fonts (see tsl::kS1Ascent): per em, the standard
+                // font's capitals at Switch 1's height
+                glyph->currFontSize = stbtt_ScaleForMappingEmToPixels(glyph->currFont, fs) *
+                                      (glyph->currFont->data == tsl::ounceStdData ? tsl::ounceStdScale : 1.0f);
+            #else
+                glyph->currFontSize = stbtt_ScaleForPixelHeight(glyph->currFont, fs);
+            #endif
                 glyph->codepoint = character;
         
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // An extended-font glyph (a button, an icon) where Switch 1 has it: the height of
+                // Switch 1's (s1_ext_boxes.hpp) and centred on its box, with its advance.
+                // Overlays lay out around those boxes; Switch 2's own differ in size and place.
+                const s1ext::Box* s1 = (glyph->currFont->data == tsl::ounceExtData && !monospace)
+                                       ? s1ext::find(character) : nullptr;
+                if (s1) {
+                    int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+                    if (stbtt_GetCodepointBox(glyph->currFont, static_cast<int>(character), &bx0, &by0, &bx1, &by1) &&
+                        by1 > by0 && bx1 > bx0) {
+                        const float px1 = fs / s1ext::kUpem;   // Switch 1: pixels per its font unit
+                        const float s   = static_cast<float>(s1->y1 - s1->y0) * px1 / static_cast<float>(by1 - by0);
+                        glyph->currFontSize = s;
+                        glyph->shiftX = (s1->x0 + s1->x1) * 0.5f * px1 - (bx0 + bx1) * 0.5f * s;
+                        glyph->shiftY = (by0 + by1) * 0.5f * s - (s1->y0 + s1->y1) * 0.5f * px1;
+                    } else {
+                        s1 = nullptr;
+                    }
+                }
+            #endif
                 stbtt_GetCodepointBitmapBoxSubpixel(glyph->currFont, character,
-                    glyph->currFontSize, glyph->currFontSize, 0, 0,
+                    glyph->currFontSize, glyph->currFontSize, glyph->shiftX, glyph->shiftY,
                     &glyph->bounds[0], &glyph->bounds[1], &glyph->bounds[2], &glyph->bounds[3]);
         
                 s32 yAdvance = 0;
                 stbtt_GetCodepointHMetrics(glyph->currFont, monospace ? 'W' : character,
                                            &glyph->xAdvance, &yAdvance);
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                if (s1)   // Switch 1's advance, in this glyph's units (advance x currFontSize)
+                    glyph->xAdvance = static_cast<int>(s1->adv * (fs / s1ext::kUpem) / glyph->currFontSize + 0.5f);
+            #endif
         
-                glyph->glyphBmp = stbtt_GetCodepointBitmap(glyph->currFont,
-                    glyph->currFontSize, glyph->currFontSize, character,
+                glyph->glyphBmp = stbtt_GetCodepointBitmapSubpixel(glyph->currFont,
+                    glyph->currFontSize, glyph->currFontSize, glyph->shiftX, glyph->shiftY, character,
                     &glyph->width, &glyph->height, nullptr, nullptr);
         
                 targetCache[key] = glyph;
@@ -2152,6 +2332,117 @@ namespace tsl {
 
         static std::pair<int, int> getUnderscanPixels();
 
+    #if USING_LIVE_LOGGING_DIRECTIVE
+        // Live log: ticks the helper threads ran on each core (frame log, per frame)
+        inline std::atomic<u64> s_helperCoreTicks[PLUGIN_CORE_COUNT] = {};
+    #endif
+
+        // Shared drawing of a full-colour frame: the calling thread draws too, and three helpers (kept
+        // asleep between frames, priority 0x3B, any core) take pieces beside it. A helper that gets no
+        // time from the game takes none and isn't waited for: only those that joined while the job was
+        // open are. Measured on Switch 1 against the calling thread alone / four threads it only waits
+        // for: glass over a game 5.2 / 4.4 / 3.7 ms, slowest 5% 7.9 / 8.3 / 7.4 ms.
+        struct DrawHelpers {
+            using Job = void (*)(const void* ctx, u32 piece, u32 who);
+            struct Arg { DrawHelpers* h; u32 i; };
+            static constexpr u32 kCount = 3, kShut = 1u << 31;
+            static constexpr size_t kStack = 0x2000;   // (see Renderer::kHelperStackSize)
+
+            Thread threads[kCount];
+            UEvent go[kCount];
+            Arg args[kCount];
+            u8* stacks = nullptr;
+            u32 up = 0;                                // helpers running
+            bool tried = false;
+            std::atomic<bool> quit{false};
+            std::atomic<u32> in{kShut};                // how many are in the job; kShut: not open (any more)
+            std::atomic<u32> next{0};                  // the next piece
+            Semaphore out;                             // the last one in left after it was shut
+            Job job = nullptr;
+            const void* ctx = nullptr;
+            u32 pieces = 0;
+
+            void take(u32 who) {
+                for (u32 i; (i = next.fetch_add(1, std::memory_order_relaxed)) < pieces;)
+                    job(ctx, i, who);
+            }
+
+            static void helperMain(void* p) {
+                DrawHelpers& h = *static_cast<Arg*>(p)->h;
+                const u32 i = static_cast<Arg*>(p)->i;
+            #if USING_LIVE_LOGGING_DIRECTIVE
+                u64 ran[PLUGIN_CORE_COUNT] = {};
+            #endif
+                for (;;) {
+                    waitSingle(waiterForUEvent(&h.go[i]), UINT64_MAX);
+                    if (h.quit.load(std::memory_order_acquire)) return;
+                    u32 in = h.in.load(std::memory_order_acquire);
+                    while (!(in & kShut) && !h.in.compare_exchange_weak(in, in + 1u, std::memory_order_acq_rel)) {}
+                    if (in & kShut) continue;          // (too late for it)
+                    h.take(1u + i);
+                #if USING_LIVE_LOGGING_DIRECTIVE
+                    if (ult::glassLog)
+                        for (u64 c = 0; c < PLUGIN_CORE_COUNT; ++c) {
+                            u64 v = 0;
+                            if (R_FAILED(svcGetInfo(&v, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, c))) continue;
+                            s_helperCoreTicks[c].fetch_add(v - ran[c], std::memory_order_relaxed);
+                            ran[c] = v;
+                        }
+                #endif
+                    if (h.in.fetch_sub(1u, std::memory_order_acq_rel) == (kShut | 1u)) semaphoreSignal(&h.out);
+                }
+            }
+
+            // Without them (one core only, no memory, thread limit) the calling thread draws it all
+            void start() {
+                tried = true;
+                const u32 cores = pluginCores();
+                if (!(cores & (cores - 1u))) return;
+                stacks = static_cast<u8*>(aligned_alloc(0x1000, kCount * kStack));
+                if (!stacks) return;
+                semaphoreInit(&out, 0);
+                quit.store(false, std::memory_order_release);
+                for (; up < kCount; ++up) {
+                    args[up] = { this, up };
+                    ueventCreate(&go[up], true);
+                    if (R_FAILED(threadCreate(&threads[up], helperMain, &args[up], stacks + up * kStack, kStack,
+                                              pluginPriority(0x3B), -2))) return;
+                    pluginThreadFloat(threads[up].handle, cores);
+                    if (R_FAILED(threadStart(&threads[up]))) { threadClose(&threads[up]); return; }
+                }
+            }
+
+            // Before the overlay ends (no job is running)
+            void stop() {
+                quit.store(true, std::memory_order_release);
+                for (u32 i = 0; i < up; ++i)
+                    ueventSignal(&go[i]);
+                for (u32 i = 0; i < up; ++i) {
+                    threadWaitForExit(&threads[i]);
+                    threadClose(&threads[i]);
+                }
+                up = 0;
+                free(stacks);
+                stacks = nullptr;
+                tried = false;
+            }
+
+            // fn(piece, who): pieces 0 .. n - 1, who 0 (the calling thread) .. kCount
+            template<typename Fn>
+            void run(u32 n, const Fn& fn) {
+                if (!tried) start();
+                job = [](const void* c, u32 i, u32 who) { (*static_cast<const Fn*>(c))(i, who); };
+                ctx = &fn;
+                pieces = n;
+                next.store(0, std::memory_order_relaxed);
+                in.store(0, std::memory_order_release);
+                for (u32 i = 0; i < up; ++i)
+                    ueventSignal(&go[i]);
+                take(0);
+                if (in.fetch_or(kShut, std::memory_order_acq_rel)) semaphoreWait(&out);
+            }
+        };
+
         /**
          * @brief Manages the Tesla layer and draws raw data to the screen
          */
@@ -2159,6 +2450,85 @@ namespace tsl {
         public:
 
             using Glyph = FontManager::Glyph;
+
+            // HiDPI (Switch 2). Layout stays in
+            // cfg::FramebufferWidth x cfg::FramebufferHeight (448x720, "logical" pixels: every
+            // element, overlay and Switch 1 lays out in them). The framebuffer itself is
+            // s_physW x s_physH: the same, or 1.5x that (672x1080) with HiDPI on, decided once at
+            // the first init() (the "hidpi" setting, enough free memory, and an overlay not built
+            // with ULTRAHAND_NO_HIDPI, for overlays that write the framebuffer themselves).
+            // Clipping, bounds and the block-linear addressing (offsetWidthVar) use the physical
+            // size. Phase 1: the size only; drawing still uses logical coordinates as pixels, so
+            // with HiDPI on the UI shows at 2/3 its size, in the top-left (a pipeline test).
+            // (u16 as cfg::FramebufferWidth/Height: in comparisons they promote to int the same
+            //  way, so the lines that switched to them clip negative coordinates as before)
+            static inline u16  s_physW = 448, s_physH = 720;
+            static inline bool s_hidpi = false;
+            static bool hidpi() { return s_hidpi; }
+            static u32 physWidth()  { return s_physW; }
+            static u32 physHeight() { return s_physH; }
+            // The pixels a logical length is drawn with: round(1.5 len) with HiDPI, else len.
+            // For images made at the drawing resolution (drawBitmapRGBA4444Native).
+            static u32 physLength(u32 len) { return s_hidpi ? (len * 3u + 1u) / 2u : len; }
+        #if TSL_HIDPI
+            // Phase 2/3: each public drawing call takes logical coordinates and, with HiDPI on,
+            // maps them to physical pixels once at its entry (scaleNow), then runs as before on
+            // the physical numbers. PhysGuard marks that: drawing calls made from inside (one
+            // primitive using another) are already physical and are not mapped again.
+            //   Edges map as p(x) = floor(1.5 x), so neighbouring rectangles still meet exactly;
+            //   spans of 1-2 logical pixels (lines, borders) get round(1.5 w) = 2-3 pixels
+            //   wherever they are, so a 1 px line is 2 px everywhere, not 1 here and 2 there.
+            //   Radii and thicknesses scale as round(1.5 r).
+            static inline u32 s_physDepth = 0;
+            struct PhysGuard {
+                PhysGuard() { ++s_physDepth; }
+                ~PhysGuard() { --s_physDepth; }
+                PhysGuard(const PhysGuard&) = delete;
+                PhysGuard& operator=(const PhysGuard&) = delete;
+            };
+            static bool scaleNow() { return s_hidpi && s_physDepth == 0; }
+            static s32 hpx(s32 v) { return (v * 3) >> 1; }          // floor(1.5 v), negative too
+            static s32 hth(s32 t) { return (t * 3 + 1) >> 1; }      // round(1.5 t)
+            static void hspan(s32& p, s32& len) {
+                const s32 a = hpx(p);
+                const s32 b = (len > 0 && len <= 2) ? a + hth(len) : hpx(p + len);
+                p = a;
+                len = b - a;
+            }
+            // Rows, while a list draws its items (RowShift): the whole drawing this many physical
+            // pixels higher. Lists place their items on whole logical pixels, 1.5 px apart here: a
+            // moving list went on by 1, 2, 1, 2 px, and what is at odd rows was rounded differently
+            // at each step. Scissors are not moved: a list's edges stay where they are.
+            static inline s32 s_rowShift = 0;
+            struct RowShift {
+                explicit RowShift(s32 px) : was(s_rowShift) { s_rowShift = s_hidpi ? px : 0; }
+                ~RowShift() { s_rowShift = was; }
+                RowShift(const RowShift&) = delete;
+                RowShift& operator=(const RowShift&) = delete;
+                const s32 was;
+            };
+            static s32 hpy(s32 v) { return hpx(v) - s_rowShift; }
+            static void vspan(s32& p, s32& len) { hspan(p, len); p -= s_rowShift; }
+            // Physical pixels as an even number of logical ones (always 3 physical pixels to 2, so
+            // everything is rounded the same way wherever it is) and the 0-2 physical pixels left
+            static s32 evenRows(s32 px, s32& left) {
+                s32 pairs = px / 3;
+                left = px - pairs * 3;
+                if (left < 0) { left += 3; --pairs; }
+                return pairs * 2;
+            }
+            // Scratch for the scaled bitmaps (one physical row, kept between calls)
+            static inline u8*    s_rowBuf = nullptr;
+            static inline size_t s_rowCap = 0;
+            static u8* rowBuffer(size_t bytes) {
+                if (bytes > s_rowCap) {
+                    std::free(s_rowBuf);
+                    s_rowBuf = static_cast<u8*>(std::malloc(bytes));
+                    s_rowCap = s_rowBuf ? bytes : 0;
+                }
+                return s_rowBuf;
+            }
+        #endif
 
             Renderer& operator=(Renderer&) = delete;
             
@@ -2195,7 +2565,8 @@ namespace tsl {
             static inline bool s_fullColorAnySize = false;
         #endif
             // Full colour options for overlays that draw a game (448x720 layer):
-            //   s_fcSpread       compose on the render threads even with a game in front
+            //   s_fcSpread       large fills on the render threads even with a game in front, and the
+            //                    compose of a few bands shared too
             //   s_fcClipY0/Y1    rows outside the clip are transparent
             //   s_fcCutTop/Bot   N x N corner coverage, 255 keeps the pixel (mirrored on the right)
             //   s_fcWallRowOff   8-bit wallpaper row offset
@@ -2223,6 +2594,9 @@ namespace tsl {
             // UI, which composes exactly as before. s_uiValid: the last frame drew the whole UI over
             // the glass, at full opacity, with no notification.
             static inline bool s_keepUi = false, s_keepUiNow = false, s_uiValid = false;
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            static inline bool s_ounceReused = false;   // this frame is the last one's pixels (its glass may be new)
+        #endif
             // Wait for a glass strip in flight (Status Monitor Full mode): see endFrame
             static inline bool s_waitForStrip = false;
         #endif
@@ -2262,6 +2636,350 @@ namespace tsl {
                 s_moveLayerX = -1;
             }
 
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // A whole-screen frame for an overlay that draws a movable window (UltraGB's players).
+            // The overlay draws its window as ever, in a frame of the window's size, and places it
+            // with setLayerPos; the window is then copied to that place in a frame as large as the
+            // screen (composeScreenFrame), which is the one shown. So notifications are drawn on the
+            // screen, in its corner and at their full width, not in the window. Set s_wantScreenFrame
+            // before tsl::loop; init() makes it if it fits with s_screenKeepFree left (for what the
+            // overlay loads later), else the window's own frame is shown, as without it.
+            // The screen has the window's pixels: 1920x1080 for one shown pixel for pixel (HiDPI,
+            // ult::windowedLayerPixelPerfect), 1280x720 for one shown at 1.5x.
+            static inline bool s_wantScreenFrame = false;
+            static inline u64  s_screenKeepFree  = 8ull * 1024 * 1024;
+            static inline u16* s_screenFb = nullptr;       // as the window's frame (g_canvas8: u32s), block-linear (null: not used)
+            static inline u16  s_screenW = 0, s_screenH = 0;
+            static inline bool s_screenDone = false;       // this frame's window is in it
+            static bool screenFrame() { return s_screenFb != nullptr; }
+
+            // The layer to the backend: the window's place, or once the whole screen
+            static void ouncePlaceLayer() {
+                if (!s_screenFb)
+                    uhBackendSetLayerPos(static_cast<int16_t>(cfg::LayerPosX), static_cast<int16_t>(cfg::LayerPosY));
+            }
+
+            // Copies a w x h block-linear image (P: u16 or u32 pixels) into another, sw wide, at (x, y); what is
+            // left and right of it in the groups of 8 it touches is cleared.
+            template <typename P>
+            static void copyWindow(const P* src, u32 w, u32 h, P* dst, u32 sw, u32 x, u32 y) {
+                const auto copy8 = [](P* d, const P* s) __attribute__((always_inline)) {
+                    if constexpr (sizeof(P) == 2) vst1q_u16(d, vld1q_u16(s));
+                    else { vst1q_u32(d, vld1q_u32(s)); vst1q_u32(d + 4, vld1q_u32(s + 4)); }
+                };
+                const u32 owvS = ((w / 2u) >> 4) << 3, owvD = ((sw / 2u) >> 4) << 3;
+                const u32 pad = x & 7u, g0 = x >> 3, gn = (pad + w + 7u) >> 3;
+                alignas(16) P line[1920 + 24] = {};
+                for (u32 r = 0; r < h; ++r) {
+                    const P* const s = src + blockLinearYPart(r, owvS);
+                    P* const d = dst + blockLinearYPart(y + r, owvD);
+                    for (u32 i = 0; i < w; i += 8u)
+                        copy8(line + pad + i, s + blockLinearOffset(i, 0u));
+                    for (u32 g = 0; g < gn; ++g)
+                        copy8(d + blockLinearOffset((g0 + g) * 8u, 0u), line + g * 8u);
+                }
+            }
+
+            // The window, as drawn, into the whole-screen frame at its place (once per frame, after
+            // the overlay has drawn and before a notification is). drawn false: nothing in it.
+            void composeScreenFrame(bool drawn = true) {
+                if (!s_screenFb || !this->m_linearFb || s_screenDone) return;
+                s_screenDone = true;
+                if (s_moveReady) applyLayerMove();         // (the place this frame was drawn for)
+                std::memset(s_screenFb, 0, screenFrameBytes(s_screenW, s_screenH));
+                if (!drawn) return;
+                const auto at = [](u32 vi, u32 screen, u32 win) -> u32 {   // vi's 1920x1080 -> the frame's pixels
+                    const u32 p = s_screenW == cfg::ScreenWidth ? vi : (vi * 2u + 1u) / 3u;
+                    return std::min(p, screen - win);
+                };
+                const u32 x = at(cfg::LayerPosX, s_screenW, s_physW), y = at(cfg::LayerPosY, s_screenH, s_physH);
+                if (g_canvas8) copyWindow(reinterpret_cast<const u32*>(this->m_linearFb), s_physW, s_physH,
+                                          reinterpret_cast<u32*>(s_screenFb), s_screenW, x, y);
+                else           copyWindow<u16>(this->m_linearFb, s_physW, s_physH, s_screenFb, s_screenW, x, y);
+                uhBackendFrameWindow(static_cast<u16>(x), static_cast<u16>(y), s_physW, s_physH);
+            }
+            static size_t screenFrameBytes(u32 w, u32 h) { return static_cast<size_t>(w) * ((h + 127u) & ~127u) * (g_canvas8 ? sizeof(u32) : sizeof(u16)); }
+
+            // While one exists, drawing goes to the whole-screen frame, laid out in its 1280x720
+            // logical pixels (a notification)
+            struct ScreenFrameScope {
+                Renderer& r;
+                const bool on;
+                void* const fb;
+                const u16 w = cfg::FramebufferWidth, h = cfg::FramebufferHeight, pw = s_physW, ph = s_physH;
+                const u32 owv = offsetWidthVar;
+                const bool hd = s_hidpi;
+                explicit ScreenFrameScope(Renderer& rr) : r(rr), on(s_screenFb != nullptr), fb(rr.m_currentFramebuffer) {
+                    if (!on) return;
+                    r.composeScreenFrame();
+                    r.m_currentFramebuffer = s_screenFb;
+                    cfg::FramebufferWidth = 1280; cfg::FramebufferHeight = 720;
+                    s_physW = s_screenW; s_physH = s_screenH;
+                    offsetWidthVar = ((s_screenW / 2u) >> 4) << 3;
+                    s_hidpi = s_screenW != 1280;
+                }
+                ~ScreenFrameScope() {
+                    if (!on) return;
+                    r.m_currentFramebuffer = fb;
+                    cfg::FramebufferWidth = w; cfg::FramebufferHeight = h;
+                    s_physW = pw; s_physH = ph;
+                    offsetWidthVar = owv;
+                    s_hidpi = hd;
+                }
+                ScreenFrameScope(const ScreenFrameScope&) = delete;
+                ScreenFrameScope& operator=(const ScreenFrameScope&) = delete;
+            };
+
+            static inline s8 s_ounceWallA = -1;   // wallpaper alpha drawn this frame, -1 = none
+            // Full colour (as Switch 1's full-colour layer above 8 MB): the wallpaper is kept at 8
+            // bits (ult::fullColorWallpaper) and the backend puts it under the frame as it copies
+            // it out (uhBackendFrameWallpaper), at the frame's size (HiDPI too). Set in init().
+            static inline bool s_ounceFullColor = false;
+            // The same options as s_fcCutTop/Bot for a HiDPI frame: the corners' coverage at its
+            // physical size (s_fcClipY0/Y1 and s_fcWallRowOff stay logical: scaled 1.5x here).
+            // Without them a HiDPI frame's wallpaper region has square corners.
+            static inline const u8* s_ounceCutTop = nullptr;
+            static inline const u8* s_ounceCutBot = nullptr;
+            static inline u8 s_ounceCutTopN = 0, s_ounceCutBotN = 0;
+            // The wallpaper with the colour sliders' values applied while they are in live preview
+            // (8-bit, the wallpaper's size): made again when a value or the picture changes
+            static inline u8*    s_ounceAdj8 = nullptr;
+            static inline size_t s_ounceAdj8Bytes = 0;
+            static inline u64    s_ounceAdj8Key = 0;
+            static inline bool   s_ounceAdj8Valid = false;
+            static inline size_t s_ounceAdj8NoRoom = 0;   // the size that found no room (this preview)
+            static void ounceFreeAdj8() {
+                if (!s_ounceAdj8) return;
+                uhBackendWallpaperGone();   // (the backend may read it until then)
+                std::free(s_ounceAdj8);
+                s_ounceAdj8 = nullptr;
+                s_ounceAdj8Bytes = 0;
+                s_ounceAdj8Valid = false;
+            }
+
+            // The frosted glass as the backend takes it: a full-colour picture under the frame, as a
+            // wallpaper is (8-bit RGB at the frame's size: 448x720, or 672x1080 with HiDPI, so the
+            // backend has nothing to upscale each frame). In the block the glass shares with the
+            // wallpaper, until ult::glass::release().
+            static constexpr size_t kOunceGlassBytes = 448u * 720u * 3u;
+            static constexpr u32    kOunceHiW = 672u, kOunceHiH = 1080u;
+            static constexpr size_t kOunceHiBytes = size_t(kOunceHiW) * kOunceHiH * 3u;
+            static inline bool s_ounceGlassHi = false;     // the glass made at 672x1080 (HiDPI, set once at init)
+            static size_t ounceGlassBytes() { return s_ounceGlassHi ? kOunceHiBytes : kOunceGlassBytes; }
+            static inline u8* s_ounceGlass = nullptr;
+            // The glass drawn into this frame (0 none, 1 the whole column's, 2 a panel's) and its picture:
+            // made again at the end of the frame when a newer one came meanwhile (freshenGlass)
+            static inline u8  s_ounceGlassBy = 0;
+            static inline u32 s_ounceGlassGen = 0;
+            static inline bool s_ounceGlassAgain = false;
+            static inline u64 s_ounceGlassKey = 0;        // counts its pictures (bit 63 set: no wallpaper's)
+            static void ounceFreeGlass() {
+            #if ULT_GLASS_REGIONS
+                if (s_ouncePanel) {
+                    uhBackendWallpaperGone();
+                    std::free(s_ouncePanel);
+                    s_ouncePanel = nullptr;
+                    s_ouncePanelBytes = 0;
+                }
+            #endif
+                if (!s_ounceGlass) return;
+                uhBackendWallpaperGone();   // (the backend may read it until then)
+                ult::glass::sharedFree(s_ounceGlass);
+                s_ounceGlass = nullptr;
+            }
+
+        #if ULT_GLASS_REGIONS
+            // A panel's glass the same way: a picture of the panel's size, in a window of the frame
+            // (uhBackendFrameWindow). Its memory: the picture, the column table and four row rings.
+            static inline u8*    s_ouncePanel = nullptr;
+            static inline size_t s_ouncePanelBytes = 0;
+
+            // The glass (mix: g.w x g.h cells, final colours) at the panel [cx0, cx0 + pw) x [cy0, cy0 + ph)
+            // of the frame, its corners rounded to radius, handed to the backend with alpha a8; the
+            // frame's pixels there cleared (not outside the corners, nor in hole). changed: other
+            // colours than last time. False: no memory.
+            [[gnu::noinline]] bool ouncePanel(const u8* mix, const ult::glass::Geo& g, s32 cx0, s32 cy0, u32 pw, u32 ph,
+                                              u32 radius, float ox, float oy, float sx, float sy, u8 a8, bool changed, const s32* hole) {
+                const size_t picBytes = (static_cast<size_t>(pw) * ph * 3u + 0x7Fu) & ~size_t(0x3F);   // (read 8 pixels at a time)
+                const size_t tabBytes = (static_cast<size_t>(pw) * 8u + 0x3Fu) & ~size_t(0x3F);
+                const size_t ringVals = (static_cast<size_t>(pw) + 15u) & ~size_t(15);
+                const size_t need = picBytes + tabBytes + 4u * 12u * ringVals * sizeof(u16);
+                if (need > s_ouncePanelBytes) {
+                    if (s_ouncePanel) uhBackendWallpaperGone();
+                    std::free(s_ouncePanel);
+                    const size_t take = (need + need / 8u + 0x3Fu) & ~size_t(0x3F);   // (a panel grows and shrinks a little)
+                    s_ouncePanel = static_cast<u8*>(std::aligned_alloc(0x40, take));
+                    s_ouncePanelBytes = s_ouncePanel ? take : 0;
+                    if (!s_ouncePanel) return false;
+                    changed = true;
+                }
+                static float s_place[4] = {};
+                static u32   s_size[8] = {};
+                const float place[4] = { ox, oy, sx, sy };
+                const u32   size[8]  = { static_cast<u32>(cx0), static_cast<u32>(cy0), pw, ph, g.x, g.y, g.w, g.h };
+                if (std::memcmp(place, s_place, sizeof(place)) || std::memcmp(size, s_size, sizeof(size))) {
+                    std::memcpy(s_place, place, sizeof(place));
+                    std::memcpy(s_size, size, sizeof(size));
+                    changed = true;
+                }
+                if (changed) {
+                    u8* const tab = s_ouncePanel + picBytes;
+                    u16* const rings = reinterpret_cast<u16*>(tab + tabBytes);
+                    const auto weights = [](float t, u8* wt) {   // cubic B-spline, summing to 256
+                        const float t2 = t * t, t3 = t2 * t, u = 1.0f - t;
+                        const float f[4] = { u * u * u / 6.0f, (3 * t3 - 6 * t2 + 4) / 6.0f, (-3 * t3 + 3 * t2 + 3 * t + 1) / 6.0f, t3 / 6.0f };
+                        s32 sum = 0;
+                        for (u32 k = 0; k < 4; ++k) { wt[k] = static_cast<u8>(f[k] * 256.0f + 0.5f); sum += wt[k]; }
+                        const u32 m = f[1] >= f[2] ? 1u : 2u;
+                        wt[m] = static_cast<u8>(wt[m] + 256 - sum);
+                    };
+                    const auto tap = [](s32 i, u32 n) { return static_cast<u8>(i < 0 ? 0 : (i >= static_cast<s32>(n) ? n - 1 : i)); };
+                    for (u32 i = 0; i < pw; ++i) {
+                        const float u = (ox + (static_cast<float>(cx0) + i + 0.5f) * sx) / ult::glass::kCellPx - ult::glass::cellOf(g.x) - 0.5f;
+                        const s32 iu = static_cast<s32>(__builtin_floorf(u));
+                        tab[i * 8u] = static_cast<u8>(std::clamp<s32>(iu + 1, 0, static_cast<s32>(g.w)));   // (in the padded row)
+                        weights(u - iu, tab + i * 8u + 4u);
+                    }
+                    const auto rows = [&](u32 r0, u32 r1, u16* ring) {
+                        s32 slotRow[4] = { -1, -1, -1, -1 };
+                        const auto across = [&](u32 cr) -> const u16* {   // cell row cr resampled across (planar R, G, B)
+                            u16* const dst = ring + (cr & 3u) * 3u * ringVals;
+                            if (slotRow[cr & 3u] == static_cast<s32>(cr)) return dst;
+                            slotRow[cr & 3u] = static_cast<s32>(cr);
+                            // The row with its end cells twice more on each side: a pixel's 4 cells are
+                            // the 12 bytes from its first, put together by channel
+                            u8 pad[(ult::glass::kGridW + 4u) * 3u + 4u];
+                            const u8* const src = mix + cr * g.w * 3u;
+                            std::memcpy(pad + 6, src, g.w * 3u);
+                            for (u32 c = 0; c < 3; ++c) {
+                                pad[c] = pad[3u + c] = src[c];
+                                pad[(g.w + 2u) * 3u + c] = pad[(g.w + 3u) * 3u + c] = src[(g.w - 1u) * 3u + c];
+                            }
+                            static const uint8x16_t byChannel = { 0,3,6,9, 1,4,7,10, 2,5,8,11, 255,255,255,255 };
+                            for (u32 i = 0; i < pw; ++i) {
+                                const u8* const e = tab + i * 8u;
+                                u32 w;
+                                std::memcpy(&w, e + 4, sizeof(w));
+                                const uint8x16_t v = vqtbl1q_u8(vld1q_u8(pad + e[0] * 3u), byChannel), wt = vreinterpretq_u8_u32(vdupq_n_u32(w));
+                                const uint16x8_t rg = vmull_u8(vget_low_u8(v), vget_low_u8(wt)), b = vmull_high_u8(v, wt);
+                                const uint16x8_t sum = vpaddq_u16(vpaddq_u16(rg, b), rg);   // (at most 255 x 256)
+                                vst1q_lane_u16(dst + i, sum, 0);
+                                vst1q_lane_u16(dst + ringVals + i, sum, 1);
+                                vst1q_lane_u16(dst + 2u * ringVals + i, sum, 2);
+                            }
+                            return dst;
+                        };
+                        for (u32 j = r0; j < r1; ++j) {
+                            const u32 fy = static_cast<u32>(cy0) + j;
+                            const float v = (oy + (static_cast<float>(fy) + 0.5f) * sy) / ult::glass::kCellPx - ult::glass::cellOf(g.y) - 0.5f;
+                            const s32 iv = static_cast<s32>(__builtin_floorf(v));
+                            u8 wy[4];
+                            weights(v - iv, wy);
+                            const u16* const t0 = across(tap(iv - 1, g.h)); const u16* const t1 = across(tap(iv, g.h));
+                            const u16* const t2 = across(tap(iv + 1, g.h)); const u16* const t3 = across(tap(iv + 2, g.h));
+                            const u16* const noise = ult::glass::kBlueNoise64 + (fy & 63u) * 64u;
+                            u8* out = s_ouncePanel + static_cast<size_t>(j) * pw * 3u;
+                            u32 i = 0;
+                            for (; i + 8u <= pw; i += 8u, out += 24) {
+                                // frozen blue noise under one 8-bit step
+                                const uint16x8_t n = vshlq_n_u16(vld1q_u16(noise + (i & 63u)), 4);
+                                uint8x8x3_t px;
+                                for (u32 c = 0; c < 3; ++c) {
+                                    const size_t at = c * ringVals + i;
+                                    const uint16x8_t a = vld1q_u16(t0 + at), b = vld1q_u16(t1 + at), d = vld1q_u16(t2 + at), e = vld1q_u16(t3 + at);
+                                    uint32x4_t lo = vmovl_u16(vget_low_u16(n)), hi = vmovl_u16(vget_high_u16(n));
+                                    lo = vmlal_n_u16(lo, vget_low_u16(a), wy[0]); hi = vmlal_n_u16(hi, vget_high_u16(a), wy[0]);
+                                    lo = vmlal_n_u16(lo, vget_low_u16(b), wy[1]); hi = vmlal_n_u16(hi, vget_high_u16(b), wy[1]);
+                                    lo = vmlal_n_u16(lo, vget_low_u16(d), wy[2]); hi = vmlal_n_u16(hi, vget_high_u16(d), wy[2]);
+                                    lo = vmlal_n_u16(lo, vget_low_u16(e), wy[3]); hi = vmlal_n_u16(hi, vget_high_u16(e), wy[3]);
+                                    px.val[c] = vmovn_u16(vcombine_u16(vshrn_n_u32(lo, 16), vshrn_n_u32(hi, 16)));
+                                }
+                                vst3_u8(out, px);
+                            }
+                            for (; i < pw; ++i, out += 3)
+                                for (u32 c = 0; c < 3; ++c) {
+                                    const size_t at = c * ringVals + i;
+                                    out[c] = static_cast<u8>((wy[0] * t0[at] + wy[1] * t1[at] + wy[2] * t2[at] + wy[3] * t3[at] +
+                                                              (static_cast<u32>(noise[i & 63u]) << 4)) >> 16);
+                                }
+                        }
+                    };
+                    if (pw * ph >= 64u * 1024u) {
+                        const u32 chunk = (ph + 3u) / 4u;
+                        runParallel(4, [&](u32 t) {
+                            const u32 r0 = t * chunk, r1 = std::min(ph, r0 + chunk);
+                            if (r0 < r1) rows(r0, r1, rings + t * 12u * ringVals);
+                        });
+                    } else {
+                        rows(0, ph, rings);
+                    }
+                    ++s_ounceGlassKey;
+                }
+
+                // The corners: how much of each pixel is inside
+                static u8  s_cov[64 * 64];
+                static u32 s_covN = 0;
+                const u32 n = std::min(std::min(radius, 64u), std::min(pw, ph) / 2u);
+                if (n && n != s_covN) {
+                    uhBackendWallpaperGone();                    // (read by the backend until then)
+                    const float r = static_cast<float>(n);
+                    for (u32 j = 0; j < n; ++j)
+                        for (u32 i = 0; i < n; ++i) {
+                            const float dx = r - i - 0.5f, dy = r - j - 0.5f;
+                            s_cov[j * n + i] = static_cast<u8>(std::clamp(r + 0.5f - std::sqrt(dx * dx + dy * dy), 0.0f, 1.0f) * 255.0f + 0.5f);
+                        }
+                    s_covN = n;
+                }
+
+                // The frame there: nothing under what is drawn next
+                const u32 owv = offsetWidthVar;
+                void* const fb = this->m_currentFramebuffer;
+                const auto clear = [&](u32 y, u32 x0, u32 x1) {
+                    const u32 yPart = blockLinearYPart(y, owv);
+                    for (u32 x = x0; x < x1;) {
+                        const u32 k = std::min(8u - (x & 7u), x1 - x), o = blockLinearOffset(x, yPart);
+                        if (g_canvas8) std::memset(static_cast<u32*>(fb) + o, 0, k * sizeof(u32));
+                        else           std::memset(static_cast<u16*>(fb) + o, 0, k * sizeof(u16));
+                        x += k;
+                    }
+                };
+            #if IS_STATUS_MONITOR_DIRECTIVE
+                const u32 clearRows = s_keepUiNow ? 0u : ph;     // (the UI drawn last frame stays)
+            #else
+                const u32 clearRows = ph;
+            #endif
+                for (u32 j = 0; j < clearRows; ++j) {
+                    const u32 k = std::min(j, ph - 1u - j);      // (the row from the nearer edge)
+                    u32 inset = 0;
+                    if (k < n)
+                        while (inset < n && !s_cov[k * n + inset]) ++inset;
+                    const s32 y = cy0 + static_cast<s32>(j);
+                    const u32 a = static_cast<u32>(cx0) + inset, b = static_cast<u32>(cx0) + pw - inset;
+                    if (hole && y >= hole[1] && y < hole[3]) {
+                        const u32 h0 = static_cast<u32>(std::clamp<s32>(hole[0], static_cast<s32>(a), static_cast<s32>(b)));
+                        const u32 h1 = static_cast<u32>(std::clamp<s32>(hole[2], static_cast<s32>(h0), static_cast<s32>(b)));
+                        clear(static_cast<u32>(y), a, h0);
+                        clear(static_cast<u32>(y), h1, b);
+                    } else {
+                        clear(static_cast<u32>(y), a, b);
+                    }
+                }
+
+                s_ounceWallA = 0xF;
+                UltrahandBackendWallRegion region{};
+                region.clip_y1 = static_cast<uint16_t>(ph);
+                if (n) {
+                    region.cut_top = region.cut_bot = s_cov;
+                    region.cut_top_n = region.cut_bot_n = static_cast<uint8_t>(n);
+                }
+                uhBackendFrameWallpaper(s_ouncePanel, static_cast<uint16_t>(pw), static_cast<uint16_t>(ph), a8, a8,
+                                        s_ounceGlassKey | (1ull << 63), &region);
+                uhBackendFrameWindow(static_cast<uint16_t>(cx0), static_cast<uint16_t>(cy0), static_cast<uint16_t>(pw), static_cast<uint16_t>(ph));
+                return true;
+            }
+        #endif
+
+        #endif
             /**
              * @brief Handles opacity of drawn colors for fadeout. Pass all colors through this function in order to apply opacity properly
              *
@@ -2304,6 +3022,14 @@ namespace tsl {
              * @param h Height
              */
             inline void enableScissoring(const u32 x, const u32 y, const u32 w, const u32 h) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {   // kept in physical pixels, as the drawing checks it
+                    s32 X = s32(x), Y = s32(y), W = s32(w), H = s32(h);
+                    hspan(X, W); hspan(Y, H);
+                    this->m_scissorStack[this->m_scissorDepth++] = {u32(X), u32(Y), u32(X + W), u32(Y + H)};
+                    return;
+                }
+            #endif
                 this->m_scissorStack[this->m_scissorDepth++] = {x, y, x + w, y + h};
             }
             
@@ -2312,6 +3038,217 @@ namespace tsl {
             }
             
             
+            // ---- RGBA8888 frame (g_canvas8) ----
+            // Fading: the opacity at 8 bits and the 4-bit limit a() clamps alphas to (set each frame
+            // by updateFade; kNoFade: not fading)
+            static constexpr u8 kNoFade = 0xFFu;
+            static inline u8 s_fade4 = kNoFade, s_fade8 = 255u;
+            // A colour given at 8 bits (withColor8888): what s_ink4 is drawn as meanwhile
+            static inline bool s_inkOn = false;
+            static inline u16  s_ink4 = 0;
+            static inline u32  s_ink8 = 0;
+
+            static inline bool inkIs(const Color& c) { return s_inkOn && c.rgba == s_ink4; }
+            static inline u32 color8(const Color& c) { return inkIs(c) ? s_ink8 : px8::expand(c.rgba); }
+            // Alpha a4 of colour c at 8 bits. An alpha that a() clamped to the fade's limit gets the
+            // fade's own 8-bit value (not the background's own alpha, which can equal the limit).
+            static inline u32 alpha8(const Color& c, const u32 a4) {
+                if (inkIs(c)) {
+                    const u32 a = s_ink8 >> 24;
+                    return s_fade4 != kNoFade && a > s_fade8 ? s_fade8 : a;
+                }
+                if (a4 == s_fade4 && a4 && a4 != tsl::defaultBackgroundColor.a) return s_fade8;
+                return a4 * 17u;
+            }
+            u32* fb32() const { return static_cast<u32*>(this->m_currentFramebuffer); }
+
+            static void fillRowSpan8(u32* fb, const u32 rowBase, s32 xs, const s32 xe, const Color& color) {
+                const u32 a = alpha8(color, color.a), c = (color8(color) & 0xFFFFFFu) | 0xFF000000u;
+                if (xs >= xe || !a) return;
+                const uint8x8_t inv = vdup_n_u8(static_cast<u8>(255u - a));
+                const uint16x8_t add = vmull_u8(vreinterpret_u8_u32(vdup_n_u32(c)), vdup_n_u8(static_cast<u8>(a)));
+                const uint32x4_t solid = vdupq_n_u32(c);
+                const auto one = [&](s32 x) {
+                    u32& d = fb[blockLinearOffset(static_cast<u32>(x), rowBase)];
+                    d = a == 255u ? c : px8::blend(d, c, a);
+                };
+                for (; xs < xe && (xs & 7); ++xs) one(xs);
+                for (; xs + 8 <= xe; xs += 8) {   // an aligned group of 8 pixels is contiguous
+                    u32* const p = fb + blockLinearOffset(static_cast<u32>(xs), rowBase);
+                    if (a == 255u) { vst1q_u32(p, solid); vst1q_u32(p + 4, solid); continue; }
+                    for (u32 k = 0; k < 8u; k += 4u) {
+                        const uint8x16_t d = vreinterpretq_u8_u32(vld1q_u32(p + k));
+                        const uint8x8_t lo = px8::div255(vmlal_u8(add, vget_low_u8(d), inv));
+                        const uint8x8_t hi = px8::div255(vmlal_u8(add, vget_high_u8(d), inv));
+                        vst1q_u32(p + k, vreinterpretq_u32_u8(vcombine_u8(lo, hi)));
+                    }
+                }
+                for (; xs < xe; ++xs) one(xs);
+            }
+
+            // Coverage bitmaps (glyphs) at 8 bits: out = dst (1 - ring) + colour fill, the alpha
+            // accumulates by ring (fill <= ring; the same bitmap for plain text). Both w x h.
+            [[gnu::noinline]] void renderCover8(const u8* const ring, const u8* const fill, const s32 w, const s32 h,
+                                                const s32 xPos, const s32 yPos, const Color& color, bool skipAlphaLimit) {
+                s32 x0 = std::max(0, xPos), y0 = std::max(0, yPos);
+                s32 x1 = std::min(static_cast<s32>(s_physW), xPos + w), y1 = std::min(static_cast<s32>(s_physH), yPos + h);
+                if (this->m_scissorDepth != 0) [[unlikely]] {
+                    const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
+                    x0 = std::max(x0, static_cast<s32>(sc.x));     y0 = std::max(y0, static_cast<s32>(sc.y));
+                    x1 = std::min(x1, static_cast<s32>(sc.x_max)); y1 = std::min(y1, static_cast<s32>(sc.y_max));
+                }
+                if (x0 >= x1 || y0 >= y1) return;
+                const u32 lim = skipAlphaLimit ? alpha8(color, color.a) : (s_fade4 != kNoFade ? s_fade8 : 255u);
+                const u32 inkA = inkIs(color) ? s_ink8 >> 24 : 255u;   // (an 8-bit colour's own alpha)
+                const u32 c = color8(color) | 0xFF000000u;
+                u32* const fb = this->fb32();
+                const uint8x8_t vLim = vdup_n_u8(static_cast<u8>(lim)), vInk = vdup_n_u8(static_cast<u8>(inkA));
+                const uint8x8_t v255 = vdup_n_u8(255u);
+                const uint8x8_t vC[3] = { vdup_n_u8(static_cast<u8>(c)), vdup_n_u8(static_cast<u8>(c >> 8)),
+                                          vdup_n_u8(static_cast<u8>(c >> 16)) };
+                // (plain text: a fully covered pixel takes the colour's own alpha, as at 4 bits)
+                const u32 solidA = ring == fill && !inkIs(color) ? color.a * 17u : 255u;
+                const uint8x8_t vSolidA = vdup_n_u8(static_cast<u8>(solidA));
+                const uint32x4_t vSolid = vdupq_n_u32((c & 0xFFFFFFu) | solidA << 24);
+                const auto group = [&](u32* const dst, uint8x8_t o, uint8x8_t f) __attribute__((always_inline)) {
+                    if (vget_lane_u64(vreinterpret_u64_u8(o), 0) == 0u) return;
+                    if (inkA != 255u) { o = px8::div255(vmull_u8(o, vInk)); f = px8::div255(vmull_u8(f, vInk)); }
+                    o = vmin_u8(o, vLim); f = vmin_u8(f, vLim);
+                    if (vget_lane_u64(vreinterpret_u64_u8(f), 0) == ~0ull) { vst1q_u32(dst, vSolid); vst1q_u32(dst + 4, vSolid); return; }
+                    uint8x8x4_t d = vld4_u8(reinterpret_cast<const u8*>(dst));
+                    const uint8x8_t inv = vsub_u8(v255, o);
+                    for (u32 k = 0; k < 3u; ++k) d.val[k] = px8::div255(vmlal_u8(vmull_u8(d.val[k], inv), vC[k], f));
+                    d.val[3] = px8::div255(vmlal_u8(vmull_u8(d.val[3], inv), v255, o));
+                    d.val[3] = vbsl_u8(vceq_u8(f, v255), vSolidA, d.val[3]);
+                    vst4_u8(reinterpret_cast<u8*>(dst), d);
+                };
+                const auto part = [&](const u8* row, s32 x) -> uint8x8_t {   // an edge group's coverage, 0 outside
+                    u64 v = 0;
+                    for (s32 k = 0; k < 8; ++k)
+                        if (x + k >= x0 && x + k < x1) v |= static_cast<u64>(row[x + k - xPos]) << (8u * static_cast<u32>(k));
+                    return vcreate_u8(v);
+                };
+                for (s32 y = y0; y < y1; ++y) {
+                    const u32 rowBase = blockLinearYPart(static_cast<u32>(y), offsetWidthVar);
+                    const u8* const rr = ring + static_cast<size_t>(y - yPos) * w;
+                    const u8* const fr = fill + static_cast<size_t>(y - yPos) * w;
+                    for (s32 x = x0 & ~7; x < x1; x += 8) {
+                        u32* const dst = fb + blockLinearOffset(static_cast<u32>(x), rowBase);
+                        if (x >= x0 && x + 8 <= x1) group(dst, vld1_u8(rr + (x - xPos)), vld1_u8(fr + (x - xPos)));
+                        else                        group(dst, part(rr, x), part(fr, x));
+                    }
+                }
+            }
+
+            // RGBA8888 straight, w x h, blended (drawBitmap)
+            void drawBitmap8(const s32 x, const s32 y, const s32 w, const s32 h, const u8* src) {
+                s32 x0 = std::max(0, x), y0 = std::max(0, y);
+                s32 x1 = std::min(static_cast<s32>(s_physW), x + w), y1 = std::min(static_cast<s32>(s_physH), y + h);
+                if (this->m_scissorDepth != 0) [[unlikely]] {
+                    const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
+                    x0 = std::max(x0, static_cast<s32>(sc.x));     y0 = std::max(y0, static_cast<s32>(sc.y));
+                    x1 = std::min(x1, static_cast<s32>(sc.x_max)); y1 = std::min(y1, static_cast<s32>(sc.y_max));
+                }
+                const u32 lim = s_fade4 != kNoFade ? s_fade8 : 255u;
+                for (s32 py = y0; py < y1; ++py) {
+                    const u32 rowBase = blockLinearYPart(static_cast<u32>(py), offsetWidthVar);
+                    const u8* p = src + (static_cast<size_t>(py - y) * w + static_cast<size_t>(x0 - x)) * 4u;
+                    for (s32 px = x0; px < x1; ++px, p += 4) {
+                        const u32 a = std::min<u32>(p[3], lim);
+                        if (!a) continue;
+                        u32 c;
+                        std::memcpy(&c, p, 4);
+                        u32& d = this->fb32()[blockLinearOffset(static_cast<u32>(px), rowBase)];
+                        d = a == 255u ? c : px8::blend(d, c, a);
+                    }
+                }
+            }
+
+            // Rows [r0, r1) of an RGBA4444 bitmap (drawBitmapRGBA4444's bytes: R|G, B|A) at (x, y)
+            void processBMPChunk8(const s32 x, const s32 y, const s32 w, const u8* data, const s32 r0, const s32 r1,
+                                  const u8 limit4, const bool preserveAlpha) {
+                s32 x0 = std::max(0, x), x1 = std::min(static_cast<s32>(s_physW), x + w);
+                s32 y0 = std::max(0, y + r0), y1 = std::min(static_cast<s32>(s_physH), y + r1);
+                if (this->m_scissorDepth != 0) [[unlikely]] {
+                    const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
+                    x0 = std::max(x0, static_cast<s32>(sc.x));     y0 = std::max(y0, static_cast<s32>(sc.y));
+                    x1 = std::min(x1, static_cast<s32>(sc.x_max)); y1 = std::min(y1, static_cast<s32>(sc.y_max));
+                }
+                const u32 lim = limit4 >= 15u ? 255u : limit4 * 17u;
+                const uint8x8_t m4 = vdup_n_u8(0x0Fu), v17 = vdup_n_u8(17u), v255 = vdup_n_u8(255u);
+                const uint8x8_t vLim = vdup_n_u8(static_cast<u8>(lim));
+                for (s32 py = y0; py < y1; ++py) {
+                    const u32 rowBase = blockLinearYPart(static_cast<u32>(py), offsetWidthVar);
+                    const u8* const row = data + static_cast<size_t>(py - y) * w * 2u;
+                    const auto one = [&](s32 px) {
+                        const u32 p1 = row[(px - x) * 2], p2 = row[(px - x) * 2 + 1];
+                        const u32 a = std::min((p2 & 15u) * 17u, lim);
+                        u32& d = this->fb32()[blockLinearOffset(static_cast<u32>(px), rowBase)];
+                        const u32 o = px8::blend(d, px8::pack((p1 >> 4) * 17u, (p1 & 15u) * 17u, (p2 >> 4) * 17u, 255u), a);
+                        d = preserveAlpha ? (o & 0xFFFFFFu) | (d & 0xFF000000u) : o;
+                    };
+                    s32 px = x0;
+                    for (; px < x1 && (px & 7); ++px) one(px);
+                    for (; px + 8 <= x1; px += 8) {
+                        const uint8x8x2_t v = vld2_u8(row + (px - x) * 2);
+                        const uint8x8_t a = vmin_u8(vmul_u8(vand_u8(v.val[1], m4), v17), vLim);
+                        if (vget_lane_u64(vreinterpret_u64_u8(a), 0) == 0u) continue;
+                        u8* const dst = reinterpret_cast<u8*>(this->fb32() + blockLinearOffset(static_cast<u32>(px), rowBase));
+                        uint8x8x4_t d = vld4_u8(dst);
+                        const uint8x8_t inv = vsub_u8(v255, a);
+                        const auto mix = [&](uint8x8_t dc, uint8x8_t sc) { return px8::div255(vmlal_u8(vmull_u8(dc, inv), sc, a)); };
+                        d.val[0] = mix(d.val[0], vmul_u8(vshr_n_u8(v.val[0], 4), v17));
+                        d.val[1] = mix(d.val[1], vmul_u8(vand_u8(v.val[0], m4), v17));
+                        d.val[2] = mix(d.val[2], vmul_u8(vshr_n_u8(v.val[1], 4), v17));
+                        if (!preserveAlpha) d.val[3] = mix(d.val[3], v255);
+                        vst4_u8(dst, d);
+                    }
+                    for (; px < x1; ++px) one(px);
+                }
+            }
+
+            // ---- For overlays ----
+            // Whether this overlay's frame is RGBA8888 (Switch 2 with enough memory). Always false on
+            // Switch 1. An overlay needs nothing for it: every drawing function uses it by itself.
+            static inline bool canvas8888() { return g_canvas8; }
+
+            // Draws with an RGBA8888 colour (R in the low byte: px8::pack(r, g, b, a)). fn gets the
+            // colour to hand to any drawing function, text included:
+            //     renderer->withColor8888(tsl::px8::pack(30, 144, 255, 128), [&](tsl::Color c) {
+            //         renderer->drawRoundedRect(x, y, w, h, 12, c);
+            //     });
+            // On an RGBA4444 frame it is the nearest 4-bit colour. While the overlay fades, its
+            // alpha is limited like any other (no a() needed).
+            template<typename Fn>
+            void withColor8888(const u32 rgba, Fn&& fn) {
+                const bool on = s_inkOn; const u16 c4 = s_ink4; const u32 c8 = s_ink8;
+                s_ink4 = px8::nearest4(rgba); s_ink8 = rgba; s_inkOn = g_canvas8;
+                fn(g_canvas8 ? Color(s_ink4) : a(Color(s_ink4)));
+                s_inkOn = on; s_ink4 = c4; s_ink8 = c8;
+            }
+
+            // A rounded rectangle (radius 0: square) with a vertical gradient between two RGBA8888
+            // colours, alpha included.
+            void drawGradientRect8888(s32 x, s32 y, s32 w, s32 h, s32 radius, const u32 top, const u32 bottom) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    hspan(x, w); vspan(y, h);
+                    drawGradientRect8888(x, y, w, h, hth(radius), top, bottom);
+                    return;
+                }
+            #endif
+                if (w <= 0 || h <= 0) return;
+                const s32 y0 = std::max(0, y), y1 = std::min(static_cast<s32>(s_physH), y + h);
+                for (s32 row = y0; row < y1; ++row) {
+                    const u32 t = h > 1 ? static_cast<u32>(row - y) * 256u / static_cast<u32>(h - 1) : 0u;
+                    u32 c = 0;
+                    for (u32 k = 0; k < 32u; k += 8u)
+                        c |= (((top >> k & 255u) * (256u - t) + (bottom >> k & 255u) * t + 128u) >> 8) << k;
+                    withColor8888(c, [&](const Color& cc) { processRoundedRectChunk(this, x, y, w, h, radius, cc, row, row + 1); });
+                }
+            }
+
             // Drawing functions
             
             /**
@@ -2322,14 +3259,26 @@ namespace tsl {
              * @param color Color
              */
             inline void setPixel(const u32 x, const u32 y, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {   // a logical pixel: its 1-2 x 1-2 physical block
+                    PhysGuard g;
+                    const s32 X0 = hpx(s32(x)), X1 = hpx(s32(x) + 1), Y0 = hpy(s32(y)), Y1 = hpy(s32(y) + 1);
+                    for (s32 yy = Y0; yy < Y1; ++yy)
+                        for (s32 xx = X0; xx < X1; ++xx) setPixel(u32(xx), u32(yy), color);
+                    return;
+                }
+            #endif
                 const u32 offset = this->getPixelOffset(x, y);
                 if (offset != UINT32_MAX) [[likely]] {
-                    Color* framebuffer = static_cast<Color*>(this->m_currentFramebuffer);
-                    framebuffer[offset] = color;
+                    this->setPixelAtOffset(offset, color);
                 }
             }
 
             inline void setPixelAtOffset(const u32 offset, const Color& color) {
+                if (g_canvas8) {
+                    this->fb32()[offset] = (color8(color) & 0xFFFFFFu) | alpha8(color, color.a) << 24;
+                    return;
+                }
                 Color* framebuffer = static_cast<Color*>(this->m_currentFramebuffer);
                 framebuffer[offset] = color;
             }
@@ -2353,6 +3302,31 @@ namespace tsl {
                 return static_cast<u8>((x * 273u + 2048u) >> 12);
             }
 
+            // The shape blend (per channel div15r(dst * (15 - a) + colour * a), alpha a +
+            // div15r(dst.a * (15 - a))) for all four channels at once: the pixel's r, g, b, a are
+            // spread to the four 16-bit lanes of a 64-bit word, one multiply-add blends them all,
+            // and one multiply gathers the results back. Bit-identical to the per-channel blend
+            // for every pixel, colour and alpha (checked exhaustively, 16 x 4096 x 65536 cases),
+            // with 3 multiplies instead of 7 and about 40% fewer instructions.
+            //   colour lanes: s * ((15 - a) * 273) + c * a * 273 + 2048 = x * 273 + 2048, x <= 225
+            //   alpha lane:   s * ((15 - a) * 273) + a * 4096 + 2048 = (a + div15r(s * (15 - a))) << 12
+            // Both stay below 2^16, so no lane carries into the next; each result is its lane's top
+            // 4 bits, and the gather multiply moves lane i's to bits 4i of the top 16 (no two of its
+            // partial products meet, so nothing carries there either). a must be 0..15.
+            static inline u64 __attribute__((always_inline)) spread4444(u64 v) {
+                v |= v << 12;
+                v |= v << 24;
+                return v & 0x000F000F000F000Full;
+            }
+            // The colour's part, the same for every pixel it is blended over (rgba's alpha unused)
+            static inline u64 __attribute__((always_inline)) blendKey(const u16 rgba, const u32 a) {
+                return spread4444(rgba & 0x0FFFu) * (a * 273u) + 0x0800080008000800ull + (static_cast<u64>(a) << 60);
+            }
+            static inline u16 __attribute__((always_inline)) blend4444(const u16 dst, const u64 key, const u32 a) {
+                const u64 t = spread4444(dst) * ((15u - a) * 273u) + key;
+                return static_cast<u16>(((t & 0xF000F000F000F000ull) * 0x0000001001001001ull) >> 48);
+            }
+
             inline u8 __attribute__((always_inline)) blendColor(const u8 src, const u8 dst, const u8 alpha) {
                 return ((src * (15u - alpha)) + (dst * alpha)) >> 4;
             }
@@ -2365,55 +3339,69 @@ namespace tsl {
              * @param color Color
              */
             inline void setPixelBlendSrc(const u32 x, const u32 y, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {   // a logical pixel: its 1-2 x 1-2 physical block
+                    PhysGuard g;
+                    const s32 X0 = hpx(s32(x)), X1 = hpx(s32(x) + 1), Y0 = hpy(s32(y)), Y1 = hpy(s32(y) + 1);
+                    for (s32 yy = Y0; yy < Y1; ++yy)
+                        for (s32 xx = X0; xx < X1; ++xx) setPixelBlendSrc(u32(xx), u32(yy), color);
+                    return;
+                }
+            #endif
                 const u32 offset = this->getPixelOffset(x, y);
                 if (offset == UINT32_MAX) [[unlikely]]
                     return;
                 
-                Color* framebuffer = static_cast<Color*>(this->m_currentFramebuffer);
-                const Color src = framebuffer[offset];
-                
                 // Bitmap blend: colour over the destination, and alpha accumulates (bitmap α + existing
                 // α·(1 - bitmap α)), divided by 15 like the shape blends. Keeping only the existing alpha
                 // would make bitmaps invisible on a transparent background (frosted glass and full colour
-                // clear the frame to alpha 0). Over an opaque background alpha stays 15.
-                const u32 ia = 0xFu - color.a;
-                framebuffer[offset] = Color(
-                    div15r(src.r * ia + color.r * color.a),
-                    div15r(src.g * ia + color.g * color.a),
-                    div15r(src.b * ia + color.b * color.a),
-                    static_cast<u8>(color.a + div15r(src.a * ia))
-                );
+                // clear the frame to alpha 0). Over an opaque background alpha stays 15. (blend4444)
+                u16* const fb16 = static_cast<u16*>(this->m_currentFramebuffer);
+                const u32 a = color.a;
+                if (g_canvas8) { blendPixelDirect(fb16, offset, color, static_cast<u8>(a)); return; }
+                fb16[offset] = blend4444(fb16[offset], blendKey(color.rgba, a), a);
             }
             
 
             // Compromise version - keep framebuffer lookup but inline the rest
             inline void setPixelBlendDst(const u32 x, const u32 y, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {   // a logical pixel: its 1-2 x 1-2 physical block
+                    PhysGuard g;
+                    const s32 X0 = hpx(s32(x)), X1 = hpx(s32(x) + 1), Y0 = hpy(s32(y)), Y1 = hpy(s32(y) + 1);
+                    for (s32 yy = Y0; yy < Y1; ++yy)
+                        for (s32 xx = X0; xx < X1; ++xx) setPixelBlendDst(u32(xx), u32(yy), color);
+                    return;
+                }
+            #endif
                 const u32 offset = this->getPixelOffset(x, y);
                 if (offset == UINT32_MAX) [[unlikely]]
                     return;
                 
-                Color* framebuffer = static_cast<Color*>(this->m_currentFramebuffer);
-                const Color src = framebuffer[offset];
-                
-                // Direct write instead of calling setPixel
-                // Shape blend, divided by 15 (not 16): see div15r.
-                const u32 ia = 0xFu - color.a;
-                framebuffer[offset] = Color(
-                    div15r(src.r * ia + color.r * color.a),
-                    div15r(src.g * ia + color.g * color.a),
-                    div15r(src.b * ia + color.b * color.a),
-                    static_cast<u8>(color.a + div15r(src.a * ia))
-                );
+                // Shape blend, divided by 15 (not 16): see div15r and blend4444.
+                u16* const fb16 = static_cast<u16*>(this->m_currentFramebuffer);
+                const u32 a = color.a;
+                if (g_canvas8) { blendPixelDirect(fb16, offset, color, static_cast<u8>(a)); return; }
+                fb16[offset] = blend4444(fb16[offset], blendKey(color.rgba, a), a);
             }
 
             inline void drawRect(const s32 x, const s32 y, const s32 w, const s32 h, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); vspan(Y, H);
+                    drawRect(X, Y, W, H, color);
+                    return;
+                }
+            #endif
                 if (w <= 0 || h <= 0) [[unlikely]] return;
                 
                 // Calculate clipped bounds
                 const s32 x_start = x < 0 ? 0 : x;
                 const s32 y_start = y < 0 ? 0 : y;
-                const s32 x_end = (x + w > cfg::FramebufferWidth) ? cfg::FramebufferWidth : x + w;
-                const s32 y_end = (y + h > cfg::FramebufferHeight) ? cfg::FramebufferHeight : y + h;
+                const s32 x_end = (x + w > s_physW) ? s_physW : x + w;
+                const s32 y_end = (y + h > s_physH) ? s_physH : y + h;
                 
                 // Early exit if completely outside bounds
                 if (x_start >= x_end || y_start >= y_end) [[unlikely]] return;
@@ -2461,19 +3449,25 @@ namespace tsl {
             // Below this many visible pixels a rect is drawn on the calling thread.
             static constexpr s32 kThreadedMinPx = 448 * 256;
 
-            // With the glass over a game, large fills stay on this thread too: the helper threads
-            // would first have to win time on the game's cores (same rule as the full-colour compose).
+            // Full colour over the glass, large fills: on this thread while a game is in front, where the
+            // render threads would first have to win time on its cores while this one waits for the last
+            // of them, unless the overlay asks for them (s_fcSpread). (The compose: s_drawHelpers.)
             bool fillOnThisThread() const {
                 return this->m_cgOn && !s_fcSpread && ult::glass::s_gameInFront.load(std::memory_order_acquire);
             }
+            static inline DrawHelpers s_drawHelpers;
 
             // Helper threads for the multi-threaded drawing: made for each call and joined before it
             // returns, on 4 stacks reserved once (first use), so a draw allocates nothing. 8 KB each:
             // the deepest job (full-colour compose rows + glassRow4x) needs ~1.1 KB, and libnx keeps
-            // the thread's reent + TLS (~1-2 KB) at the top. Priority 0x3B, any of the process's cores.
+            // the thread's reent + TLS (~1-2 KB) at the top. Priority 0x3B, any of the process's cores
+            // (Switch 1's 0-3, Switch 2's 0-7: see plugin_cores.h). With fewer than two (migration's
+            // policy) none are made: they would only take turns with the calling thread, which runs
+            // the parts.
             static constexpr size_t kHelperStackSize = 0x2000;
             static inline u8* s_helperStacks = nullptr;
-            static inline u64 s_helperCores = 0;
+            static inline u32 s_helperCores = 0;
+            static inline int s_helperPrio = 0;        // 0: not read yet
             static inline bool s_helperBusy = false;   // stacks in use: a nested call runs inline
 
             // Runs job(ctx, 0) .. job(ctx, n - 1) (n <= 4, ult::numThreads) on the helper threads and
@@ -2481,21 +3475,31 @@ namespace tsl {
             // so a failed thread never aborts the draw. One copy for all callers (runParallel adapts
             // their lambdas).
             using HelperJob = void (*)(const void* ctx, u32 part);
-        #if USING_LIVE_LOGGING_DIRECTIVE
-            // Live log: ticks the helper threads ran on each core (frame log, per frame)
-            static inline std::atomic<u64> s_helperCoreTicks[4] = {};
-        #endif
+            // The core a helper starts on, before it may move to any (Switch 2: one each, so they are
+            // spread even where the policy does not let a thread's cores be changed)
+            static s32 helperCore(u32 i) {
+            #if defined(__SWITCH2__)
+                return i ? pluginOtherCore(static_cast<s32>(svcGetCurrentProcessorNumber()), static_cast<int>(i) - 1)
+                         : static_cast<s32>(svcGetCurrentProcessorNumber());
+            #else
+                (void)i;
+                return -2;
+            #endif
+            }
             [[gnu::noinline]] static void runParallelImpl(u32 n, HelperJob job, const void* ctx) {
                 struct Part { HelperJob job; const void* ctx; u32 i; };
                 Thread th[4];
                 Part part[4];
                 bool started[4] = {};
                 if (n > 4u) n = 4u;
-                if (!s_helperStacks && !s_helperBusy) {
-                    s_helperStacks = static_cast<u8*>(aligned_alloc(0x1000, 4 * kHelperStackSize));
-                    svcGetInfo(&s_helperCores, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+                if (!s_helperPrio) {
+                    s_helperCores = pluginCores();
+                    s_helperPrio = pluginPriority(0x3B);
                 }
-                const bool threads = s_helperStacks && !s_helperBusy;
+                const bool multiCore = (s_helperCores & (s_helperCores - 1)) != 0;
+                if (multiCore && !s_helperStacks && !s_helperBusy)
+                    s_helperStacks = static_cast<u8*>(aligned_alloc(0x1000, 4 * kHelperStackSize));
+                const bool threads = multiCore && s_helperStacks && !s_helperBusy;
                 if (threads) s_helperBusy = true;
                 for (u32 i = 0; threads && i < n; ++i) {
                     part[i] = { job, ctx, i };
@@ -2504,15 +3508,15 @@ namespace tsl {
                             pt->job(pt->ctx, pt->i);
                         #if USING_LIVE_LOGGING_DIRECTIVE
                             if (ult::glassLog)
-                                for (u64 c = 0; c < 4; ++c) {
+                                for (u64 c = 0; c < PLUGIN_CORE_COUNT; ++c) {
                                     u64 v = 0;
                                     if (R_SUCCEEDED(svcGetInfo(&v, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, c)))
                                         s_helperCoreTicks[c].fetch_add(v, std::memory_order_relaxed);
                                 }
                         #endif
-                        }, &part[i], s_helperStacks + i * kHelperStackSize, kHelperStackSize, 0x3B, -2)))
+                        }, &part[i], s_helperStacks + i * kHelperStackSize, kHelperStackSize, s_helperPrio, helperCore(i))))
                         continue;
-                    svcSetThreadCoreMask(th[i].handle, -1, s_helperCores);
+                    pluginThreadFloat(th[i].handle, s_helperCores);
                     if (R_SUCCEEDED(threadStart(&th[i]))) started[i] = true;
                     else threadClose(&th[i]);
                 }
@@ -2529,14 +3533,23 @@ namespace tsl {
             }
 
             inline void drawRectMultiThreaded(const s32 x, const s32 y, const s32 w, const s32 h, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); vspan(Y, H);
+                    drawRectMultiThreaded(X, Y, W, H, color);
+                    return;
+                }
+            #endif
                 // Early exit for invalid dimensions
                 if (w <= 0 || h <= 0) return;
                 
                 // Calculate clipped bounds
                 const s32 x_start = x < 0 ? 0 : x;
                 const s32 y_start = y < 0 ? 0 : y;
-                const s32 x_end = (x + w > cfg::FramebufferWidth) ? cfg::FramebufferWidth : x + w;
-                const s32 y_end = (y + h > cfg::FramebufferHeight) ? cfg::FramebufferHeight : y + h;
+                const s32 x_end = (x + w > s_physW) ? s_physW : x + w;
+                const s32 y_end = (y + h > s_physH) ? s_physH : y + h;
                 
                 // Early exit if completely outside bounds
                 if (x_start >= x_end || y_start >= y_end) return;
@@ -2564,6 +3577,15 @@ namespace tsl {
             }
 
             inline void drawRectAdaptive(s32 x, s32 y, s32 w, s32 h, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); vspan(Y, H);
+                    drawRectAdaptive(X, Y, W, H, color);
+                    return;
+                }
+            #endif
                 if (!ult::limitedMemory)
                     drawRectMultiThreaded(x, y, w, h, color);
                 else
@@ -2581,28 +3603,42 @@ namespace tsl {
              * @param color Color
              */
             inline void drawEmptyRect(s32 x, s32 y, s32 w, s32 h, Color color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {   // its 1 px outline, 2 px wide
+                    PhysGuard g;
+                    if (w <= 0 || h <= 0) return;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); vspan(Y, H);
+                    const s32 t = std::min(std::min(hth(1), W), H);
+                    drawRect(X, Y, W, t, color);
+                    drawRect(X, Y + H - t, W, t, color);
+                    drawRect(X, Y + t, t, H - 2 * t, color);
+                    drawRect(X + W - t, Y + t, t, H - 2 * t, color);
+                    return;
+                }
+            #endif
                 const s32 x_end = x + w - 1;
                 const s32 y_end = y + h - 1;
 
                 if (x_end < 0 || y_end < 0 ||
-                    x >= cfg::FramebufferWidth ||
-                    y >= cfg::FramebufferHeight) [[unlikely]] return;
+                    x >= s_physW ||
+                    y >= s_physH) [[unlikely]] return;
 
                 const s32 line_x_start = x < 0 ? 0 : x;
-                const s32 line_x_end   = x_end >= cfg::FramebufferWidth
-                                         ? cfg::FramebufferWidth - 1 : x_end;
+                const s32 line_x_end   = x_end >= s_physW
+                                         ? s_physW - 1 : x_end;
 
                 u16* const fb16 = reinterpret_cast<u16*>(this->m_currentFramebuffer);
                 const u32  owv  = offsetWidthVar;
                 const u8   alpha = color.a;
 
                 // ── Horizontal lines — NEON row fill (xe is exclusive) ────────────
-                if (y >= 0 && y < cfg::FramebufferHeight)
+                if (y >= 0 && y < s_physH)
                     fillRowSpanNEON(fb16,
                         blockLinearYPart(static_cast<u32>(y), owv),
                         line_x_start, line_x_end + 1, color);
 
-                if (h > 1 && y_end >= 0 && y_end < cfg::FramebufferHeight)
+                if (h > 1 && y_end >= 0 && y_end < s_physH)
                     fillRowSpanNEON(fb16,
                         blockLinearYPart(static_cast<u32>(y_end), owv),
                         line_x_start, line_x_end + 1, color);
@@ -2612,11 +3648,11 @@ namespace tsl {
                 // xPart depends only on px, so hoist it out of the row loop.
                 if (h > 2) {
                     const s32 line_y_start = (y + 1) < 0 ? 0 : (y + 1);
-                    const s32 line_y_end   = (y_end - 1) >= cfg::FramebufferHeight
-                                             ? cfg::FramebufferHeight - 1 : (y_end - 1);
+                    const s32 line_y_end   = (y_end - 1) >= s_physH
+                                             ? s_physH - 1 : (y_end - 1);
 
                     if (line_y_start <= line_y_end) {
-                        if (x >= 0 && x < cfg::FramebufferWidth) {
+                        if (x >= 0 && x < s_physW) {
                             const u32 px = static_cast<u32>(x);
                             const u32 xPartL = ((px >> 5u) << 12u) | ((px & 16u) << 3u)
                                              | ((px & 8u)  <<  1u) |  (px & 7u);
@@ -2625,7 +3661,7 @@ namespace tsl {
                                     blockLinearYPart(static_cast<u32>(yi), owv) + xPartL,
                                     color, alpha);
                         }
-                        if (w > 1 && x_end >= 0 && x_end < cfg::FramebufferWidth) {
+                        if (w > 1 && x_end >= 0 && x_end < s_physW) {
                             const u32 px = static_cast<u32>(x_end);
                             const u32 xPartR = ((px >> 5u) << 12u) | ((px & 16u) << 3u)
                                              | ((px & 8u)  <<  1u) |  (px & 7u);
@@ -2648,9 +3684,26 @@ namespace tsl {
              * @param color Color
              */
             inline void drawLine(s32 x0, s32 y0, s32 x1, s32 y1, Color color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {   // 2 px wide: a rectangle when straight
+                    PhysGuard g;
+                    if (y0 == y1 || x0 == x1) {
+                        s32 X = std::min(x0, x1), Y = std::min(y0, y1);
+                        s32 W = std::max(x0, x1) - X + 1, H = std::max(y0, y1) - Y + 1;
+                        hspan(X, W); vspan(Y, H);
+                        drawRect(X, Y, W, H, color);
+                    } else {
+                        const bool steep = std::abs(y1 - y0) > std::abs(x1 - x0);
+                        drawLine(hpx(x0), hpy(y0), hpx(x1), hpy(y1), color);
+                        drawLine(hpx(x0) + (steep ? 1 : 0), hpy(y0) + (steep ? 0 : 1),
+                                 hpx(x1) + (steep ? 1 : 0), hpy(y1) + (steep ? 0 : 1), color);
+                    }
+                    return;
+                }
+            #endif
                 // Early exit for single point
                 if (x0 == x1 && y0 == y1) {
-                    if (x0 >= 0 && y0 >= 0 && x0 < cfg::FramebufferWidth && y0 < cfg::FramebufferHeight) {
+                    if (x0 >= 0 && y0 >= 0 && x0 < s_physW && y0 < s_physH) {
                         this->setPixelBlendDst(x0, y0, color);
                     }
                     return;
@@ -2673,7 +3726,7 @@ namespace tsl {
 
                 while (true) {
                     // Bounds check and draw pixel
-                    if (x >= 0 && y >= 0 && x < cfg::FramebufferWidth && y < cfg::FramebufferHeight) {
+                    if (x >= 0 && y >= 0 && x < s_physW && y < s_physH) {
                         this->setPixelBlendDst(x, y, color);
                     }
                     
@@ -2705,6 +3758,13 @@ namespace tsl {
              * @param color Color
              */
             inline void drawDashedLine(s32 x0, s32 y0, s32 x1, s32 y1, s32 line_width, Color color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    drawDashedLine(hpx(x0), hpy(y0), hpx(x1), hpy(y1), hth(line_width), color);
+                    return;
+                }
+            #endif
                 // Source of formula: https://www.cc.gatech.edu/grads/m/Aaron.E.McClennen/Bresenham/code.html
 
                 const s32 x_min = std::min(x0, x1);
@@ -2712,7 +3772,7 @@ namespace tsl {
                 const s32 y_min = std::min(y0, y1);
                 const s32 y_max = std::max(y0, y1);
 
-                if (x_min < 0 || y_min < 0 || x_min >= cfg::FramebufferWidth || y_min >= cfg::FramebufferHeight)
+                if (x_min < 0 || y_min < 0 || x_min >= s_physW || y_min >= s_physH)
                     return;
 
                 const s32 dx = x_max - x_min;
@@ -2739,7 +3799,7 @@ namespace tsl {
                         y++;
                     }
                     rendered++;
-                    if (x < 0 || y < 0 || x >= cfg::FramebufferWidth || y >= cfg::FramebufferHeight)
+                    if (x < 0 || y < 0 || x >= s_physW || y >= s_physH)
                         continue;
                     if (x <= x_max && y <= y_max) {
                         if (rendered > 0 && rendered < line_width) {
@@ -2754,6 +3814,13 @@ namespace tsl {
             }
 
             inline void drawCircle(const s32 centerX, const s32 centerY, const u16 radius, const bool filled, const Color& color, const Switch2Wheel* wheel = nullptr) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    drawCircle(hpx(centerX), hpy(centerY), static_cast<u16>(hth(radius)), filled, color, wheel);
+                    return;
+                }
+            #endif
                 // Small-radius fast path: radius ∈ {0,1,2,3}.
                 if (radius <= 3) {
                     if (filled) {
@@ -2773,8 +3840,8 @@ namespace tsl {
                         const s32 r = static_cast<s32>(radius);
                         // Clamp to framebuffer bounds here (not just scissor) so that
                         // blockLinearYPart never receives a negative or out-of-range row.
-                        s32 clip_left   = 0,                                       clip_right  = static_cast<s32>(cfg::FramebufferWidth);
-                        s32 clip_top    = std::max(centerY - r, 0),                clip_bottom = std::min(centerY + r, static_cast<s32>(cfg::FramebufferHeight) - 1);
+                        s32 clip_left   = 0,                                       clip_right  = static_cast<s32>(s_physW);
+                        s32 clip_top    = std::max(centerY - r, 0),                clip_bottom = std::min(centerY + r, static_cast<s32>(s_physH) - 1);
                         if (clip_top > clip_bottom) return;
                         if (this->m_scissorDepth != 0) [[unlikely]] {
                             const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
@@ -2822,9 +3889,9 @@ namespace tsl {
                 
                 const s32 bound = radius + 2;
                 s32 clip_left   = std::max(0, centerX - bound);
-                s32 clip_right  = std::min(static_cast<s32>(cfg::FramebufferWidth),  centerX + bound);
+                s32 clip_right  = std::min(static_cast<s32>(s_physW),  centerX + bound);
                 s32 clip_top    = std::max(0, centerY - bound);
-                s32 clip_bottom = std::min(static_cast<s32>(cfg::FramebufferHeight), centerY + bound);
+                s32 clip_bottom = std::min(static_cast<s32>(s_physH), centerY + bound);
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
                     clip_left   = std::max(clip_left,   static_cast<s32>(sc.x));
@@ -2868,9 +3935,9 @@ namespace tsl {
                                         if (sx*sx + sy*sy <= r2) ++cnt;
                                     }
                                     if (cnt)
-                                        blendPixelDirect(fb16, blockLinearOffset((u32)xc, rowBase),
+                                        blendPixelAA(fb16, blockLinearOffset((u32)xc, rowBase),
                                             switch2WheelColorAtCircle(*wheel, xc, yc, centerX, centerY),
-                                            (u8)((base_a * cnt + 4) / 8));
+                                            (u8)((base_a * cnt + 4) / 8), base_a, [&] { return r_f + 0.5f - sqrtf(d2); });
                                 }
                             }
                         }
@@ -2902,8 +3969,8 @@ namespace tsl {
                                         const float sx = px + kSamples[s][0], sy = py + kSamples[s][1];
                                         if (sx*sx + sy*sy <= r2) ++cnt;
                                     }
-                                    if (cnt) blendPixelDirect(fb16, blockLinearOffset((u32)xc, rowBase),
-                                                              color, (u8)((base_a * cnt + 4) / 8));
+                                    if (cnt) blendPixelAA(fb16, blockLinearOffset((u32)xc, rowBase), color,
+                                                          (u8)((base_a * cnt + 4) / 8), base_a, [&] { return r_f + 0.5f - sqrtf(d2); });
                                 }
                             }
                         }
@@ -2932,8 +3999,9 @@ namespace tsl {
                                     const float sd2 = sx*sx + sy*sy;
                                     if (sd2 >= inner_r2 && sd2 <= r2) ++cnt;
                                 }
-                                if (cnt) blendPixelDirect(fb16, blockLinearOffset((u32)xc, rowBase),
-                                                          color, (u8)((base_a * cnt + 4) / 8));
+                                if (cnt) blendPixelAA(fb16, blockLinearOffset((u32)xc, rowBase), color,
+                                                      (u8)((base_a * cnt + 4) / 8), base_a,
+                                                      [&] { const float d = sqrtf(d2); return std::min(r_f + 0.5f - d, d - r_f + 1.5f); });
                             }
                         }
                     }
@@ -2948,15 +4016,22 @@ namespace tsl {
             // only at the inner and outer edges so the stroke stays smooth but solid.
             inline void drawRing(const s32 centerX, const s32 centerY, const u16 rOuter,
                                  const u16 thickness, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    drawRing(hpx(centerX), hpy(centerY), static_cast<u16>(hth(rOuter)), static_cast<u16>(hth(thickness)), color);
+                    return;
+                }
+            #endif
                 const float ro     = static_cast<float>(rOuter);
                 const float ri     = static_cast<float>(rOuter > thickness ? rOuter - thickness : 0);
                 const u8    base_a = color.a;
 
                 const s32 bound = static_cast<s32>(rOuter) + 2;
                 s32 clip_left   = std::max(0, centerX - bound);
-                s32 clip_right  = std::min(static_cast<s32>(cfg::FramebufferWidth),  centerX + bound);
+                s32 clip_right  = std::min(static_cast<s32>(s_physW),  centerX + bound);
                 s32 clip_top    = std::max(0, centerY - bound);
-                s32 clip_bottom = std::min(static_cast<s32>(cfg::FramebufferHeight), centerY + bound);
+                s32 clip_bottom = std::min(static_cast<s32>(s_physH), centerY + bound);
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
                     clip_left   = std::max(clip_left,   static_cast<s32>(sc.x));
@@ -3004,7 +4079,7 @@ namespace tsl {
                             if (cov > 1.0f) cov = 1.0f;
                             if (cov > 0.0f) {
                                 const u8 aa = static_cast<u8>(base_a * cov + 0.5f);
-                                if (aa) blendPixelDirect(fb16, blockLinearOffset((u32)xc, rowBase), color, aa);
+                                blendPixelAA(fb16, blockLinearOffset((u32)xc, rowBase), color, aa, base_a, [&] { return cov; });
                             }
                         }
                     }
@@ -3017,11 +4092,36 @@ namespace tsl {
             // are built 4 columns at a time with NEON (switch2WheelDither's base + offset, clamp,
             // truncate), then each bar row is copied from its phase's row: opaque rows 8 px at a
             // time, anti-aliased edge rows through blendPixelDirect. Uses 2.5 KB of stack.
-            struct WheelBarRow { u32 rowBase; s32 py; u8 a; bool top; };
+            struct WheelBarRow { u32 rowBase; s32 py; u8 a; bool top; u8 a8; };   // a8: at 8 bits (g_canvas8)
             template <typename BaseAt>
             static void drawWheelBars(u16* fb16, const WheelBarRow* rows, u32 nRows, s32 mx0, s32 mx1,
                                       s32 topPy, s32 botPy, bool anyTop, bool anyBot, BaseAt&& baseAt) {
                 static constexpr s32 kChunk = 64;
+                if (g_canvas8) {   // 256 levels: one row of colours per bar, no dithering
+                    u32* const fb = reinterpret_cast<u32*>(fb16);
+                    for (s32 c0 = mx0; c0 < mx1; ) {
+                        const s32 c1 = std::min(mx1, (c0 & ~(kChunk - 1)) + kChunk);
+                        u32 col[2][kChunk];
+                        for (u32 bar = 0; bar < 2; ++bar) {
+                            if (!(bar == 0 ? anyTop : anyBot)) continue;
+                            for (s32 px = c0; px < c1; ++px) {
+                                float b3[3];
+                                baseAt(px, bar == 0 ? topPy : botPy, b3);
+                                col[bar][px - c0] = switch2WheelDither(b3, px, 0).c8;
+                            }
+                        }
+                        for (u32 k = 0; k < nRows; ++k) {
+                            const u32* const src = col[rows[k].top ? 0 : 1];
+                            const u32 a = rows[k].a8;
+                            for (s32 px = c0; px < c1; ++px) {
+                                u32& d = fb[blockLinearOffset(static_cast<u32>(px), rows[k].rowBase)];
+                                d = a == 255u ? src[px - c0] : px8::blend(d, src[px - c0], a);
+                            }
+                        }
+                        c0 = c1;
+                    }
+                    return;
+                }
                 // switch2WheelDither computes base + (bayer / 15 - 0.5) + 0.5, which -ffast-math contracts
                 // to one fused multiply-add, base + bayer * (1 / 15). The same fused operation is used here
                 // so the bars match the per-pixel code bit for bit (two separate additions would differ by
@@ -3080,6 +4180,15 @@ namespace tsl {
             }
 
             inline void drawBorderedRoundedRect(const s32 x, const s32 y, const s32 width, const s32 height, const s32 thickness, const s32 radius, const Color& highlightColor, const Switch2Wheel* wheel = nullptr) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = width, H = height;
+                    hspan(X, W); vspan(Y, H);
+                    drawBorderedRoundedRect(X, Y, W, H, hth(thickness), hth(radius), highlightColor, wheel);
+                    return;
+                }
+            #endif
             #if USING_LIVE_LOGGING_DIRECTIVE
                 DrawTimer drawTimer_{0};
             #endif
@@ -3119,8 +4228,8 @@ namespace tsl {
                 const u8   base_a = highlightColor.a;
 
                 // Scissor bounds
-                s32 sc_x = 0, sc_xe = static_cast<s32>(cfg::FramebufferWidth);
-                s32 sc_y = 0, sc_ye = static_cast<s32>(cfg::FramebufferHeight);
+                s32 sc_x = 0, sc_xe = static_cast<s32>(s_physW);
+                s32 sc_y = 0, sc_ye = static_cast<s32>(s_physH);
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
                     sc_x  = static_cast<s32>(sc.x);
@@ -3161,7 +4270,7 @@ namespace tsl {
                         else              s = 0.75f + (static_cast<float>(by - py) / perimH) * 0.25f;
                         s -= wheel->rotFrac;
                         s -= floorf(s);
-                        const Color wc = switch2WheelColorFromS(*wheel, s, px, py);
+                        const Ink wc = switch2WheelColorFromS(*wheel, s, px, py);
                         blendPixelDirect(fb16, blockLinearOffset(static_cast<u32>(px), rb), wc, base_a);
                     }
                 };
@@ -3313,7 +4422,7 @@ namespace tsl {
                                 // Skip off-screen AA pixels: getPixelOffset only checks the scissor, so a negative x / y
                                 // (border partly off the left / top edge) would wrap and write outside the framebuffer.
                                 auto aa = [&](s32 px, s32 py, const Color& c) {
-                                    if (static_cast<u32>(px) < cfg::FramebufferWidth && static_cast<u32>(py) < cfg::FramebufferHeight)
+                                    if (static_cast<u32>(px) < s_physW && static_cast<u32>(py) < s_physH)
                                         this->setPixelBlendDst(px, py, c);
                                 };
                                 aa(edgeX,  edgeY,  aaColor1);
@@ -3366,7 +4475,7 @@ namespace tsl {
                     // cxL/cxR/cyT/cyB already computed above (shared with the Switch1 path).
                     Switch2Anchors an;
                     if (wheel != nullptr) switch2WheelResolve(*wheel, an);
-                    auto switch2WheelColorAtAn = [&](s32 px, s32 py) __attribute__((always_inline)) -> Color {
+                    auto switch2WheelColorAtAn = [&](s32 px, s32 py) __attribute__((always_inline)) -> Ink {
                         float b3[3];
                         switch2WheelBaseFromAnchors(an, switch2WheelSAt(*wheel, px, py, cxL, cxR, ccyT, ccyB, Ri), b3);
                         return switch2WheelDither(b3, px, py);
@@ -3399,10 +4508,11 @@ namespace tsl {
                             const float c_mid   = outer_m * inner_m;
                             if (!(c_mid > 0.0f)) continue;
                             const u8 alpha_mid = static_cast<u8>(base_a * c_mid + 0.5f);
-                            if (alpha_mid == 0u) continue;
+                            const u8 alpha_mid8 = static_cast<u8>(static_cast<float>(alpha8(Color(0xFFFFu), base_a)) * c_mid + 0.5f);
+                            if ((g_canvas8 ? alpha_mid8 : alpha_mid) == 0u) continue;
                             if (nRows == kMaxMidRows) { fits = false; break; }
                             const bool top = py <= ccyT;
-                            rows[nRows++] = { blockLinearYPart(static_cast<u32>(py), owv), py, alpha_mid, top };
+                            rows[nRows++] = { blockLinearYPart(static_cast<u32>(py), owv), py, alpha_mid, top, alpha_mid8 };
                             if (top) { anyTop = true; topPy = py; } else { anyBot = true; botPy = py; }
                         }
                         if (fits) {
@@ -3441,20 +4551,20 @@ namespace tsl {
                                 const float c_mid   = outer_m * inner_m;
                                 if (c_mid > 0.0f) {
                                     const u8 alpha_mid = static_cast<u8>(base_a * c_mid + 0.5f);
-                                    if (alpha_mid > 0u) {
+                                    if (g_canvas8 || alpha_mid > 0u) {
                                         const s32 mx0 = std::max(cxL + 1, sc_x);
                                         const s32 mx1 = std::min(cxR,     sc_xe);
                                         if (wheel != nullptr) {
                                             if (!midDone)
                                             for (s32 px = mx0; px < mx1; ++px) {
-                                                const Color wc = switch2WheelColorAtAn(px, py);
-                                                blendPixelDirect(fb16, blockLinearOffset(static_cast<u32>(px), rowBase), wc, alpha_mid);
+                                                const Ink wc = switch2WheelColorAtAn(px, py);
+                                                blendPixelAA(fb16, blockLinearOffset(static_cast<u32>(px), rowBase), wc, alpha_mid, base_a, [&] { return c_mid; });
                                             }
-                                        } else if (alpha_mid == base_a) {
+                                        } else if (alpha_mid == base_a && (!g_canvas8 || c_mid >= 1.0f)) {
                                             fillRowSpanNEON(fb16, rowBase, mx0, mx1, highlightColor);
                                         } else {
                                             for (s32 px = mx0; px < mx1; ++px)
-                                                blendPixelDirect(fb16, blockLinearOffset(static_cast<u32>(px), rowBase), highlightColor, alpha_mid);
+                                                blendPixelAA(fb16, blockLinearOffset(static_cast<u32>(px), rowBase), highlightColor, alpha_mid, base_a, [&] { return c_mid; });
                                         }
                                     }
                                 }
@@ -3497,8 +4607,8 @@ namespace tsl {
                                 const float cov     = outer_t * inner_t;
                                 if (cov <= 0.0f) continue;
                                 const u8 alpha = static_cast<u8>(base_a * cov + 0.5f);
-                                if (alpha > 0u) {
-                                    Color pc = highlightColor;
+                                if (g_canvas8 || alpha > 0u) {
+                                    Ink pc = highlightColor;
                                     if ((sideZone || cornerZone) && dx >= 1) {
                                         if (!sideHave[side]) {
                                             float sPos;
@@ -3517,7 +4627,7 @@ namespace tsl {
                                     } else if (wheel != nullptr) {
                                         pc = switch2WheelColorAtAn(px, py);
                                     }
-                                    blendPixelDirect(fb16, blockLinearOffset(static_cast<u32>(px), rowBase), pc, alpha);
+                                    blendPixelAA(fb16, blockLinearOffset(static_cast<u32>(px), rowBase), pc, alpha, base_a, [&] { return cov; });
                                 }
                             }
                         }
@@ -3526,18 +4636,37 @@ namespace tsl {
 
             }
             
+            // One pixel at an 8-bit alpha (g_canvas8)
+            ALWAYS_INLINE static void blendPixel8(u16* fb16, u32 off, u32 c8, u32 a8) noexcept {
+                u32& d = reinterpret_cast<u32*>(fb16)[off];
+                d = a8 >= 255u ? (c8 | 0xFF000000u) : px8::blend(d, c8, a8);
+            }
+            // A shape's edge pixel: a4 = its alpha on an RGBA4444 frame; on an RGBA8888 one, the
+            // colour's alpha (base_a) times the coverage cov() (clamped to 0..1).
+            template<typename Cov>
+            ALWAYS_INLINE static void blendPixelAA(u16* fb16, u32 off, const Ink& ink, u8 a4, u8 base_a, Cov&& cov) noexcept {
+                if (g_canvas8) {
+                    const float c = std::min(1.0f, std::max(0.0f, static_cast<float>(cov())));
+                    const u32 a = alpha8(ink.c, base_a);
+                    blendPixel8(fb16, off, ink.c8 ? ink.c8 : color8(ink.c), static_cast<u32>(static_cast<float>(a) * c + 0.5f));
+                    return;
+                }
+                if (a4) blendPixelDirect(fb16, off, ink.c, a4);
+            }
+            ALWAYS_INLINE static void blendPixelDirect(u16* fb16, u32 off, const Ink& ink, u8 a) noexcept {
+                if (ink.c8) blendPixel8(fb16, off, ink.c8, alpha8(ink.c, a));
+                else        blendPixelDirect(fb16, off, ink.c, a);
+            }
             ALWAYS_INLINE static void blendPixelDirect(u16* fb16, u32 off, const Color& color, u8 a) noexcept {
+                if (g_canvas8) {
+                    blendPixel8(fb16, off, color8(color), a == color.a ? alpha8(color, a) : a * 17u);
+                    return;
+                }
                 if (a == 0xFu) {
                     reinterpret_cast<Color*>(fb16)[off] = color;
                 } else {
-                    const u8 invA = static_cast<u8>(15u - a);
-                    const Color src = reinterpret_cast<const Color*>(fb16)[off];
-                    // Divided by 15 (not 16): see Renderer::div15r.
-                    reinterpret_cast<Color*>(fb16)[off] = Color(
-                        div15r(((src.r * invA) + (color.r * a))),
-                        div15r(((src.g * invA) + (color.g * a))),
-                        div15r(((src.b * invA) + (color.b * a))),
-                        a + div15r((src.a * invA)));
+                    // Divided by 15 (not 16): see Renderer::div15r and blend4444.
+                    fb16[off] = blend4444(fb16[off], blendKey(color.rgba, a), a);
                 }
             }
 
@@ -3549,6 +4678,13 @@ namespace tsl {
                                                       long long dy1sq, long long dy2sq,
                                                       long long r2_scaled,
                                                       const Color& color, u8 base_a) noexcept {
+                if (g_canvas8) {   // the edge by its distance from the circle (all in half pixels)
+                    const float dx = static_cast<float>(px2 - cx2), dy = static_cast<float>(dy1sq - dy2sq) * 0.25f;
+                    const float cov = (sqrtf(static_cast<float>(r2_scaled)) + 1.0f - sqrtf(dx * dx + dy * dy)) * 0.5f;
+                    if (cov > 0.0f)
+                        blendPixelAA(fb16, blockLinearOffset(static_cast<u32>(xp), rowBase), color, base_a, base_a, [&] { return cov; });
+                    return;
+                }
                 const long long dx1 = px2 + 1 - cx2,  dx2 = px2 - 1 - cx2;
                 const long long dx1sq = dx1*dx1, dx2sq = dx2*dx2;
                 const int hits = (int)(dx1sq+dy1sq <= r2_scaled)
@@ -3571,6 +4707,7 @@ namespace tsl {
                                                       const Color& color) {
                 const s32 span = xe - xs;
                 if (span <= 0) return;
+                if (g_canvas8) { fillRowSpan8(reinterpret_cast<u32*>(fb16), rowBase, xs, xe, color); return; }
                 const u32 bpX     = static_cast<u32>(xs);
                 const s32 prologue = static_cast<s32>((8u - (bpX & 7u)) & 7u);
                 const s32 pe      = std::min(prologue, span);
@@ -3589,14 +4726,10 @@ namespace tsl {
                     // ── Partial-opacity: NEON blend ────────────────────────────────
                     const u8  alpha  = color.a;
                     const u8  invA   = static_cast<u8>(15u - alpha);
-                    auto scalarBlend = [&](s32 i) {
+                    const u64 key = blendKey(color.rgba, alpha);
+                    auto scalarBlend = [&](s32 i) {                          // / 15, rounded (blend4444)
                         const u32 off = blockLinearOffset(bpX + static_cast<u32>(i), rowBase);
-                        const Color src = reinterpret_cast<const Color*>(fb16)[off];
-                        reinterpret_cast<Color*>(fb16)[off] = Color(          // / 15, rounded
-                            div15r(((src.r * invA) + (color.r * alpha))),
-                            div15r(((src.g * invA) + (color.g * alpha))),
-                            div15r(((src.b * invA) + (color.b * alpha))),
-                            alpha + div15r((src.a * invA)));
+                        fb16[off] = blend4444(fb16[off], key, alpha);
                     };
 
                     // 8-bit lanes, 16 pixels per step: every value here is <= 15*15 = 225 and fits a byte.
@@ -3646,6 +4779,15 @@ namespace tsl {
             // prefetcher, so otherwise every line is a stall in turn. One 64-byte line holds 16
             // pixels of a row pair. Only a hint: it changes no pixel and never faults.
             [[gnu::noinline]] static void prefetchArea(const u16* fb16, s32 x0, s32 x1, s32 y0, s32 y1) noexcept {
+                if (g_canvas8) {   // (a line holds 8 pixels of a row pair)
+                    const u32* const fb = reinterpret_cast<const u32*>(fb16);
+                    for (s32 py = y0 & ~1; py < y1; py += 2) {
+                        const u32 rb = blockLinearYPart(static_cast<u32>(py), offsetWidthVar);
+                        for (s32 px = x0 & ~7; px < x1; px += 8)
+                            __builtin_prefetch(fb + blockLinearOffset(static_cast<u32>(px), rb), 1, 3);
+                    }
+                    return;
+                }
                 for (s32 py = y0 & ~1; py < y1; py += 2) {
                     const u32 rb = blockLinearYPart(static_cast<u32>(py), offsetWidthVar);
                     for (s32 px = x0 & ~15; px < x1; px += 16)
@@ -3666,9 +4808,9 @@ namespace tsl {
                 // radius == 0: degenerate to a plain filled rectangle
                 if (radius <= 0) {
                     const s32 clip_x     = std::max({0, x, (self->m_scissorDepth ? (s32)self->m_scissorStack[self->m_scissorDepth-1].x     : 0)});
-                    const s32 clip_x_end = std::min({(s32)cfg::FramebufferWidth,  x_end, (self->m_scissorDepth ? (s32)self->m_scissorStack[self->m_scissorDepth-1].x_max : (s32)cfg::FramebufferWidth)});
+                    const s32 clip_x_end = std::min({(s32)s_physW,  x_end, (self->m_scissorDepth ? (s32)self->m_scissorStack[self->m_scissorDepth-1].x_max : (s32)s_physW)});
                     const s32 clip_y     = std::max({0, y, (self->m_scissorDepth ? (s32)self->m_scissorStack[self->m_scissorDepth-1].y     : 0)});
-                    const s32 clip_y_end = std::min({(s32)cfg::FramebufferHeight, y_end, (self->m_scissorDepth ? (s32)self->m_scissorStack[self->m_scissorDepth-1].y_max : (s32)cfg::FramebufferHeight)});
+                    const s32 clip_y_end = std::min({(s32)s_physH, y_end, (self->m_scissorDepth ? (s32)self->m_scissorStack[self->m_scissorDepth-1].y_max : (s32)s_physH)});
                     if (clip_x >= clip_x_end || clip_y >= clip_y_end) return;
                     u16* fb16 = reinterpret_cast<u16*>(self->m_currentFramebuffer);
                     for (s32 yc = std::max(startRow, clip_y); yc < std::min(endRow, clip_y_end); ++yc) {
@@ -3680,9 +4822,9 @@ namespace tsl {
         
                 // Clamp x/y extents to both framebuffer AND active scissor rectangle
                 s32 clip_x     = std::max(0, x);
-                s32 clip_x_end = std::min<s32>(cfg::FramebufferWidth, x_end);
+                s32 clip_x_end = std::min<s32>(s_physW, x_end);
                 s32 clip_y     = std::max(0, y);
-                s32 clip_y_end = std::min<s32>(cfg::FramebufferHeight, y_end);
+                s32 clip_y_end = std::min<s32>(s_physH, y_end);
                 if (self->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = self->m_scissorStack[self->m_scissorDepth - 1];
                     clip_x     = std::max(clip_x,     static_cast<s32>(sc.x));
@@ -3773,6 +4915,15 @@ namespace tsl {
              * @param color Color
              */
             inline void drawRoundedRectMultiThreaded(const s32 x, const s32 y, const s32 w, const s32 h, const s32 radius, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); vspan(Y, H);
+                    drawRoundedRectMultiThreaded(X, Y, W, H, hth(radius), color);
+                    return;
+                }
+            #endif
             #if USING_LIVE_LOGGING_DIRECTIVE
                 DrawTimer drawTimer_{3};
             #endif
@@ -3781,8 +4932,8 @@ namespace tsl {
                 // Calculate clipped bounds for early exit check
                 const s32 clampedX = std::max(0, x);
                 const s32 clampedY = std::max(0, y);
-                const s32 clampedXEnd = std::min(static_cast<s32>(cfg::FramebufferWidth), x + w);
-                const s32 clampedYEnd = std::min(static_cast<s32>(cfg::FramebufferHeight), y + h);
+                const s32 clampedXEnd = std::min(static_cast<s32>(s_physW), x + w);
+                const s32 clampedYEnd = std::min(static_cast<s32>(s_physH), y + h);
                 
                 // Early exit if nothing to draw after clamping
                 if (clampedX >= clampedXEnd || clampedY >= clampedYEnd) return;
@@ -3825,22 +4976,40 @@ namespace tsl {
              * @param color Color
              */
             inline void drawRoundedRectSingleThreaded(s32 x, s32 y, s32 w, s32 h, s32 radius, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); vspan(Y, H);
+                    drawRoundedRectSingleThreaded(X, Y, W, H, hth(radius), color);
+                    return;
+                }
+            #endif
             #if USING_LIVE_LOGGING_DIRECTIVE
                 DrawTimer drawTimer_{3};
             #endif
                 if (w <= 0 || h <= 0) return;
             
                 const s32 clampedY = std::max(0, y);
-                const s32 clampedYEnd = std::min(static_cast<s32>(cfg::FramebufferHeight), y + h);
+                const s32 clampedYEnd = std::min(static_cast<s32>(s_physH), y + h);
             
                 // Early exit if nothing to draw after clamping
-                if (x + w <= 0 || x >= static_cast<s32>(cfg::FramebufferWidth) || clampedY >= clampedYEnd)
+                if (x + w <= 0 || x >= static_cast<s32>(s_physW) || clampedY >= clampedYEnd)
                     return;
             
                 processRoundedRectChunk(this, x, y, w, h, radius, color, clampedY, clampedYEnd);
             }
             
             inline void drawRoundedRect(s32 x, s32 y, s32 w, s32 h, s32 radius, Color color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); vspan(Y, H);
+                    drawRoundedRect(X, Y, W, H, hth(radius), color);
+                    return;
+                }
+            #endif
                 if (!ult::limitedMemory)
                     drawRoundedRectMultiThreaded(x, y, w, h, radius, color);
                 else
@@ -3849,6 +5018,15 @@ namespace tsl {
             
                                                 
             inline void drawUniformRoundedRect(const s32 x, const s32 y, const s32 w, const s32 h, const Color& color) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); vspan(Y, H);
+                    drawUniformRoundedRect(X, Y, W, H, color);
+                    return;
+                }
+            #endif
             #if USING_LIVE_LOGGING_DIRECTIVE
                 DrawTimer drawTimer_{3};
             #endif
@@ -3856,8 +5034,8 @@ namespace tsl {
                 // Clamp to framebuffer bounds
                 s32 clip_left   = std::max(0, x);
                 s32 clip_top    = std::max(0, y);
-                s32 clip_right  = std::min(static_cast<s32>(cfg::FramebufferWidth),  x + w);
-                s32 clip_bottom = std::min(static_cast<s32>(cfg::FramebufferHeight), y + h);
+                s32 clip_right  = std::min(static_cast<s32>(s_physW),  x + w);
+                s32 clip_bottom = std::min(static_cast<s32>(s_physH), y + h);
 
                 // Also clamp to active scissor rectangle
                 if (this->m_scissorDepth != 0) [[unlikely]] {
@@ -3921,8 +5099,8 @@ namespace tsl {
                         } else if (d2 <= aa_thresh) {
                             const float alpha = r_f + 1.0f - sqrtf(d2);  // 1.0→0.0 over [r, r+1]
                             if (alpha > 0.0f)
-                                blendPixelDirect(fb16, off, color,
-                                    static_cast<u8>(base_a * alpha + 0.5f));
+                                blendPixelAA(fb16, off, color,
+                                    static_cast<u8>(base_a * alpha + 0.5f), base_a, [&] { return alpha; });
                         }
                     };
 
@@ -3975,6 +5153,15 @@ namespace tsl {
                                                       const s32 w, const s32 h,
                                                       const s32 T, const Color& color,
                                                       const Switch2Wheel* wheel = nullptr) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    s32 X = x, Y = y, W = w, H = h;
+                    hspan(X, W); vspan(Y, H);
+                    drawUniformRoundedRectBorder(X, Y, W, H, hth(T), color, wheel);
+                    return;
+                }
+            #endif
             #if USING_LIVE_LOGGING_DIRECTIVE
                 DrawTimer drawTimer_{1};
             #endif
@@ -3984,8 +5171,8 @@ namespace tsl {
 
                 s32 clip_left   = std::max(0, x);
                 s32 clip_top    = std::max(0, y);
-                s32 clip_right  = std::min(static_cast<s32>(cfg::FramebufferWidth),  x + w);
-                s32 clip_bottom = std::min(static_cast<s32>(cfg::FramebufferHeight), y + h);
+                s32 clip_right  = std::min(static_cast<s32>(s_physW),  x + w);
+                s32 clip_bottom = std::min(static_cast<s32>(s_physH), y + h);
 
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
@@ -4011,7 +5198,7 @@ namespace tsl {
 
                 Switch2Anchors an;
                 if (wheel != nullptr) switch2WheelResolve(*wheel, an);
-                auto pillColorAn = [&](s32 px, s32 py) __attribute__((always_inline)) -> Color {
+                auto pillColorAn = [&](s32 px, s32 py) __attribute__((always_inline)) -> Ink {
                     float b3[3];
                     switch2WheelBaseFromAnchors(an, switch2WheelSAtPill(*wheel, px, py, corner_x_left, corner_x_right, corner_y_top, corner_y_bot), b3);
                     return switch2WheelDither(b3, px, py);
@@ -4027,7 +5214,7 @@ namespace tsl {
                 const bool phiHit = wheel != nullptr && s_phi.set && __builtin_memcmp(s_phi.key, phiKey, sizeof(phiKey)) == 0;
                 u32 phiIdx = 0;
                 if (wheel != nullptr && !phiHit) { __builtin_memcpy(s_phi.key, phiKey, sizeof(phiKey)); s_phi.n = 0; s_phi.set = false; }
-                auto pillCapColorAn = [&](s32 px, s32 py) __attribute__((always_inline)) -> Color {
+                auto pillCapColorAn = [&](s32 px, s32 py) __attribute__((always_inline)) -> Ink {
                     float b3[3];
                     const u32 i = phiIdx++;
                     float* const slot = i < 1536u ? &s_phi.phi[i] : nullptr;
@@ -4057,7 +5244,7 @@ namespace tsl {
                         if (nRows == kMaxMidRows) { fits = false; break; }
                         const bool top = static_cast<float>(yc) <= pivot;
                         rows[nRows++] = { blockLinearYPart(static_cast<u32>(yc), offsetWidthVar), yc,
-                                          static_cast<u8>(base_a * combined_mid + 0.5f), top };
+                                          static_cast<u8>(base_a * combined_mid + 0.5f), top, static_cast<u8>(static_cast<float>(alpha8(Color(0xFFFFu), base_a)) * combined_mid + 0.5f) };
                         if (top) { anyTop = true; topPy = yc; } else { anyBot = true; botPy = yc; }
                     }
                     if (fits) {
@@ -4087,7 +5274,7 @@ namespace tsl {
                         if (ls < le) {
                             if (wheel != nullptr) {
                                 for (s32 xi = ls; xi < le; ++xi) {
-                                    const Color wc = pillColorAn(xi, yc);
+                                    const Ink wc = pillColorAn(xi, yc);
                                     const u32 off = blockLinearOffset(static_cast<u32>(xi), rowBase);
                                     blendPixelDirect(fb16, off, wc, base_a);
                                 }
@@ -4101,7 +5288,7 @@ namespace tsl {
                         if (rs < re) {
                             if (wheel != nullptr) {
                                 for (s32 xi = rs; xi < re; ++xi) {
-                                    const Color wc = pillColorAn(xi, yc);
+                                    const Ink wc = pillColorAn(xi, yc);
                                     const u32 off = blockLinearOffset(static_cast<u32>(xi), rowBase);
                                     blendPixelDirect(fb16, off, wc, base_a);
                                 }
@@ -4146,12 +5333,12 @@ namespace tsl {
 
                         const u32 off   = blockLinearOffset(static_cast<u32>(xc_), rowBase);
                         const u8  alpha = static_cast<u8>(base_a * combined + 0.5f);
-                        if (alpha > 0u) {
+                        if (g_canvas8 || alpha > 0u) {
                             if (wheel != nullptr) {
-                                const Color wc = pillCapColorAn(xc_, yc);
-                                blendPixelDirect(fb16, off, wc, alpha);
+                                const Ink wc = pillCapColorAn(xc_, yc);
+                                blendPixelAA(fb16, off, wc, alpha, base_a, [&] { return combined; });
                             } else {
-                                blendPixelDirect(fb16, off, color, alpha);
+                                blendPixelAA(fb16, off, color, alpha, base_a, [&] { return combined; });
                             }
                         }
                     };
@@ -4186,10 +5373,10 @@ namespace tsl {
                             for (s32 xi = xc; xi < mid_end; ++xi) {
                                 const u32 off = blockLinearOffset(static_cast<u32>(xi), rowBase);
                                 if (wheel != nullptr) {
-                                    const Color wc = pillColorAn(xi, yc);
-                                    blendPixelDirect(fb16, off, wc, mid_alpha);
+                                    const Ink wc = pillColorAn(xi, yc);
+                                    blendPixelAA(fb16, off, wc, mid_alpha, base_a, [&] { return combined_mid; });
                                 } else {
-                                    blendPixelDirect(fb16, off, color, mid_alpha);
+                                    blendPixelAA(fb16, off, color, mid_alpha, base_a, [&] { return combined_mid; });
                                 }
                             }
                         }
@@ -4204,8 +5391,8 @@ namespace tsl {
             }
 
             ALWAYS_INLINE static u32 blockLinearYPart(u32 y, u32 owv) noexcept {
-                return ((((y & 127u) >> 4u) + ((y >> 7u) * owv)) << 9u)
-                     + ((y & 8u) << 5u) + ((y & 6u) << 4u) + ((y & 1u) << 3u);
+                return (((y >> 7u) * owv) << 9u)              // ((y & 127) >> 4) << 9 | (y & 8) << 5:
+                     + ((y & 0x78u) << 5u) + ((y & 6u) << 4u) + ((y & 1u) << 3u);   // one mask
             }
 
             ALWAYS_INLINE static u32 blockLinearOffset(u32 px, u32 yPart) noexcept {
@@ -4226,6 +5413,11 @@ namespace tsl {
             inline void processBMPChunk(const u32 x, const u32 y, const s32 imageW, const u8* preprocessedData,
                                         const s32 startRow, const s32 endRow, const u8 globalAlphaLimit,
                                         const bool preserveAlpha = false) {
+                if (g_canvas8) {
+                    processBMPChunk8(static_cast<s32>(x), static_cast<s32>(y), imageW, preprocessedData, startRow, endRow,
+                                     globalAlphaLimit, preserveAlpha);
+                    return;
+                }
                 
                 const s32 bytesPerRow = imageW * 2;
 
@@ -4365,9 +5557,280 @@ namespace tsl {
                 }
             }
             
+        #if TSL_HIDPI
+            // Bilinear taps for physical pixel i of n over a source of m pixels (centres aligned)
+            static void hidpiTap(s32 i, s32 n, s32 m, s32& i0, s32& i1, u32& f8) {
+                const float p = (static_cast<float>(i) + 0.5f) * static_cast<float>(m) / static_cast<float>(n) - 0.5f;
+                const float c = p < 0.0f ? 0.0f : (p > static_cast<float>(m - 1) ? static_cast<float>(m - 1) : p);
+                i0 = static_cast<s32>(c);
+                i1 = i0 + 1 < m ? i0 + 1 : i0;
+                f8 = static_cast<u32>((c - static_cast<float>(i0)) * 256.0f + 0.5f);
+            }
+            // The column taps of a row resampled from m to n pixels, worked out once per draw (they
+            // are the same for every row): false when n is past the table, and the caller then
+            // takes them pixel by pixel.
+            static constexpr s32 kHidpiTapMax = 2048;
+            static inline s32 s_tapX0[kHidpiTapMax], s_tapX1[kHidpiTapMax];
+            static inline u32 s_tapFx[kHidpiTapMax];
+            static bool hidpiTapsX(s32 n, s32 m) {
+                if (n > kHidpiTapMax) return false;
+                for (s32 c = 0; c < n; ++c) hidpiTap(c, n, m, s_tapX0[c], s_tapX1[c], s_tapFx[c]);
+                return true;
+            }
+            // Four RGBA samples (any bits per channel, given as 0..max) mixed bilinearly,
+            // premultiplied, back to straight: out[4], each 0..max
+            static void hidpiMix(const u32 a[4], const u32 b[4], const u32 c[4], const u32 d[4],
+                                 u32 fx, u32 fy, u32 maxv, u32 out[4]) {
+                const u32 wa = (256 - fx) * (256 - fy), wb = fx * (256 - fy), wc = (256 - fx) * fy, wd = fx * fy;
+                const u32 al = (a[3] * wa + b[3] * wb + c[3] * wc + d[3] * wd + 32768u) >> 16;
+                out[3] = al;
+                if (!al) { out[0] = out[1] = out[2] = 0; return; }
+                const u64 pa = a[3], pb = b[3], pc = c[3], pd = d[3];
+                for (u32 k = 0; k < 3; ++k) {
+                    const u64 v = a[k] * pa * wa + b[k] * pb * wb + c[k] * pc * wc + d[k] * pd * wd;   // x alpha x 65536
+                    // round(v / (al << 16)) = floor((v + al << 15) / (al << 16)), taken as the
+                    // 16-bit shift and then a 32-bit divide by al (floor of a floor): the same result
+                    // as the 64-bit divide, which is several times slower
+                    const u32 t = static_cast<u32>((v + (static_cast<u64>(al) << 15)) >> 16);
+                    const u32 r = t / al;
+                    out[k] = r > maxv ? maxv : r;
+                }
+            }
+            // Resamples a w x h bitmap (RGBA8888, or drawBitmapRGBA4444's 4444 bytes) to W x H, bilinear
+            // and premultiplied, into out (W * H * bpp bytes).
+            static void hidpiResample(const u8* src, s32 w, s32 h, s32 W, s32 H, bool is4444, u8* out) {
+                static s32 s_x0[2048], s_x1[2048];
+                static u32 s_fx[2048];
+                if (W > 2048) return;
+                for (s32 c = 0; c < W; ++c) hidpiTap(c, W, w, s_x0[c], s_x1[c], s_fx[c]);
+                const u32 bpp = is4444 ? 2u : 4u;
+                for (s32 r = 0; r < H; ++r) {
+                    s32 y0, y1; u32 fy;
+                    hidpiTap(r, H, h, y0, y1, fy);
+                    const u8* const ra = src + static_cast<size_t>(y0) * w * bpp;
+                    const u8* const rb = src + static_cast<size_t>(y1) * w * bpp;
+                    u8* q = out + static_cast<size_t>(r) * W * bpp;
+                    for (s32 c = 0; c < W; ++c, q += bpp) {
+                        u32 A[4], B[4], C[4], D[4], o[4];
+                        if (is4444) {
+                            auto un = [](const u8* p, u32 v[4]) { v[0] = p[0] >> 4; v[1] = p[0] & 15u; v[2] = p[1] >> 4; v[3] = p[1] & 15u; };
+                            un(ra + s_x0[c] * 2, A); un(ra + s_x1[c] * 2, B); un(rb + s_x0[c] * 2, C); un(rb + s_x1[c] * 2, D);
+                            hidpiMix(A, B, C, D, s_fx[c], fy, 15u, o);
+                            q[0] = static_cast<u8>((o[0] << 4) | o[1]);
+                            q[1] = static_cast<u8>((o[2] << 4) | o[3]);
+                        } else {
+                            const u8 *pa = ra + s_x0[c] * 4, *pb = ra + s_x1[c] * 4, *pc = rb + s_x0[c] * 4, *pd = rb + s_x1[c] * 4;
+                            for (u32 k = 0; k < 4; ++k) { A[k] = pa[k]; B[k] = pb[k]; C[k] = pc[k]; D[k] = pd[k]; }
+                            hidpiMix(A, B, C, D, s_fx[c], fy, 255u, o);
+                            q[0] = u8(o[0]); q[1] = u8(o[1]); q[2] = u8(o[2]); q[3] = u8(o[3]);
+                        }
+                    }
+                }
+            }
+            // The resampled bitmaps of recent frames, so an image shown frame after frame (album
+            // art, icons) is resampled once. Keyed by the source's address, size and a hash of its
+            // bytes (an image changed in place, or another one at the same address, misses).
+            // At most kHidpiCacheMax bytes, least recently drawn out first; none taken when the heap
+            // would keep less than kHidpiKeepFree.
+            struct HidpiImg { const u8* src; s32 w, h, W, H; u64 hash; u32 used; bool is4444; u8* data; size_t bytes; };
+            static constexpr u32    kHidpiSlots    = 8;
+            static constexpr size_t kHidpiCacheMax = 1024u * 1024u;
+            static constexpr u64    kHidpiKeepFree = 2ull * 1024u * 1024u;
+            static inline HidpiImg s_hImg[kHidpiSlots] = {};
+            static inline size_t   s_hBytes = 0;
+            static inline u32      s_hTick = 0;
+            static u64 hidpiHash(const u8* p, size_t n) {
+                u64 h = 0x9E3779B97F4A7C15ull ^ n;
+                size_t i = 0;
+                for (; i + 8 <= n; i += 8) { u64 v; std::memcpy(&v, p + i, 8); h = (h ^ v) * 0x100000001B3ull; h ^= h >> 29; }
+                for (; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+                return h;
+            }
+            static void hidpiDrop(HidpiImg& e) { std::free(e.data); s_hBytes -= e.bytes; e = HidpiImg{}; }
+            // The w x h bitmap resampled to W x H: from the cache, or made and kept; nullptr when it
+            // cannot be kept (too large, or memory short): the caller resamples it row by row.
+            static const u8* hidpiCached(const u8* src, s32 w, s32 h, s32 W, s32 H, bool is4444) {
+                const size_t sbytes = static_cast<size_t>(w) * h * (is4444 ? 2u : 4u);
+                const size_t bytes  = static_cast<size_t>(W) * H * (is4444 ? 2u : 4u);
+                if (bytes > kHidpiCacheMax) return nullptr;
+                const u64 hash = hidpiHash(src, sbytes);
+                ++s_hTick;
+                for (auto& e : s_hImg)
+                    if (e.data && e.src == src && e.w == w && e.h == h && e.W == W && e.H == H &&
+                        e.is4444 == is4444 && e.hash == hash) { e.used = s_hTick; return e.data; }
+                // Room: its old contents (same source and sizes) out first, then the least
+                // recently drawn until there are a free slot and the bytes
+                for (auto& e : s_hImg)
+                    if (e.data && e.src == src && e.w == w && e.h == h && e.W == W && e.H == H && e.is4444 == is4444) hidpiDrop(e);
+                for (;;) {
+                    HidpiImg* lru = nullptr;
+                    bool freeSlot = false;
+                    for (auto& e : s_hImg) {
+                        if (!e.data) freeSlot = true;
+                        else if (!lru || e.used < lru->used) lru = &e;
+                    }
+                    if ((freeSlot && s_hBytes + bytes <= kHidpiCacheMax) || !lru) break;
+                    hidpiDrop(*lru);
+                }
+                if (s_hBytes + bytes > kHidpiCacheMax || ult::ounceFreeHeapBytes() < bytes + kHidpiKeepFree) return nullptr;
+                u8* const data = static_cast<u8*>(std::malloc(bytes));
+                if (!data) return nullptr;
+                hidpiResample(src, w, h, W, H, is4444, data);
+                for (auto& e : s_hImg)
+                    if (!e.data) {
+                        e = HidpiImg{src, w, h, W, H, hash, s_hTick, is4444, data, bytes};
+                        s_hBytes += bytes;
+                        return data;
+                    }
+                std::free(data);
+                return nullptr;
+            }
+            // An RGBA8888 bitmap (sw x sh) drawn over the logical rectangle (x, y, w, h) at its
+            // physical size: resampled once (cache), then drawn by drawBitmap as it is.
+            inline void drawBitmapScaled8888(s32 x, s32 y, s32 w, s32 h, const u8* bmp, s32 sw, s32 sh) {
+                if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0 || !bmp) return;
+                const s32 X = hpx(x), Y = hpy(y), W = hpx(x + w) - X, H = hpy(y + h) - Y;
+                if (W <= 0 || H <= 0) return;
+                if (const u8* const img = hidpiCached(bmp, sw, sh, W, H, false)) {
+                    drawBitmap(X, Y, W, H, img);
+                    return;
+                }
+                u8* row = rowBuffer(static_cast<size_t>(W) * 4u);   // not kept: row by row
+                if (!row) return;
+                const bool taps = hidpiTapsX(W, sw);
+                for (s32 r = 0; r < H; ++r) {
+                    s32 y0, y1; u32 fy;
+                    hidpiTap(r, H, sh, y0, y1, fy);
+                    const u8* ra = bmp + static_cast<size_t>(y0) * sw * 4u;
+                    const u8* rb = bmp + static_cast<size_t>(y1) * sw * 4u;
+                    for (s32 c = 0; c < W; ++c) {
+                        s32 x0, x1; u32 fx;
+                        if (taps) { x0 = s_tapX0[c]; x1 = s_tapX1[c]; fx = s_tapFx[c]; }
+                        else hidpiTap(c, W, sw, x0, x1, fx);
+                        const u8 *pa = ra + x0 * 4, *pb = ra + x1 * 4, *pc = rb + x0 * 4, *pd = rb + x1 * 4;
+                        const u32 A[4] = {pa[0], pa[1], pa[2], pa[3]}, B[4] = {pb[0], pb[1], pb[2], pb[3]};
+                        const u32 C[4] = {pc[0], pc[1], pc[2], pc[3]}, D[4] = {pd[0], pd[1], pd[2], pd[3]};
+                        u32 o[4];
+                        hidpiMix(A, B, C, D, fx, fy, 255u, o);
+                        u8* q = row + c * 4;
+                        q[0] = u8(o[0]); q[1] = u8(o[1]); q[2] = u8(o[2]); q[3] = u8(o[3]);
+                    }
+                    drawBitmap(X, Y + r, W, 1, row);
+                }
+            }
+            // An RGBA4444 bitmap (drawBitmapRGBA4444's byte layout: R|G, B|A nibbles) over the logical
+            // (x, y, w, h) at its physical size: resampled once (cache), then blended by
+            // drawBitmapRGBA4444 itself when it lies inside the frame, else row by row clipped.
+            inline void drawBitmapScaled4444(s32 x, s32 y, s32 w, s32 h, const u8* data, float opacity, bool preserveAlpha) {
+                if (w <= 0 || h <= 0 || !data) return;
+                const s32 X = hpx(x), Y = hpy(y), W = hpx(x + w) - X, H = hpy(y + h) - Y;
+                if (W <= 0 || H <= 0) return;
+                const u8 alphaLimit = static_cast<u8>(0xF * opacity);
+                const s32 c0 = X < 0 ? -X : 0;
+                const s32 c1 = std::min(W, static_cast<s32>(s_physW) - X);
+                if (c0 >= c1) return;
+                const u8* const img = hidpiCached(data, w, h, W, H, true);
+                if (img && c0 == 0 && c1 == W && Y >= 0 && Y + H <= static_cast<s32>(s_physH)) {
+                    drawBitmapRGBA4444(static_cast<u32>(X), static_cast<u32>(Y), static_cast<u32>(W), static_cast<u32>(H),
+                                       img, opacity, preserveAlpha);
+                    return;
+                }
+                u8* row = img ? nullptr : rowBuffer(static_cast<size_t>(W) * 2u);
+                if (!img && !row) return;
+                auto unpack = [](const u8* p, u32 v[4]) { v[0] = p[0] >> 4; v[1] = p[0] & 15u; v[2] = p[1] >> 4; v[3] = p[1] & 15u; };
+                const bool taps = !img && hidpiTapsX(W, w);
+                for (s32 r = 0; r < H; ++r) {
+                    const s32 py = Y + r;
+                    if (py < 0) continue;
+                    if (py >= static_cast<s32>(s_physH)) break;
+                    const u8* line;
+                    if (img) {
+                        line = img + static_cast<size_t>(r) * W * 2u;
+                    } else {
+                        s32 y0, y1; u32 fy;
+                        hidpiTap(r, H, h, y0, y1, fy);
+                        const u8* ra = data + static_cast<size_t>(y0) * w * 2u;
+                        const u8* rb = data + static_cast<size_t>(y1) * w * 2u;
+                        for (s32 c = c0; c < c1; ++c) {
+                            s32 x0, x1; u32 fx;
+                            if (taps) { x0 = s_tapX0[c]; x1 = s_tapX1[c]; fx = s_tapFx[c]; }
+                            else hidpiTap(c, W, w, x0, x1, fx);
+                            u32 A[4], B[4], C[4], D[4], o[4];
+                            unpack(ra + x0 * 2, A); unpack(ra + x1 * 2, B); unpack(rb + x0 * 2, C); unpack(rb + x1 * 2, D);
+                            hidpiMix(A, B, C, D, fx, fy, 15u, o);
+                            u8* q = row + c * 2;
+                            q[0] = static_cast<u8>((o[0] << 4) | o[1]);
+                            q[1] = static_cast<u8>((o[2] << 4) | o[3]);
+                        }
+                        line = row;
+                    }
+                    processBMPChunk(static_cast<u32>(X + c0), static_cast<u32>(py), c1 - c0, line + c0 * 2, 0, 1,
+                                    alphaLimit, preserveAlpha);
+                }
+            }
+        #endif
+
+            /**
+             * @brief An RGBA4444 image (drawBitmapRGBA4444's byte layout) made at the drawing
+             * resolution: dw x dh pixels with HiDPI (see physLength), drawn 1:1 with its top-left
+             * at the logical (x, y). Without HiDPI the same as drawBitmapRGBA4444(x, y, dw, dh).
+             */
+            inline void drawBitmapRGBA4444Native(s32 x, s32 y, u32 dw, u32 dh, const u8* data,
+                                                 float opacity = 1.0f, bool preserveAlpha = false) {
+                if (!data || !dw || !dh) return;
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    const s32 X = hpx(x), Y = hpy(y), W = static_cast<s32>(dw), H = static_cast<s32>(dh);
+                    const s32 c0 = X < 0 ? -X : 0;
+                    const s32 c1 = std::min(W, static_cast<s32>(s_physW) - X);
+                    if (c0 >= c1) return;
+                    if (c0 == 0 && c1 == W && Y >= 0 && Y + H <= static_cast<s32>(s_physH)) {
+                        drawBitmapRGBA4444(static_cast<u32>(X), static_cast<u32>(Y), dw, dh, data, opacity, preserveAlpha);
+                        return;
+                    }
+                    const u8 alphaLimit = static_cast<u8>(0xF * opacity);
+                    for (s32 r = 0; r < H; ++r) {   // partly outside the frame: row by row, clipped
+                        const s32 py = Y + r;
+                        if (py < 0) continue;
+                        if (py >= static_cast<s32>(s_physH)) break;
+                        processBMPChunk(static_cast<u32>(X + c0), static_cast<u32>(py), c1 - c0,
+                                        data + (static_cast<size_t>(r) * W + c0) * 2u, 0, 1, alphaLimit, preserveAlpha);
+                    }
+                    return;
+                }
+            #endif
+                if (x < 0 || y < 0) return;   // (as drawBitmapRGBA4444's unsigned position)
+                drawBitmapRGBA4444(static_cast<u32>(x), static_cast<u32>(y), dw, dh, data, opacity, preserveAlpha);
+            }
+
+            /**
+             * @brief drawBitmapRGBA4444Native for an RGBA8888 image: dw x dh pixels at the drawing
+             * resolution (see physLength), drawn 1:1 with its top-left at the logical (x, y).
+             */
+            inline void drawBitmapNative(s32 x, s32 y, s32 dw, s32 dh, const u8* rgba) {
+                if (!rgba) return;
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    drawBitmap(hpx(x), hpy(y), dw, dh, rgba);
+                    return;
+                }
+            #endif
+                drawBitmap(x, y, dw, dh, rgba);
+            }
+
             // --- Draw bitmap RGBA4444 ---
             inline void drawBitmapRGBA4444(const u32 x, const u32 y, const u32 imageW, const u32 imageH,
                                            const u8* preprocessedData, float opacity = 1.0f, bool preserveAlpha = false) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    drawBitmapScaled4444(s32(x), s32(y), s32(imageW), s32(imageH), preprocessedData,
+                                         opacity, preserveAlpha);
+                    return;
+                }
+            #endif
 
                 const u8 globalAlphaLimit = static_cast<u8>(0xF * opacity);
 
@@ -4386,7 +5849,7 @@ namespace tsl {
             }
             
 
-            template<bool kDark>
+            template<bool kDark, u32 kW = 448u>   // kW: the source rows' width (672: HiDPI rows)
             ALWAYS_INLINE static void drawWallpaperRows(
                 const u32 rowStart,
                 const u32 rowEnd,
@@ -4399,10 +5862,9 @@ namespace tsl {
                 const u8 bg_g,
                 const u8 bg_b,
                 const u8 bg_a,
-                const ult::WallAdj* const adj = nullptr)   // live preview of the colour sliders (6 / 8 MB)
+                const u16* const adjLut = nullptr)   // live preview of the colour sliders (6 / 8 MB): ult::wallAdjLut4444
             {
-                static constexpr u32 kW  = 448u;
-                static constexpr u32 kGW = kW / 8u; // 56 groups
+                static constexpr u32 kGW = kW / 8u; // 56 groups (84 for HiDPI rows)
             
                 // ── NEON constants — hoisted once per worker ─────────────────────────────
                 const uint8x8_t  v_mask4     = vdup_n_u8(0x0Fu);
@@ -4421,13 +5883,14 @@ namespace tsl {
                 const uint8x16_t q_mask4 = vdupq_n_u8(0x0Fu), q_alpha_lim = vdupq_n_u8(globalAlphaLimit);
                 const uint8x16_t q_bg_a4 = vdupq_n_u8(static_cast<u8>(bg_a << 4));
                 const auto do_pair = [&](const u32 base, const u8* rs, const u32 g) {
-                    uint8x16x2_t raw = vld2q_u8(rs + (g << 4u));
-                    if (adj) {                               // the adjusted colour, as baking it would give
-                        uint8x8_t rg0 = vget_low_u8(raw.val[0]),  ba0 = vget_low_u8(raw.val[1]);
-                        uint8x8_t rg1 = vget_high_u8(raw.val[0]), ba1 = vget_high_u8(raw.val[1]);
-                        ult::wallAdj4444(*adj, rg0, ba0);
-                        ult::wallAdj4444(*adj, rg1, ba1);
-                        raw.val[0] = vcombine_u8(rg0, rg1); raw.val[1] = vcombine_u8(ba0, ba1);
+                    uint8x16x2_t raw;
+                    if (adjLut) {                            // the adjusted colour, as baking it would give
+                        alignas(16) u16 px[16];
+                        const u16* const in = reinterpret_cast<const u16*>(rs + (g << 4u));
+                        for (u32 k = 0u; k < 16u; ++k) px[k] = ult::wallLut4444(adjLut, in[k]);
+                        raw = vld2q_u8(reinterpret_cast<const u8*>(px));
+                    } else {
+                        raw = vld2q_u8(rs + (g << 4u));
                     }
             
                     if constexpr (kDark) {
@@ -4533,6 +5996,120 @@ namespace tsl {
                 // background alpha; the theme's when it has none (see ult::wallpaperAlpha).
                 const s8 ownA = ult::wallpaperAlpha.load(std::memory_order_relaxed);
                 const u8 wallBgA = ownA < 0 ? tsl::defaultBackgroundColor.a : static_cast<u8>(ownA);
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                s_ounceWallA = static_cast<s8>(wallBgA);   // this frame's background (see queueFrame)
+                // Full colour (see s_ounceFullColor): an 8-bit wallpaper (pre-multiplied RGB, 3 B/px)
+                // the frame's size or 2/3 of it (448x720 under a HiDPI frame) is put under the frame
+                // by the backend as it is copied out, at 256 levels: the same rules as Switch 1's
+                // full-colour path below (colour = wallpaper faded with the overlay, alpha = the
+                // theme's or the wallpaper's own). The frame is cleared over it.
+                if (s_ounceFullColor && ult::correctFrameSize) {
+                    const size_t n = ult::wallpaperData.size();
+                    u32 ww = 0, wh = 0;
+                    if (n == size_t(448) * 720 * 3)                                              { ww = 448; wh = 720; }
+                    else if (s_hidpi && n == size_t(ult::kHiWallW) * ult::kHiWallH * 3)          { ww = ult::kHiWallW; wh = ult::kHiWallH; }
+                    const u32 pw = s_physW, ph = s_physH;
+                    if (ww && ((ww == pw && wh == ph) || (ww * 3u == pw * 2u && wh * 3u == ph * 2u))) {
+                        const u32 op8 = static_cast<u32>(255.0f * Renderer::s_opacity + 0.5f);
+                        const u32 themeA8 = wallBgA * 17u;
+                        const u32 bgA8 = ult::disableTransparency
+                            ? (ult::useOpaqueScreenshots ? 255u : (themeA8 > 0xEu * 17u ? themeA8 : 0xEu * 17u))
+                            : (themeA8 < op8 ? themeA8 : op8);
+                        const u8* px = ult::wallpaperData.data();
+                        u64 key = ult::wallpaperGeneration.load(std::memory_order_acquire);
+                        // Colour sliders in live preview: their values applied to a copy (made again
+                        // only when a value or the picture changes).
+                        // No room for the copy: the picture as it is until the preview ends.
+                        bool adjOn = false;
+                        if (ult::wallpaperAdjustLive.load(std::memory_order_acquire)) {
+                            s8 v[ult::WA_COUNT];
+                            u64 h = 0xCBF29CE484222325ull;
+                            for (u32 i = 0; i < ult::WA_COUNT; ++i) {
+                                v[i] = ult::wallpaperAdjust[i].load(std::memory_order_relaxed);
+                                h = (h ^ static_cast<u8>(v[i])) * 0x100000001B3ull;
+                            }
+                            ult::WallAdj wa{};
+                            ult::wallAdjSetup(wa, v);
+                            if (wa.on) {
+                                adjOn = true;
+                                if (s_ounceAdj8Bytes != n && s_ounceAdj8NoRoom != n) {
+                                    ounceFreeAdj8();
+                                    constexpr u64 kKeepFree = 2ull * 1024u * 1024u;
+                                    if (ult::ounceFreeHeapBytes() >= n + kKeepFree) {
+                                        s_ounceAdj8 = static_cast<u8*>(std::aligned_alloc(0x40, (n + 0x3Fu) & ~size_t(0x3F)));
+                                        if (s_ounceAdj8) s_ounceAdj8Bytes = n;
+                                    }
+                                    if (!s_ounceAdj8) s_ounceAdj8NoRoom = n;
+                                }
+                                if (s_ounceAdj8) {
+                                    const u64 adjKey = key ^ (h * 0x9E3779B97F4A7C15ull);
+                                    if (!s_ounceAdj8Valid || s_ounceAdj8Key != adjKey) {
+                                        // (read under inPlot: a wallpaper change waits for it)
+                                        ult::inPlot.store(true, std::memory_order_release);
+                                        if (ult::refreshWallpaper.load(std::memory_order_acquire)) {
+                                            ult::inPlot.store(false, std::memory_order_release);
+                                            return;
+                                        }
+                                        std::memcpy(s_ounceAdj8, ult::wallpaperData.data(), n);
+                                        ult::inPlot.store(false, std::memory_order_release);
+                                        // Shared by the helpers in whole groups of 8 pixels (as wallAdjBuffer takes
+                                        // them); the last part has the rest
+                                        const u32 groups = static_cast<u32>(n / 24u);
+                                        dispatchRowChunks(groups, [&](u32 g0, u32 g1) {
+                                            const size_t p0 = size_t(g0) * 8u;
+                                            const size_t p1 = g1 == groups ? n / 3u : size_t(g1) * 8u;
+                                            ult::wallAdjBuffer(wa, s_ounceAdj8 + p0 * 3u, p1 - p0);
+                                        });
+                                        s_ounceAdj8Key = adjKey;
+                                        s_ounceAdj8Valid = true;
+                                    }
+                                    px = s_ounceAdj8;
+                                    key = adjKey;
+                                }
+                            }
+                        }
+                        if (!adjOn) {                    // preview over (or nothing to apply): give it back
+                            ounceFreeAdj8();
+                            s_ounceAdj8NoRoom = 0;
+                        }
+                        // Where it shows (Switch 1's full-colour options, see s_fcClipY0): in the
+                        // frame's physical pixels
+                        UltrahandBackendWallRegion rg{};
+                        const auto phys = [](s32 v) { return s_hidpi ? (v * 3) >> 1 : v; };
+                        rg.clip_y0 = static_cast<u16>(std::min<s32>(phys(s_fcClipY0), ph));
+                        rg.clip_y1 = static_cast<u16>(std::min<s32>(phys(s_fcClipY1), ph));
+                        rg.row_off = static_cast<s16>(phys(s_fcWallRowOff));
+                        if (s_hidpi) {
+                            rg.cut_top = s_ounceCutTop; rg.cut_top_n = s_ounceCutTop ? s_ounceCutTopN : 0;
+                            rg.cut_bot = s_ounceCutBot; rg.cut_bot_n = s_ounceCutBot ? s_ounceCutBotN : 0;
+                        } else {
+                            rg.cut_top = s_fcCutTop; rg.cut_top_n = s_fcCutTop ? s_fcCutTopN : 0;
+                            rg.cut_bot = s_fcCutBot; rg.cut_bot_n = s_fcCutBot ? s_fcCutBotN : 0;
+                        }
+                        // An animated wallpaper's next frame: only the rectangle it changed is composed
+                        // again (the picture as drawn last, key - 1, with that part new)
+                        if (!adjOn) {
+                            const u32 gen = static_cast<u32>(key);
+                            u32 cx0 = 0, cx1 = 0, cy0 = 0, cy1 = 0;
+                            if (gen > 1 && ult::anim::changedRect(gen, cx0, cx1, cy0, cy1) &&
+                                cy0 < cy1 && cy1 <= wh && cx0 < cx1 && cx1 <= ww) {
+                                rg.changed_from = gen - 1u;
+                                rg.changed_x0 = static_cast<u16>(cx0);
+                                rg.changed_x1 = static_cast<u16>(cx1);
+                                rg.changed_y0 = static_cast<u16>(cy0);
+                                rg.changed_y1 = static_cast<u16>(cy1);
+                            }
+                        }
+                        uhBackendFrameWallpaper(px, static_cast<u16>(ww), static_cast<u16>(wh),
+                                                static_cast<u8>(op8), static_cast<u8>(bgA8), key, &rg);
+                        this->clearScreen();                       // the frame transparent over it
+                        return;
+                    }
+                }
+                // The 4-bit wallpaper below is only for an RGBA4444 frame (init() keeps that one when
+                // the wallpaper is not in full colour)
+                if (g_canvas8) { this->fillScreen(a(tsl::defaultBackgroundColor)); return; }
+            #endif
 
                 // Full-colour output with an 8-bit wallpaper (pre-multiplied RGB, 3 B/px):
                 // composeFullColor() draws it under the UI at the end of the frame. Same
@@ -4553,8 +6130,15 @@ namespace tsl {
                 }
             
                 ult::inPlot.store(true, std::memory_order_release);
-            
-                if (ult::wallpaperData.size() == 448u * 720u * 2u &&     // RGBA4444 layout only
+
+                // RGBA4444 layout only: 448x720, or 672x1080 on a HiDPI frame (drawn 1:1)
+                const size_t wallBytes = ult::wallpaperData.size();
+            #if TSL_HIDPI
+                const bool wallNative = s_hidpi && wallBytes == size_t(ult::kHiWallW) * ult::kHiWallH * 2u;
+            #else
+                constexpr bool wallNative = false;
+            #endif
+                if ((wallBytes == 448u * 720u * 2u || wallNative) &&
                     !ult::refreshWallpaper.load(std::memory_order_acquire) &&
                     ult::correctFrameSize) {
 
@@ -4618,18 +6202,175 @@ namespace tsl {
                                ? wallBgA
                                : globalAlphaLimit);
             
-                    const u8* const src_base = ult::wallpaperData.data();
+                    const u8* src_base = ult::wallpaperData.data();
 
                     // Colour sliders in live preview (6 / 8 MB): the buffer holds the plain
-                    // 4-bit wallpaper and the current values are applied as it is drawn.
-                    ult::WallAdj wa{};
+                    // 4-bit wallpaper and the current values are applied as it is drawn, through
+                    // a 4096-entry table (ult::wallAdjLut4444) built again only when a value
+                    // changes. Running the adjustment stages on every pixel of every frame kept
+                    // every render thread busy at 60 fps (672x1080 on a HiDPI frame).
+                    const u16* adj = nullptr;
                     if (ult::wallpaperAdjustLive.load(std::memory_order_acquire)) {
+                        alignas(16) static u16 s_adjLut[ult::kWallLut4444Size];
+                        static s8   s_adjKey[ult::WA_COUNT];
+                        static bool s_adjValid = false, s_adjOn = false;
                         s8 v[ult::WA_COUNT];
                         for (u32 i = 0; i < ult::WA_COUNT; ++i) v[i] = ult::wallpaperAdjust[i].load(std::memory_order_relaxed);
-                        ult::wallAdjSetup(wa, v);
+                        if (!s_adjValid || std::memcmp(v, s_adjKey, sizeof(v)) != 0) {
+                            ult::WallAdj wa{};
+                            ult::wallAdjSetup(wa, v);
+                            s_adjOn = wa.on;
+                            if (wa.on) ult::wallAdjLut4444(wa, s_adjLut);
+                            std::memcpy(s_adjKey, v, sizeof(v));
+                            s_adjValid = true;
+                        }
+                        if (s_adjOn) adj = s_adjLut;
                     }
-                    const ult::WallAdj* const adj = wa.on ? &wa : nullptr;
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    // Switch 2: the adjusted wallpaper is kept, so a
+                    // frame costs what it does outside the live preview. It is made again only when
+                    // a slider moves or the picture changes (an animated wallpaper's new frame bumps
+                    // ult::wallpaperGeneration; anim::frame runs on this thread before the draw), and
+                    // freed when the preview ends. No room for it: the table per frame, as above.
+                    {
+                        static u16*   s_adjPic = nullptr;
+                        static size_t s_adjPicBytes = 0;
+                        static u32    s_adjPicGen = 0;
+                        static s8     s_adjPicKey[ult::WA_COUNT];
+                        static bool   s_adjPicValid = false;
+                        static size_t s_adjPicNoRoom = 0;   // size that found no room (not tried again this preview)
+                        if (adj && s_adjPicBytes != wallBytes && s_adjPicNoRoom != wallBytes) {
+                            std::free(s_adjPic);
+                            s_adjPic = nullptr; s_adjPicBytes = 0; s_adjPicValid = false;
+                            constexpr u64 kKeepFree = 2ull * 1024u * 1024u;
+                            if (ult::ounceFreeHeapBytes() >= wallBytes + kKeepFree) {
+                                s_adjPic = static_cast<u16*>(std::aligned_alloc(0x40, (wallBytes + 0x3Fu) & ~size_t(0x3F)));
+                                if (s_adjPic) s_adjPicBytes = wallBytes;
+                            }
+                            if (!s_adjPic) s_adjPicNoRoom = wallBytes;
+                        }
+                        if (adj && s_adjPic) {
+                            s8 v[ult::WA_COUNT];
+                            for (u32 i = 0; i < ult::WA_COUNT; ++i) v[i] = ult::wallpaperAdjust[i].load(std::memory_order_relaxed);
+                            const u32 gen = ult::wallpaperGeneration.load(std::memory_order_acquire);
+                            if (!s_adjPicValid || gen != s_adjPicGen || std::memcmp(v, s_adjPicKey, sizeof(v)) != 0) {
+                                const u16* const in = reinterpret_cast<const u16*>(src_base);
+                                u16* const out = s_adjPic;
+                                dispatchRowChunks(static_cast<u32>(wallBytes / 2u), [&](u32 i0, u32 i1) {
+                                    for (u32 i = i0; i < i1; ++i) out[i] = ult::wallLut4444(adj, in[i]);
+                                });
+                                s_adjPicGen = gen;
+                                std::memcpy(s_adjPicKey, v, sizeof(v));
+                                s_adjPicValid = true;
+                            }
+                            src_base = reinterpret_cast<const u8*>(s_adjPic);
+                            adj = nullptr;                  // already applied
+                        } else if (!adj) {                  // preview over (or nothing to apply): give it back
+                            std::free(s_adjPic);
+                            s_adjPic = nullptr; s_adjPicBytes = 0; s_adjPicValid = false;
+                            s_adjPicNoRoom = 0;
+                        }
+                    }
+                #endif
             
+                #if TSL_HIDPI
+                    // HiDPI: the 448x720 wallpaper is upscaled 1.5x to 672x1080 with a linear filter.
+                    // Every 2 source pixels map to 3 output pixels weighted 3/4+1/4, 1/2+1/2 and
+                    // 1/4+3/4 (close to bilinear's 5/6+1/6), horizontally and then vertically.
+                    // The weights come from per-nibble averaging, so the mixing is a few NEON bit
+                    // operations per 8 pixels.
+                    if (s_hidpi) {
+                        static constexpr u32 PW = 672u, PH = 1080u;
+                        static u32  s_pY[PH];
+                        static u32  s_pX[PW / 8u];
+                        static bool s_pReady = false;
+                        if (__builtin_expect(!s_pReady, 0)) {
+                            const u32 owv = offsetWidthVar;
+                            for (u32 yi = 0u; yi < PH; ++yi) s_pY[yi] = blockLinearYPart(yi, owv);
+                            for (u32 g = 0u; g < PW / 8u; ++g) s_pX[g] = blockLinearOffset(g * 8u, 0u);
+                            s_pReady = true;
+                        }
+                        // A 672x1080 wallpaper: pixel for pixel, no upscale
+                        if (wallNative) {
+                            dispatchRowChunks(PH, [=](u32 r0, u32 r1) {
+                                drawWallpaperRows<true, PW>(r0, r1, framebuffer, src_base, s_pY, s_pX,
+                                                            globalAlphaLimit, 0u, 0u, 0u, bg_a, adj);
+                            });
+                            ult::inPlot.store(false, std::memory_order_release);
+                            return;
+                        }
+                        // Per-nibble RGBA4444 averages: dn rounds down, up rounds up, q is ~3/4 a + 1/4 b
+                        struct Mix4444 {
+                            static ALWAYS_INLINE uint16x8_t odd(uint16x8_t a, uint16x8_t b) {
+                                return vshrq_n_u16(vandq_u16(veorq_u16(a, b), vdupq_n_u16(0xEEEEu)), 1);
+                            }
+                            static ALWAYS_INLINE uint16x8_t dn(uint16x8_t a, uint16x8_t b) { return vaddq_u16(vandq_u16(a, b), odd(a, b)); }
+                            static ALWAYS_INLINE uint16x8_t up(uint16x8_t a, uint16x8_t b) { return vsubq_u16(vorrq_u16(a, b), odd(a, b)); }
+                            static ALWAYS_INLINE uint16x8_t q(uint16x8_t a, uint16x8_t b)  { return up(a, dn(a, b)); }
+                        };
+                        // Row buffers are static: the helper threads only have 8 KB stacks.
+                        // One set per draw part (dispatchRowChunks splits rows across ult::numThreads).
+                        static constexpr u32 kParts = 4u;
+                        alignas(16) static u16 s_wide[kParts][4][PW];   // widened source rows
+                        alignas(16) static u16 s_row[kParts][PW];       // output row
+                        alignas(16) static u16 s_adjSrc[kParts][kW];    // live preview: a source row through the table
+                        const u32 chunkRows = (PH + ult::numThreads - 1u) / ult::numThreads;
+                        dispatchRowChunks(PH, [=](u32 r0, u32 r1) {
+                            const u32 part = std::min(r0 / chunkRows, kParts - 1u);
+                            // Widened source rows, cached by row (each output row reads two of 2k-1..2k+2)
+                            u16 (&wide)[4][PW] = s_wide[part];
+                            s32 tag[4] = { -1, -1, -1, -1 };
+                            const auto widened = [&](s32 sy) -> const u16* {
+                                sy = sy < 0 ? 0 : (sy > static_cast<s32>(kH) - 1 ? static_cast<s32>(kH) - 1 : sy);
+                                const u32 slot = static_cast<u32>(sy) & 3u;
+                                u16* const out = wide[slot];
+                                if (tag[slot] == sy) return out;
+                                tag[slot] = sy;
+                                const u16* in = reinterpret_cast<const u16*>(src_base) + static_cast<u32>(sy) * kW;
+                                if (adj) {                      // adjusted before the upscale, as a baked picture is
+                                    u16* const a = s_adjSrc[part];
+                                    for (u32 x = 0u; x < kW; ++x) a[x] = ult::wallLut4444(adj, in[x]);
+                                    in = a;
+                                }
+                                // 16 source pixels in, 24 out: a = even pixels, b = odd pixels,
+                                // l / r = the left / right neighbours of each pair (edges clamped)
+                                uint16x8_t prevB = vdupq_n_u16(in[0]);
+                                for (u32 x = 0u; x < kW; x += 16u) {
+                                    const uint16x8x2_t ab = vld2q_u16(in + x);
+                                    const uint16x8_t a = ab.val[0], b = ab.val[1];
+                                    const uint16x8_t l = vextq_u16(prevB, b, 7);
+                                    const u16 next = (x + 16u < kW) ? in[x + 16u] : in[kW - 1u];
+                                    const uint16x8_t r = vextq_u16(a, vdupq_n_u16(next), 1);
+                                    uint16x8x3_t o;
+                                    o.val[0] = Mix4444::q(a, l);
+                                    o.val[1] = Mix4444::dn(a, b);
+                                    o.val[2] = Mix4444::q(b, r);
+                                    vst3q_u16(out + (x / 2u) * 3u, o);
+                                    prevB = b;
+                                }
+                                return out;
+                            };
+                            u16 (&row)[PW] = s_row[part];
+                            for (u32 Y = r0; Y < r1; ++Y) {
+                                const s32 k = static_cast<s32>(Y / 3u);
+                                const u32 phase = Y % 3u;
+                                // phase 0: 3/4 row 2k + 1/4 row 2k-1, phase 1: rows 2k and 2k+1 averaged,
+                                // phase 2: 3/4 row 2k+1 + 1/4 row 2k+2
+                                const u16* const a = widened(phase == 2u ? 2 * k + 1 : 2 * k);
+                                const u16* const b = widened(phase == 0u ? 2 * k - 1 : (phase == 1u ? 2 * k + 1 : 2 * k + 2));
+                                if (phase == 1u) {
+                                    for (u32 x = 0u; x < PW; x += 8u)
+                                        vst1q_u16(row + x, Mix4444::dn(vld1q_u16(a + x), vld1q_u16(b + x)));
+                                } else {
+                                    for (u32 x = 0u; x < PW; x += 8u)
+                                        vst1q_u16(row + x, Mix4444::q(vld1q_u16(a + x), vld1q_u16(b + x)));
+                                }
+                                drawWallpaperRows<true, PW>(0u, 1u, framebuffer, reinterpret_cast<const u8*>(row),
+                                                            s_pY + Y, s_pX, globalAlphaLimit, 0u, 0u, 0u, bg_a, nullptr);
+                            }
+                        });
+                    } else
+                #endif
                     // bg is always black — always use the kDark=true fast path.
                     dispatchRowChunks(kH, [=](u32 rowStart, u32 rowEnd) {
                         drawWallpaperRows<true>(
@@ -4660,11 +6401,13 @@ namespace tsl {
             // Z order, and at 256 levels the glass needs no visible dither. Without glass the same
             // pass is an exact 4444 -> 8888 copy.
             //
-            // Upscale, first half: 56x90 -> 112x180 with a cubic B-spline (C2-smooth, no flat tiles
-            // or creases), only when the glass changes. The second half (in composeFullColor) is a
-            // plain linear 4x, which shows no tiles between points of a smooth curve. Weights are
-            // the B-spline basis at t = 0.75 / 0.25 (the half-cell output centres), in 1/256.
-            static constexpr u32 kG2W = 112u, kG2H = 180u;
+            // Upscale, first half: 56x90 -> 112x180 (Switch 2: 84x135 -> 168x270) with a cubic
+            // B-spline (C2-smooth, no flat tiles or creases), only when the glass changes. The second
+            // half (in composeFullColor) is plain linear, 4x (8/3x), which shows no tiles between
+            // points of a smooth curve. Weights are the B-spline basis at t = 0.75 / 0.25 (the
+            // half-cell output centres), in 1/256.
+            static constexpr u32 kG2W = 2u * ult::glass::kStripW, kG2H = 2u * ult::glass::kStripH;
+            using GlassRow = std::conditional_t<(kG2H > 256u), u16, u8>;    // a row of it (s_iy4)
 
             // The glass drawing's big buffers (~220 KB), allocated the first time glass is drawn
             // and freed with the glass memory (see glassReleaseDraw). Both colour modes upscale
@@ -4676,9 +6419,9 @@ namespace tsl {
                 ult::glass::Strip shown, from;                             // drawGlassBackdrop
                 // (panel glass only: up to here, see s_glassPanelOnly)
                 alignas(16) u8  mix2[kG2W * kG2H * 3];                     // 2x B-spline glass
-                alignas(16) u16 bsTmp[ult::glass::kStripH * kG2W * 3];     // bsplineUp2 pass 1
+                alignas(16) u16 bsTmp[ult::glass::kStripH * kG2W * 3 + 48];     // bsplineUp2 pass 1
                 alignas(16) u16 h8[2][3][448];                             // linear-4x row ring: RGBA4444 pass / full-colour chunk 0
-                u16 (*h8More)[2][3][448] = nullptr;                        // full colour only: rings of row chunks 1-3 (16 KB)
+                u16 (*h8More)[2][3][448] = nullptr;                        // full colour only: rings of DrawHelpers 1-3 (16 KB)
             };
         #if ULT_GLASS_REGIONS
             // Set by an overlay that only draws panel glass, before its first glass frame (UltraGB's
@@ -4722,6 +6465,9 @@ namespace tsl {
             // frame allocates them again (s_gdEpoch). Called between frames on the render thread,
             // and only frames read them (the row-chunk threads are joined within the frame).
             static void glassReleaseDraw() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                ounceFreeGlass();
+            #endif
                 if (!s_gd) return;
                 if (!s_glassPanelOnly) {
                     ult::glass::sharedFree(s_gd->h8More);
@@ -4731,7 +6477,7 @@ namespace tsl {
                 s_gd = nullptr;
             }
 
-            // Linear 4x of one 112-wide row of the B-spline glass (second half of the upscale) into
+            // Linear 4x (Switch 2: 8/3x) of one row of the B-spline glass (the upscale's second half) into
             // 448 16-bit values per channel. Output px d samples source (4d - 6) / 16, so the source
             // pairs and weights repeat every 8 outputs (wB = 10,14,2,6,10,14,2,6) and
             // v = a*wA + b*wB with wA + wB = 16 (0..4080). k4444 scales for the RGBA4444 pass
@@ -4741,19 +6487,31 @@ namespace tsl {
             // with widening multiplies.
             template <bool k4444>
             __attribute__((optimize("O3"))) static void glassRow4x(const u8* row, u16 (*dst)[448]) {
-                alignas(16) u8 p[3][128];          // p[c][k] = source px clamp(k - 1), c = R,G,B
-                for (u32 i = 0; i < kG2W; i += 16) {
+                constexpr u32 kPad = (kG2W + 31u) & ~15u;
+                alignas(16) u8 p[3][kPad];         // p[c][k] = source px clamp(k - 1), c = R,G,B
+                for (u32 at = 0; at < kG2W; at += 16) {
+                    const u32 i = std::min(at, kG2W - 16u);
                     const uint8x16x3_t v = vld3q_u8(row + i * 3);
                     vst1q_u8(p[0] + 1 + i, v.val[0]); vst1q_u8(p[1] + 1 + i, v.val[1]); vst1q_u8(p[2] + 1 + i, v.val[2]);
                 }
                 for (u32 c = 0; c < 3; ++c) {
                     p[c][0] = p[c][1];
-                    std::memset(p[c] + 1 + kG2W, p[c][kG2W], 128 - 1 - kG2W);
+                    std::memset(p[c] + 1 + kG2W, p[c][kG2W], kPad - 1 - kG2W);
                 }
+            #ifdef __SWITCH2__
+                // Output px d samples source (6d - 5) / 16: 3 source px every 8 of output
+                static const uint8x16_t idxA = { 0,1,1,1,2,2,2,3, 3,4,4,4,5,5,5,6 };
+                static const uint8x16_t idxB = { 1,2,2,2,3,3,3,4, 4,5,5,5,6,6,6,7 };
+                static const uint8x8_t wB = { 11, 1, 7, 13, 3, 9, 15, 5 };
+                static const uint8x8_t wA = { 5, 15, 9, 3, 13, 7, 1, 11 };   // 16 - wB
+                constexpr u32 kSrcStep = 3;
+            #else
                 static const uint8x16_t idxA = { 0,0,1,1,1,1,2,2, 2,2,3,3,3,3,4,4 };
                 static const uint8x16_t idxB = { 1,1,2,2,2,2,3,3, 3,3,4,4,4,4,5,5 };
                 static const uint8x8_t wB = { 10, 14, 2, 6, 10, 14, 2, 6 };
                 static const uint8x8_t wA = { 6, 2, 14, 10, 6, 2, 14, 10 };   // 16 - wB
+                constexpr u32 kSrcStep = 2;
+            #endif
                 auto put = [](u16* d, uint16x8_t v) {
                     if constexpr (k4444) v = vsubq_u16(v, vshrq_n_u16(vmulq_n_u16(v, 15), 8));   // (<= 61200: no overflow)
                     vst1q_u16(d, v);
@@ -4761,13 +6519,141 @@ namespace tsl {
                 for (u32 c = 0; c < 3; ++c) {
                     u16* h = dst[c];
                     for (u32 j = 0; j < 448u / 8u; j += 2) {      // 16 output px per step
-                        const uint8x16_t win = vld1q_u8(p[c] + 2 * j);
+                        const uint8x16_t win = vld1q_u8(p[c] + kSrcStep * j);
                         const uint8x16_t A = vqtbl1q_u8(win, idxA), B = vqtbl1q_u8(win, idxB);
                         put(h + j * 8,     vmlal_u8(vmull_u8(vget_low_u8(A),  wA), vget_low_u8(B),  wB));
                         put(h + j * 8 + 8, vmlal_u8(vmull_u8(vget_high_u8(A), wA), vget_high_u8(B), wB));
                     }
                 }
             }
+
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // Rows [y0, y1) of the glass at 448x720 (s_ounceGlass, 8-bit RGB) from the B-spline image:
+            // linear 8/3x both ways, with frozen blue noise under one 8-bit step so its slow gradients
+            // show no bands.
+            // One row of it at a time (ring: the two wide rows it is blended from, kept for the next)
+            struct OunceGlass448 {
+                const u8* mix2; const GlassRow* iy4; const u8* wy4; s32 shift;
+                u16 (*ring)[3][448];
+                u32 at = 0, cur = ~0u;                 // ring[at] holds row cur, the other cur + 1
+                ALWAYS_INLINE void make(u32 slot, u32 row) {
+                    glassRow4x<false>(mix2 + row * kG2W * 3, ring[slot]);
+                    if (shift) glassShiftRow(ring[slot], shift);
+                }
+                ALWAYS_INLINE void row(u32 y, u8* out) {
+                    const u32 iy = iy4[y];
+                    if (iy != cur) {
+                        if (cur != ~0u && iy == cur + 1) {
+                            at ^= 1u;
+                        } else {
+                            make(at, iy);
+                        }
+                        make(at ^ 1u, iy + 1);
+                        cur = iy;
+                    }
+                    const u16 w1 = wy4[y], w0 = static_cast<u16>(16u - w1);
+                    const u16* const noise = ult::glass::kBlueNoise64 + (y & 63u) * 64u;
+                    for (u32 x = 0; x < 448u; x += 16) {   // (16 px a step: one 48-byte store, or three of 16)
+                        const uint16x8_t n0 = vshrq_n_u16(vld1q_u16(noise + (x & 63u)), 4);   // 0..255
+                        const uint16x8_t n1 = vshrq_n_u16(vld1q_u16(noise + ((x + 8u) & 63u)), 4);
+                        uint8x16x3_t px;
+                        for (u32 c = 0; c < 3; ++c) {
+                            // (at most 4080 x 16 + 255 = 65535)
+                            const u16* const r0 = ring[at][c] + x;
+                            const u16* const r1 = ring[at ^ 1u][c] + x;
+                            const uint16x8_t v0 = vmlaq_n_u16(vmulq_n_u16(vld1q_u16(r0), w0), vld1q_u16(r1), w1);
+                            const uint16x8_t v1 = vmlaq_n_u16(vmulq_n_u16(vld1q_u16(r0 + 8), w0), vld1q_u16(r1 + 8), w1);
+                            px.val[c] = vshrn_high_n_u16(vshrn_n_u16(vaddq_u16(v0, n0), 8), vaddq_u16(v1, n1), 8);
+                        }
+                        vst3q_u8(out + x * 3u, px);
+                    }
+                }
+            };
+            [[gnu::noinline]] static void ounceGlassRows(const u8* mix2, const GlassRow* iy4, const u8* wy4, s32 shift, u32 y0, u32 y1) {
+                alignas(16) u16 ring[2][3][448];
+                OunceGlass448 g{ mix2, iy4, wy4, shift, ring };
+                for (u32 y = y0; y < y1; ++y)
+                    g.row(y, s_ounceGlass + static_cast<size_t>(y) * 448u * 3u);
+            }
+            // HiDPI: the glass at 672x1080, 4x both ways from the B-spline image at once. Planar (each
+            // row R, G, B 672 bytes each: no interleaving here, none undone in the backend). shift:
+            // in its px. Row Y samples source row (4Y - 6) / 16: the 4 rows from 4k + 2 lie between
+            // source rows k and k + 1, at 2, 6, 10 and 14 / 16, and are made together.
+            // In parts (part of parts), each with its own ring.
+            [[gnu::noinline]] static void ounceGlassHi(const u8* mix2, s32 shift, u32 part, u32 parts) {
+                static_assert(kG2W * 4u == kOunceHiW && kG2H * 4u == kOunceHiH, "4x");
+                static const uint8x16_t idxA = { 0,0,1,1,1,1,2,2, 2,2,3,3,3,3,4,4 };
+                static const uint8x16_t idxB = { 1,1,2,2,2,2,3,3, 3,3,4,4,4,4,5,5 };
+                static const uint8x16_t wB = { 10, 14, 2, 6, 10, 14, 2, 6, 10, 14, 2, 6, 10, 14, 2, 6 };
+                static const uint8x16_t wA = { 6, 2, 14, 10, 6, 2, 14, 10, 6, 2, 14, 10, 6, 2, 14, 10 };   // 16 - wB
+                constexpr u32 kPad = kG2W + 24u;
+                // Source rows k and k + 1, 4x across, x 16 (bsplineUp2 is done with bsTmp; 8 KB is a
+                // lot for the stack)
+                static_assert(sizeof(s_gd->bsTmp) >= sizeof(u16[4][2][3][kOunceHiW]));   // (up to 4 parts)
+                u16 (*const ring)[3][kOunceHiW] = reinterpret_cast<u16 (*)[3][kOunceHiW]>(s_gd->bsTmp) + part * 2u;
+                const auto make = [&](u32 slot, u32 r) {
+                    alignas(16) u8 p[3][kPad];                     // p[c][i] = source px clamp(i - 1)
+                    for (u32 at = 0; at < kG2W; at += 16) {
+                        const u32 i = std::min(at, kG2W - 16u);
+                        const uint8x16x3_t v = vld3q_u8(mix2 + (r * kG2W + i) * 3u);
+                        vst1q_u8(p[0] + 1 + i, v.val[0]); vst1q_u8(p[1] + 1 + i, v.val[1]); vst1q_u8(p[2] + 1 + i, v.val[2]);
+                    }
+                    for (u32 c = 0; c < 3; ++c) {
+                        p[c][0] = p[c][1];
+                        std::memset(p[c] + 1 + kG2W, p[c][kG2W], kPad - 1 - kG2W);
+                        u16* const h = ring[slot][c];
+                        for (u32 x = 0; x < kOunceHiW; x += 16) {
+                            const uint8x16_t win = vld1q_u8(p[c] + x / 4u);
+                            const uint8x16_t A = vqtbl1q_u8(win, idxA), B = vqtbl1q_u8(win, idxB);
+                            vst1q_u16(h + x,      vmlal_u8(vmull_u8(vget_low_u8(A), vget_low_u8(wA)), vget_low_u8(B), vget_low_u8(wB)));
+                            vst1q_u16(h + x + 8u, vmlal_high_u8(vmull_high_u8(A, wA), B, wB));
+                        }
+                        if (shift) {                               // (h[x] = h[x + shift], the edge px repeated)
+                            const u32 n = static_cast<u32>(std::abs(shift));
+                            if (shift > 0) {
+                                std::memmove(h, h + n, (kOunceHiW - n) * sizeof(u16));
+                                std::fill(h + kOunceHiW - n, h + kOunceHiW, h[kOunceHiW - 1u - n]);
+                            } else {
+                                std::memmove(h + n, h, (kOunceHiW - n) * sizeof(u16));
+                                std::fill(h, h + n, h[n]);
+                            }
+                        }
+                    }
+                };
+                // Rows [Y, Y + rows) from the ring, the first at w0 / 16 of the way from row k to
+                // k + 1 and each one step / 16 further, with frozen blue noise under one 8-bit step
+                // (at most 255 x 256 + 255)
+                const auto put = [&](u32 slot, u32 Y, u32 rows, u16 w0, u16 step) {
+                    for (u32 c = 0; c < 3; ++c) {
+                        const u16* const r0 = ring[slot][c]; const u16* const r1 = ring[slot ^ 1u][c];
+                        u8* const out = s_ounceGlass + (static_cast<size_t>(Y) * 3u + c) * kOunceHiW;
+                        for (u32 x = 0; x < kOunceHiW; x += 16) {
+                            const uint16x8_t a0 = vld1q_u16(r0 + x), a1 = vld1q_u16(r0 + x + 8);
+                            const uint16x8_t d0 = vsubq_u16(vld1q_u16(r1 + x), a0), d1 = vsubq_u16(vld1q_u16(r1 + x + 8), a1);
+                            uint16x8_t v0 = vmlaq_n_u16(vshlq_n_u16(a0, 4), d0, w0), v1 = vmlaq_n_u16(vshlq_n_u16(a1, 4), d1, w0);
+                            const uint16x8_t s0 = vmulq_n_u16(d0, step), s1 = vmulq_n_u16(d1, step);
+                            for (u32 j = 0; j < rows; ++j) {
+                                const u16* const noise = ult::glass::kBlueNoise64 + ((Y + j) & 63u) * 64u + (x & 63u);
+                                const uint8x16_t n = vshrn_high_n_u16(vshrn_n_u16(vld1q_u16(noise), 4), vld1q_u16(noise + 8), 4);
+                                vst1q_u8(out + static_cast<size_t>(j) * 3u * kOunceHiW + x,
+                                         vshrn_high_n_u16(vshrn_n_u16(vaddw_u8(v0, vget_low_u8(n)), 8), vaddw_high_u8(v1, n), 8));
+                                v0 = vaddq_u16(v0, s0); v1 = vaddq_u16(v1, s1);
+                            }
+                        }
+                    }
+                };
+                const u32 k0 = (kG2H - 1u) * part / parts, k1 = (kG2H - 1u) * (part + 1u) / parts;
+                make(k0 & 1u, k0);
+                make((k0 & 1u) ^ 1u, k0 + 1);
+                if (!part) put(0, 0, 2, 0, 0);                     // (above the first source row: as it is)
+                for (u32 k = k0; k < k1; ++k) {
+                    const u32 slot = k & 1u;
+                    if (k > k0) make(slot ^ 1u, k + 1);
+                    put(slot, 4u * k + 2u, 4, 2, 4);
+                }
+                if (part + 1u == parts) put((kG2H - 2u) & 1u, kOunceHiH - 2u, 2, 16, 0);   // (below the last)
+            }
+        #endif
 
             // Shifts a 448-px glass row by d px (row[x] = row[x + d], d != 0), repeating the edge pixel
             [[gnu::noinline]] static void glassShiftRow(u16 (*row)[448], s32 d) {
@@ -4789,7 +6675,7 @@ namespace tsl {
             // adds; pass 2 blends 4 rows 8 values at a time in 32-bit.)
             // Returns which 16-row bands show glass that changed since the last call. Each row of
             // the upscaled mix is hashed and compared with its previous hash. A still screen gives 0.
-            static u64 glassChangedBands(const u8* mix2, const u8* iy4, bool all) {
+            static u64 glassChangedBands(const u8* mix2, const GlassRow* iy4, bool all) {
                 static u64 s_h[kG2H];
                 static bool s_valid = false;
                 u64 rows[(kG2H + 63) / 64] = {};
@@ -4829,18 +6715,19 @@ namespace tsl {
             __attribute__((optimize("O3"))) static void bsplineUp2(const u8* src, u8* dst) {
                 using ult::glass::kStripW; using ult::glass::kStripH;
                 u16* const tmp = s_gd->bsTmp;                 // only called once s_gd exists
-                static_assert(kStripW == 56 && kStripH == 90, "bsplineUp2 is written for 56x90 strips");
+                static_assert(kStripW % 4 == 0 && kStripW >= 16, "bsplineUp2 goes over a row in steps of 8 (bsTmp has room for half of one more)");
+                constexpr u32 kPad = (kStripW + 31u) & ~15u, kBy16 = kStripW & ~15u;
                 // Pass 1 (horizontal): p[c][k] = s(clamp(k - 2)). Even output 2i takes
                 // s[i-2..i+1] * {1, 81, 156, 18}, odd 2i+1 takes s[i-1..i+2] * {18, 156, 81, 1}.
                 for (u32 y = 0; y < kStripH; ++y) {
                     const u8* row = src + y * kStripW * 3;
-                    alignas(16) u8 p[3][64];
-                    for (u32 i = 0; i < 48; i += 16) {
+                    alignas(16) u8 p[3][kPad];
+                    for (u32 i = 0; i < kBy16; i += 16) {
                         const uint8x16x3_t v = vld3q_u8(row + i * 3);
                         vst1q_u8(p[0] + 2 + i, v.val[0]); vst1q_u8(p[1] + 2 + i, v.val[1]); vst1q_u8(p[2] + 2 + i, v.val[2]);
                     }
-                    for (u32 i = 48; i < kStripW; ++i) for (u32 c = 0; c < 3; ++c) p[c][2 + i] = row[i * 3 + c];
-                    for (u32 c = 0; c < 3; ++c) { p[c][0] = p[c][1] = p[c][2]; std::memset(p[c] + 2 + kStripW, p[c][1 + kStripW], 64 - 2 - kStripW); }
+                    for (u32 i = kBy16; i < kStripW; ++i) for (u32 c = 0; c < 3; ++c) p[c][2 + i] = row[i * 3 + c];
+                    for (u32 c = 0; c < 3; ++c) { p[c][0] = p[c][1] = p[c][2]; std::memset(p[c] + 2 + kStripW, p[c][1 + kStripW], kPad - 2 - kStripW); }
                     u16* t = tmp + y * kG2W * 3;
                     for (u32 i = 0; i < kStripW; i += 8) {
                         uint16x8x3_t lo, hi;
@@ -5057,7 +6944,7 @@ namespace tsl {
                     s_n8Epoch = s_gdEpoch;
                 }
                 const u8* const msrc = this->m_cgMix;
-                const u8* const iyT = this->m_cgIy; const u8* const wyT = this->m_cgWy;
+                const GlassRow* const iyT = this->m_cgIy; const u8* const wyT = this->m_cgWy;
                 // Linear 4x of one 112-wide row (second half of the upscale): glassRow4x.
                 const s32 shift = this->m_cgShift;
                 auto hRow8 = [&](u32 r, u16 (*dst)[kW]) {
@@ -5075,9 +6962,9 @@ namespace tsl {
                 static std::atomic<u32> s_path[3] = {};
             #endif
                 // Rows [yBeg, yEnd) with their own upscale ring (h8): the frame can be composed
-                // in row chunks on the render threads.
-                // Horizontal upscale rings: chunk 0 h8, chunks 1-3 h8More (s_gd exists whenever
-                // glass is composed; no h8More -> no chunks, see below).
+                // in pieces by the DrawHelpers.
+                // Horizontal upscale rings: this thread h8, helpers 1-3 h8More (s_gd exists whenever
+                // glass is composed; no h8More -> no helpers, see below).
                 GlassDraw* const gd = s_gd;
                 auto ringFor = [gd](u32 t) -> u16 (*)[3][kW] {
                     if (!gd) return nullptr;
@@ -5092,7 +6979,7 @@ namespace tsl {
                 const ult::WallAdj waL = wa;
                 const uint16x8_t vMaskL = vMask, v15L = v15, v17L = v17, vGAL = vGA, vZeroL = vZero;
                 const u16* const uiL = ui; u32* const outL = out; const u8* const wsrcL = wsrc;
-                const u8* const iyTL = iyT; const u8* const wyTL = wyT; const u16* const n8L = n8;
+                const GlassRow* const iyTL = iyT; const u8* const wyTL = wyT; const u16* const n8L = n8;
                 auto overL = [v17L](uint16x8_t uc, uint16x8_t gc, uint16x8_t k) -> uint8x8_t {
                     uint16x8_t t = vmulq_u16(gc, k);                 // <= 255*255
                     t = vsraq_n_u16(t, t, 8);                        // t + t/256  (/255 correction)
@@ -5111,14 +6998,31 @@ namespace tsl {
             #endif
                 u32 ringA = 0, curIy = ~0u;
                 for (u32 y = yBeg; y < yEnd; ++y) {
-                    // Outside the clip: transparent
+                    // Outside the clip: no glass or wallpaper, only the UI (transparent where it
+                    // is), so what is drawn there over the overlay's own transparent rows (a
+                    // notification) is shown whole
                     if (y < clipY0 || y >= clipY1) {
                         const u32 rb = ((y >> 7) * 28u) * 2048u + ((y >> 3) & 15u) * 128u + ((y & 6u) << 3) + ((y & 1u) << 2);
+                        const u32 yPartO = blockLinearYPart(y, offsetWidthVar);
                         const uint32x4_t z = vdupq_n_u32(0u);
                         for (u32 x = 0; x < kW; x += 8) {
                             const u32 base = rb + (x >> 4) * 2048u + ((x & 8u) << 3);
-                            vst1q_u32(outL + base, z);
-                            vst1q_u32(outL + base + 8, z);
+                            const uint16x8_t u = vld1q_u16(uiL + blockLinearOffset(x, yPartO));
+                            if (vmaxvq_u16(u) == 0u) {
+                                vst1q_u32(outL + base, z);
+                                vst1q_u32(outL + base + 8, z);
+                                continue;
+                            }
+                            const uint8x8_t r8 = vmovn_u16(vmulq_u16(vandq_u16(u, vMaskL), v17L));
+                            const uint8x8_t g8 = vmovn_u16(vmulq_u16(vandq_u16(vshrq_n_u16(u, 4), vMaskL), v17L));
+                            const uint8x8_t b8 = vmovn_u16(vmulq_u16(vandq_u16(vshrq_n_u16(u, 8), vMaskL), v17L));
+                            const uint8x8_t a8 = vmovn_u16(vmulq_u16(vshrq_n_u16(u, 12), v17L));
+                            const uint8x8x2_t rg = vzip_u8(r8, g8);
+                            const uint8x8x2_t ba = vzip_u8(b8, a8);
+                            const uint16x4x2_t lo = vzip_u16(vreinterpret_u16_u8(rg.val[0]), vreinterpret_u16_u8(ba.val[0]));
+                            const uint16x4x2_t hi = vzip_u16(vreinterpret_u16_u8(rg.val[1]), vreinterpret_u16_u8(ba.val[1]));
+                            vst1q_u16(reinterpret_cast<u16*>(outL + base),     vcombine_u16(lo.val[0], lo.val[1]));
+                            vst1q_u16(reinterpret_cast<u16*>(outL + base + 8), vcombine_u16(hi.val[0], hi.val[1]));
                         }
                         continue;
                     }
@@ -5254,8 +7158,9 @@ namespace tsl {
                         vst1q_u16(reinterpret_cast<u16*>(outL + base),     vcombine_u16(lo.val[0], lo.val[1]));   // px x..x+3
                         vst1q_u16(reinterpret_cast<u16*>(outL + base + 8), vcombine_u16(hi.val[0], hi.val[1]));   // px x+4..x+7
                     }
-                    // Rounded corners: scale the edge pixels by their coverage (premultiplied, so all
-                    // four channels).
+                    // Rounded corners: scale the glass or wallpaper under the edge pixels by their
+                    // coverage (premultiplied, so all four channels). Not the UI: the overlay cuts its
+                    // own corners in it, and what it draws over them (a notification) stays whole.
                     const u8* cov = nullptr;
                     u32 cn = 0;
                     if (s_fcCutTop && y - clipY0 < s_fcCutTopN) {
@@ -5271,8 +7176,21 @@ namespace tsl {
                         const u32 w = c + (c >> 7);   // 0..256
                         for (const u32 x : { i, kW - 1u - i }) {
                             u32& px = outL[rowBase + (x >> 4) * 2048u + ((x & 8u) << 3) + ((x & 4u) << 1) + (x & 3u)];
-                            px = ((((px & 0x00FF00FFu) * w + 0x00800080u) >> 8) & 0x00FF00FFu) |
-                                 ((((px >> 8) & 0x00FF00FFu) * w + 0x00800080u) & 0xFF00FF00u);
+                            const u32 uv = uiL[blockLinearOffset(x, yPart)];
+                            if (!uv) {   // UI transparent: the backdrop alone
+                                px = ((((px & 0x00FF00FFu) * w + 0x00800080u) >> 8) & 0x00FF00FFu) |
+                                     ((((px >> 8) & 0x00FF00FFu) * w + 0x00800080u) & 0xFF00FF00u);
+                                continue;
+                            }
+                            // px = UI + backdrop: keep the UI, scale the rest
+                            u32 res = 0;
+                            for (u32 sh = 0; sh < 32u; sh += 8u) {
+                                const u32 uc = ((uv >> (sh >> 1)) & 0xFu) * 17u;
+                                const u32 oc = (px >> sh) & 0xFFu;
+                                const u32 bc = oc > uc ? oc - uc : 0u;
+                                res |= (uc + ((bc * w + 128u) >> 8)) << sh;
+                            }
+                            px = res;
                         }
                     }
                 }
@@ -5284,15 +7202,8 @@ namespace tsl {
                 }
             #endif
                 };
-                // With no game in front (HOME, applets) cores 0-2 are mostly idle while this thread
-                // shares core 3 with the system, so the compose runs in 4 parts on the render
-                // threads (any core, like the wallpaper): 4.1-4.6 ms instead of 6.5 ms at HOME. In games
-                // it stays on this thread unless s_fcSpread is set.
-                // Wallpaper live preview (colour sliders in use): the same when no game was in focus
-                // as it started (ult::wallpaperAdjustSpread).
-                // Only the bands in 'bands' are composed, in runs of adjacent bands.
-                const bool noGame = s_fcSpread || (glass ? !ult::glass::s_gameInFront.load(std::memory_order_acquire)
-                                                         : (wall && wa.on && ult::wallpaperAdjustSpread.load(std::memory_order_acquire)));
+                // Only the bands in 'bands' are composed, in runs of adjacent bands. Over a wallpaper a
+                // few of them (a highlight over a still one) aren't worth waking the helpers for.
                 // Composes n of the bands, starting at the k-th one, with upscale ring h8
                 auto runBands = [&](u32 k, u32 n, u16 (*h8)[3][kW]) {
                     u64 m = bands;
@@ -5310,9 +7221,9 @@ namespace tsl {
                     }
                 };
                 const u32 nb = static_cast<u32>(__builtin_popcountll(bands));
-                if (noGame && nb > 1u && (!glass || gd->h8More)) {
-                    const u32 per = (nb + 3u) / 4u;
-                    runParallel((nb + per - 1u) / per, [&](u32 t) { runBands(t * per, per, ringFor(t)); });
+                if (nb > (wall && !s_fcSpread ? 7u : 1u) && (glass ? gd->h8More != nullptr : wall || s_fcSpread)) {
+                    const u32 per = (nb + 14u) / 15u;   // up to 15 pieces
+                    s_drawHelpers.run((nb + per - 1u) / per, [&](u32 i, u32 who) { runBands(i * per, per, ringFor(who)); });
                 } else {
                     runBands(0, nb, ringFor(0));
                 }
@@ -5595,7 +7506,63 @@ namespace tsl {
                        !ult::glass::s_failed.load(std::memory_order_acquire);
             }
         #endif
+            // (Switch 2: the glass goes under the frame in the backend, so any frame can be kept)
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            bool keepsUi() const { return true; }
+        #else
+            bool keepsUi() const { return this->m_fullColor; }
+        #endif
             bool fullColorUi() const { return this->m_fullColor; }   // UI drawn into m_uiBuf (full colour layer)
+
+            // Notification icons at 8 bits on the full-colour layer (heaps over 8 MB with glass).
+            // An icon is drawn into the UI as RGBA4444 as usual; this frame, its pixels are put in
+            // at 8 bits over the UI where it still shows them: the icon pixel opaque, the UI's too,
+            // and each channel within one 4-bit step of the icon's (a blend of an opaque pixel may
+            // round a step down). Anything drawn over it, or a fade, keeps the UI's pixel. px:
+            // RGBA8888 straight, w x h, unchanged until the frame ends. (As the Switch 2 backend
+            // does with uhBackendFrameImage.)
+            void addNotifIcon(s32 x, s32 y, u32 w, u32 h, const u8* px) {
+                if (!this->m_fullColor || !px || this->m_niN >= kNotifIconMax)
+                    return;
+            #if IS_STATUS_MONITOR_DIRECTIVE
+                if (s_fullColorAnySize)   // (a monitoring mode's layer of another size: its layout differs)
+                    return;
+            #endif
+                this->m_niImg[this->m_niN++] = { px, x, y, w, h };
+            }
+
+            __attribute__((optimize("O3"))) inline void composeNotifIcons(u32* const out, u64 bands) {
+                static constexpr s32 kW = 448, kH = 720;
+                const u16* const ui = static_cast<const u16*>(this->m_uiBuf);
+                for (u32 i = 0; i < this->m_niN; ++i) {
+                    const NotifIcon& im = this->m_niImg[i];
+                    const s32 y0 = std::max(im.y, 0), y1 = std::min(im.y + s32(im.h), kH);
+                    const s32 x0 = std::max(im.x, 0), x1 = std::min(im.x + s32(im.w), kW);
+                    for (s32 y = y0; y < y1; ++y) {
+                        if (!(bands >> (u32(y) >> 4) & 1u))
+                            continue;   // band kept from before: it has the icon already
+                        const u32 uy = u32(y);
+                        const u32 rowBase = ((uy >> 7) * 28u) * 2048u + ((uy >> 3) & 15u) * 128u +
+                                            ((uy & 6u) << 3) + ((uy & 1u) << 2);
+                        const u32 yPart = blockLinearYPart(uy, offsetWidthVar);
+                        const u8* src = im.px + ((size_t(y - im.y) * im.w + size_t(x0 - im.x)) << 2);
+                        for (s32 x = x0; x < x1; ++x, src += 4) {
+                            if (src[3] != 255u) continue;
+                            const u32 ux = u32(x);
+                            const u16 u = ui[blockLinearOffset(ux, yPart)];
+                            if ((u >> 12) != 0xFu) continue;
+                            bool same = true;
+                            for (u32 c = 0; c < 3 && same; ++c) {
+                                const s32 un = (u >> (c * 4u)) & 0xFu, sn = src[c] >> 4;
+                                same = un >= sn - 1 && un <= sn;
+                            }
+                            if (!same) continue;
+                            out[rowBase + (ux >> 4) * 2048u + ((ux & 8u) << 3) + ((ux & 4u) << 1) + (ux & 3u)] =
+                                src[0] | u32(src[1]) << 8 | u32(src[2]) << 16 | 0xFF000000u;
+                        }
+                    }
+                }
+            }
         #if TSL_FC_IMAGES
             // Full-colour images (overlays built with USING_FULL_COLOR_IMAGE_DIRECTIVE=1). On the
             // RGBA8888 layer (fullColorUi(): heap > 8 MB with glass) an RGBA8888 image keeps its 8 bits
@@ -5635,8 +7602,15 @@ namespace tsl {
             bool panelOn() const { return this->m_pgOn; }                   // a panel's glass this frame (full colour)
             // UI reuse in a monitoring mode: the last frame's panel glass again (false: none to draw)
             bool redrawLastPanel() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                s_keepUiNow = true;                              // (the frame's pixels stay)
+                const bool drawn = this->drawGlassPanel(this->m_pgX, this->m_pgY, this->m_pgPW, this->m_pgPH, this->m_pgRad, this->m_pgColor);
+                s_keepUiNow = false;
+                return drawn;
+            #else
                 return this->m_fullColor &&
                        this->drawGlassPanel(this->m_pgX, this->m_pgY, this->m_pgPW, this->m_pgPH, this->m_pgRad, this->m_pgColor);
+            #endif
             }
         #endif
 
@@ -5668,6 +7642,12 @@ namespace tsl {
                     s_gd = newGlassDraw(this->m_fullColor);
                     if (!s_gd) return false;                      // no memory: no glass, normal background
                 }
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                if (!s_ounceGlass) {
+                    s_ounceGlass = static_cast<u8*>(ult::glass::sharedAlloc(ult::glass::PoolUser::Glass, ounceGlassBytes()));
+                    if (!s_ounceGlass) return false;
+                }
+            #endif
 
                 using namespace ult::glass;
                 Strip& s_rCur = s_gd->rCur; Strip& s_rPrev = s_gd->rPrev; Strip& s_mix = s_gd->mix;
@@ -5749,9 +7729,9 @@ namespace tsl {
 
                 // The layer may have moved since this glass was captured (dragged, as UltraGB's free
                 // overlay is): shift it by that much so it stays in place on screen. A strip starts at
-                // the 8 px cell its x is in, so the rest of x shifts it too.
+                // the cell its x is in, so the rest of x shifts it too.
                 const u32 shownEdge = (s_moveLayerX >= 0 && s_moveReady) ? s_moveEdge : ult::layerEdge;
-                s32 shift = static_cast<s32>(shownEdge) - static_cast<s32>(s_shownX & ~7u);
+                s32 shift = static_cast<s32>(shownEdge) - static_cast<s32>(cellAt(cellOf(s_shownX)));
             #if USING_LIVE_LOGGING_DIRECTIVE
                 {   // Live log: strips shown at a place other than the one they were made for (first 8 per showing)
                     static u32 s_logSess = ~0u, s_logN = 0;
@@ -5808,7 +7788,8 @@ namespace tsl {
                         else { s_fadeTick = nowT; s_fadeT = t256; s_fadeGen = s_seenGen; }
                     }
                 }
-                for (u32 i = 0; i < kStripW * kStripH * 3; ++i)
+                if (t256 >= 256u) std::memcpy(s_shown.rgb, s_rCur.rgb, kStripW * kStripH * 3);
+                else for (u32 i = 0; i < kStripW * kStripH * 3; ++i)
                     s_shown.rgb[i] = s_fromTint ? s_rCur.rgb[i]
                                                 : static_cast<u8>((s_from.rgb[i] * (256u - t256) + s_rCur.rgb[i] * t256) >> 8);
                 s_haveShown = true;
@@ -5829,7 +7810,11 @@ namespace tsl {
                 if (s_fromTint) a = kGlassTintAlpha + (((0xFu - kGlassTintAlpha) * t256) >> 8);
                 const u8 outA = static_cast<u8>(std::min<u32>(a, alphaLimit));
                 // Full-colour output: the same alpha in 0..255 (finer fades too).
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                constexpr bool toFull = true;     // (the backend puts it under the frame, whatever the frame's colours)
+            #else
                 const bool toFull = this->m_fullColor;
+            #endif
                 u8 a8 = 0;
                 if (toFull) {
                     u32 af = 255u;
@@ -5840,7 +7825,11 @@ namespace tsl {
                 // The layer is composited with premultiplied alpha: colour must shrink with alpha, or the
                 // glass flashes bright while the overlay fades in / out (the wallpaper's blend over black
                 // does the same).
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                constexpr s32 aScale = 256;       // (the backend fades it: the picture itself stays the same)
+            #else
                 const s32 aScale = toFull ? (a8 + (a8 >> 7)) : (outA * 256 + 7) / 15;   // 0..256
+            #endif
 
                 constexpr s32 kSat256 = 384;                         // 1.5x saturation
                 const u8  dark  = ult::glassDarkness > 12 ? 12 : ult::glassDarkness;
@@ -5852,7 +7841,12 @@ namespace tsl {
                 // progress, same alpha/theme): reuse last frame's colour mix.
                 static u32 s_lastGen = ~0u; static u32 s_lastT256 = 0; static u16 s_lastA = 0xFFFF; static u16 s_lastBg = 0; static u8 s_lastDark = 0xFF; static u32 s_lastSess = ~0u;
                 const u32 sessNow = s_session.load(std::memory_order_acquire);
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                constexpr u16 aKey = 0x100u;
+                (void)outA;
+            #else
                 const u16 aKey = toFull ? static_cast<u16>(0x100u | a8) : outA;
+            #endif
                 const bool dirty = newBuffers || sessNow != s_lastSess || s_seenGen != s_lastGen || t256 != s_lastT256 ||
                                    aKey != s_lastA || tintKey != s_lastBg || dark != s_lastDark;
                 s_lastGen = s_seenGen; s_lastT256 = t256; s_lastA = aKey; s_lastBg = tintKey; s_lastDark = dark; s_lastSess = sessNow;
@@ -5861,7 +7855,7 @@ namespace tsl {
                 // below stays within 16 bits: v * (256-k) + tint * k <= 255 * 256,
                 // dComp * Lm <= 252 * 255, m * sc <= 255 * 256, t * aScale <= 255 * 256.)
                 static_assert(kSat256 == 384, "the NEON colour mix assumes 1.5x saturation");
-                static_assert((kStripW * kStripH) % 8 == 0, "colour mix works in groups of 8 px");
+                static_assert(kStripCap % 8 == 0 && kStripCap >= kStripW * kStripH, "colour mix works in groups of 8 px");
                 if (dirty) {
                     const uint16x8_t vInvK = vdupq_n_u16(static_cast<u16>(256 - k256));
                     const uint16x8_t vT[3] = { vdupq_n_u16(static_cast<u16>(tint[0] * k256)),
@@ -5894,16 +7888,17 @@ namespace tsl {
 
                 // Upscale, both colour modes: 56x90 -> 112x180 cubic B-spline (C2-smooth: no
                 // 8x8 tiles), only when the glass changed, then linear 4x per pixel row
-                // (glassRow4x across, these tables down: source row (4y - 6)/16 in 1/16 px).
+                // (glassRow4x across, these tables down: source row (4y - 6)/16 in 1/16 px; Switch 2:
+                // 84x135 -> 168x270, then 8/3x, source row (6y - 5)/16).
                 static constexpr u32 kW = 448u, kH = 720u;
-                static u8 s_iy4[kH], s_wy4[kH];
+                static GlassRow s_iy4[kH]; static u8 s_wy4[kH];
                 static bool s_t4Ready = false; static u32 s_mix2Epoch = 0;   // s_gd->mix2 built for
                 if (__builtin_expect(!s_t4Ready, 0)) {
                     for (u32 y = 0; y < kH; ++y) {
-                        s32 p = 4 * (s32)y - 6; if (p < 0) p = 0;
+                        s32 p = kG2H == 180u ? 4 * (s32)y - 6 : 6 * (s32)y - 5; if (p < 0) p = 0;
                         s32 i = p >> 4, w = p & 15;
                         if (i >= (s32)kG2H - 1) { i = (s32)kG2H - 2; w = 16; }
-                        s_iy4[y] = static_cast<u8>(i); s_wy4[y] = static_cast<u8>(w);
+                        s_iy4[y] = static_cast<GlassRow>(i); s_wy4[y] = static_cast<u8>(w);
                     }
                     s_t4Ready = true;
                 }
@@ -5914,6 +7909,59 @@ namespace tsl {
                     bsplineUp2(s_mix.rgb, s_mix2);
                     s_mix2Epoch = s_gdEpoch;
                 }
+
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                {
+                    // Switch 2: the picture, made only when it changed, is handed to the backend with
+                    // this frame's fade, and the frame is cleared over it (as drawWallpaper does).
+                    static s32 s_madeShift = 0;
+                    // (HiDPI: at the frame's size, so the backend shows it 1:1)
+                    const bool hi = s_ounceGlassHi && s_physW == kOunceHiW && s_physH == kOunceHiH;
+                    static bool s_madeHi = false;
+                    if (rebuilt || newMix2 || shift != s_madeShift || hi != s_madeHi || !s_ounceGlassKey) {
+                        s_madeShift = shift;
+                        s_madeHi = hi;
+                        if (hi) {
+                            // (a strip starts at a cell, 8 px of 672: the shift is exact in these)
+                            const s32 at = static_cast<s32>(shownEdge * 3u / 2u) - static_cast<s32>(cellOf(s_shownX) * 8u);
+                            const s32 by = shift && std::abs(at) < static_cast<s32>(kOunceHiW) ? at : 0;
+                            // (measured in games and at HOME: 1.1 -> 0.5-0.6 ms, 0.2 of it on this thread)
+                            runParallel(4, [&](u32 t) { ounceGlassHi(s_mix2, by, t, 4); });
+                        } else {
+                            dispatchRowChunks(kH, [&](u32 y0, u32 y1) {
+                                ounceGlassRows(s_mix2, s_iy4, s_wy4, shift, y0, y1);
+                            });
+                        }
+                        ++s_ounceGlassKey;
+                    }
+                    const uint16_t gw = s_madeHi ? kOunceHiW : 448u, gh = s_madeHi ? kOunceHiH : 720u;
+                    s_ounceWallA = 0xF;     // (this frame's background is opaque: nothing for the backend to correct)
+                    s_ounceGlassBy = 1;
+                    s_ounceGlassGen = s_seenGen;
+                    // (only where an overlay's window is, as the wallpaper: see s_fcClipY0)
+                    static UltrahandBackendWallRegion rg{};
+                    if (s_ounceGlassAgain) {                     // (where it was put before the UI was drawn)
+                        rg.planar = s_madeHi;
+                        uhBackendFrameWallpaper(s_ounceGlass, gw, gh, a8, a8, s_ounceGlassKey | (1ull << 63), &rg);
+                        return true;
+                    }
+                    rg = UltrahandBackendWallRegion{};
+                    const auto phys = [](u32 v) { return static_cast<uint16_t>(std::min<u32>(s_hidpi ? (v * 3u) >> 1 : v, s_physH)); };
+                    rg.clip_y0 = phys(s_fcClipY0);
+                    rg.clip_y1 = phys(s_fcClipY1);
+                    rg.cut_top = s_hidpi ? s_ounceCutTop : s_fcCutTop;
+                    rg.cut_bot = s_hidpi ? s_ounceCutBot : s_fcCutBot;
+                    rg.cut_top_n = !rg.cut_top ? 0 : s_hidpi ? s_ounceCutTopN : s_fcCutTopN;
+                    rg.cut_bot_n = !rg.cut_bot ? 0 : s_hidpi ? s_ounceCutBotN : s_fcCutBotN;
+                    rg.planar = s_madeHi;
+                    uhBackendFrameWallpaper(s_ounceGlass, gw, gh, a8, a8, s_ounceGlassKey | (1ull << 63), &rg);
+                #if IS_STATUS_MONITOR_DIRECTIVE
+                    if (s_keepUiNow) return true;                // (the UI drawn last frame stays)
+                #endif
+                    this->clearScreen();
+                    return true;
+                }
+            #endif
 
                 // Full-colour output: hand the glass to composeFullColor() (end of frame,
                 // after the UI is drawn) and leave the UI buffer transparent under the UI.
@@ -6052,7 +8100,7 @@ namespace tsl {
             // (cfg::LayerPos* / Layer* / Framebuffer*) and is asked of the worker as a region
             // (ult::glass::regionKey). Returns false, so the caller draws its normal background,
             // while there is no glass frame or the panel is too large for a region.
-            // Upscale: the strip's 8x8 cells by a cubic B-spline (no 8x8 tiles, as the menus'
+            // Upscale: the strip's cells by a cubic B-spline (no tiles, as the menus'
             // B-spline + linear 4x), separable: each cell row is resampled across once into a
             // 4-row ring, then every pixel takes the 4 rows' weighted sum, dithered with the
             // frozen blue noise, 8 pixels at a time. Large panels are split over the helper
@@ -6090,6 +8138,9 @@ namespace tsl {
                 const s32 cx0 = x < 0 ? 0 : x, cy0 = y < 0 ? 0 : y;
                 const s32 cx1 = std::min(x + w, fbW), cy1 = std::min(y + h, fbH);
                 if (cx1 <= cx0 || cy1 <= cy0 || cx1 - cx0 > 1920) { why(3); return false; }
+            #if defined(ULTRAHAND_OUNCE_BACKEND) && TSL_HIDPI
+                if (s_hidpi) return false;                       // (panels are drawn in the frame's own pixels)
+            #endif
 
                 // Framebuffer px -> screen px (1280x720): the layer's place and size are in VI px.
                 const float sx = (1280.0f * cfg::LayerWidth)  / (static_cast<float>(cfg::ScreenWidth)  * cfg::FramebufferWidth);
@@ -6098,8 +8149,8 @@ namespace tsl {
                 const float oy = (720.0f  * cfg::LayerPosY) / cfg::ScreenHeight;
                 {
                     auto cell = [](float v, s32 lo, s32 hi) { const s32 c = static_cast<s32>(v); return c < lo ? lo : (c > hi ? hi : c); };
-                    const s32 qx0 = cell((ox + cx0 * sx) / 8.0f, 0, 159), qy0 = cell((oy + cy0 * sy) / 8.0f, 0, 89);
-                    const s32 qx1 = cell((ox + cx1 * sx) / 8.0f + 0.999f, qx0 + 1, 160), qy1 = cell((oy + cy1 * sy) / 8.0f + 0.999f, qy0 + 1, 90);
+                    const s32 qx0 = cell((ox + cx0 * sx) / kCellPx, 0, kGridW - 1), qy0 = cell((oy + cy0 * sy) / kCellPx, 0, kGridH - 1);
+                    const s32 qx1 = cell((ox + cx1 * sx) / kCellPx + 0.999f, qx0 + 1, kGridW), qy1 = cell((oy + cy1 * sy) / kCellPx + 0.999f, qy0 + 1, kGridH);
                     if (!regionFits(qx1 - qx0, qy1 - qy0)) { why(4, regionKey(qx0, qy0, std::min(qx1 - qx0, 255), std::min(qy1 - qy0, 127))); return false; }
                     const u32 key = regionKey(qx0, qy0, qx1 - qx0, qy1 - qy0);
                     s_regionKey.store(key, std::memory_order_release);
@@ -6129,6 +8180,9 @@ namespace tsl {
                 const bool restart = s_glassMenuDrew || s_epoch != s_gdEpoch || sess != s_sess;
                 if (restart) {                                    // (the menus' glass drew into s_gd meanwhile)
                     s_glassMenuDrew = false;
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    ++s_ounceGlassKey;                           // (the menus' glass counts on it too)
+                #endif
                     s_epoch = s_gdEpoch;
                     s_sess = sess;
                     s_seen = 0;
@@ -6157,6 +8211,14 @@ namespace tsl {
                 why(0, s_key);
                 const bool newFrame = s_seen != before;
                 if (newFrame && !restart) s_prevKey = keyBefore;
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // Moved since that picture was cut out: cut again for where the panel is now. (The old
+                // place's strip has nothing past its edges: they were smeared until the next one came.)
+                if (const u32 here = s_regionKey.load(std::memory_order_acquire); s_key != here && cropNow(here, cur)) {
+                    s_key = here;
+                    s_mixKey[0] = 0;
+                }
+            #endif
                 const Geo g = geoOf(s_key);
 
                 u64 fadeNs = s_periodNs.load(std::memory_order_acquire);
@@ -6195,7 +8257,9 @@ namespace tsl {
                 if (fadeIn) a = tint.a + (((0xFu - tint.a) * t256) >> 8);
                 const u8 outA = static_cast<u8>(std::min<u32>(a, alphaLimit));
                 // Alpha as 0..256. The 4-bit output also takes x 240/255 for its >> 12.
-            #if IS_STATUS_MONITOR_DIRECTIVE
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                constexpr s32 aScale = 256;                       // (the backend fades it)
+            #elif IS_STATUS_MONITOR_DIRECTIVE
                 const s32 aScale = this->m_fullColor ? (outA * 256 + 7) / 15 : (((outA * 256 + 7) / 15) * 241) >> 8;
             #else
                 const s32 aScale = (((outA * 256 + 7) / 15) * 241) >> 8;
@@ -6263,6 +8327,29 @@ namespace tsl {
                     }
                 }
                 s_glassPanelDrew = true;
+
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                {
+                    u32 af = 255u;
+                    if (fadeIn) af = tint.a * 17u + (((255u - tint.a * 17u) * t256) >> 8);
+                    const u32 lim = static_cast<u32>(255.0f * s_opacity + 0.5f);
+                    if (!this->ouncePanel(mix.rgb, g, cx0, cy0, static_cast<u32>(cx1 - cx0), static_cast<u32>(cy1 - cy0),
+                                          static_cast<u32>(std::max(radius, 0)), ox, oy, sx, sy,
+                                          static_cast<u8>(std::min(af, lim)), mixDirty, hole))
+                        return false;
+                #if IS_STATUS_MONITOR_DIRECTIVE
+                    s_ounceGlassBy = 2;
+                    s_ounceGlassGen = s_seen;
+                    this->m_pgOn = true;                         // (see redrawLastPanel)
+                    this->m_pgX = x; this->m_pgY = y; this->m_pgPW = w; this->m_pgPH = h;
+                    this->m_pgRad = radius;
+                    this->m_pgColor = color;
+                #endif
+                    s_waitNs = 0;
+                    s_panelHold = false;
+                    return true;
+                }
+            #endif
 
                 // Dither noise (as the menus build it)
                 u16 (&noise)[64 * 64] = s_gd->noise;
@@ -6488,8 +8575,17 @@ namespace tsl {
              * @param bmp Pointer to bitmap data
              */
             inline void drawBitmap(s32 x, s32 y, s32 w, s32 h, const u8 *bmp) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    PhysGuard g;
+                    drawBitmapScaled8888(x, y, w, h, bmp, w, h);
+                    return;
+                }
+            #endif
                 if (w <= 0 || h <= 0) [[unlikely]] return;
                 
+                if (g_canvas8) { drawBitmap8(x, y, w, h, bmp); return; }
+
                 const u8* __restrict__ src = bmp;
                 
                 // Pre-compute alpha limit once using global opacity
@@ -6552,6 +8648,17 @@ namespace tsl {
              * @param color Color
              */
             inline void fillScreen(const Color& color) {
+                if (g_canvas8) {
+                    u32* const fb = this->fb32();
+                    const size_t n = this->m_framebuffer.fb_size >> 2u;
+                    const u32 v = (color8(color) & 0xFFFFFFu) | alpha8(color, color.a) << 24;
+                    if (!v) { std::memset(fb, 0, n << 2u); return; }
+                    const uint32x4_t vc = vdupq_n_u32(v);
+                    size_t i = 0;
+                    for (; i + 4u <= n; i += 4u) vst1q_u32(fb + i, vc);
+                    for (; i < n; ++i)            fb[i] = v;
+                    return;
+                }
                 // std::fill_n at -Os compiles to a scalar loop (auto-vectorisation is
                 // disabled at -Os).  An explicit NEON loop processes 8 u16 pixels per
                 // iteration — same loop-body instruction count, 8× fewer iterations.
@@ -6607,6 +8714,41 @@ namespace tsl {
                     
             
             // Optimized unified drawString method with thread safety
+            // A glyph of drawString at the logical pen (x, y): as it is, or with HiDPI on the same
+            // character rasterised at 1.5x the size (from the same hold) at 1.5x the position.
+            // The layout (pen, advances, the size drawString returns) stays the logical one.
+            inline void drawGlyphAt(FontManager::StringHold& glyphs, const FontManager::Glyph* glyph,
+                                    u32 character, bool monospace, u32 fontSize, bool notificationCache,
+                                    s32 x, s32 y, const Color& color, bool skipAlphaLimit) {
+            #if TSL_HIDPI
+                if (scaleNow()) [[unlikely]] {
+                    const FontManager::Glyph* pg = glyphs.get(character, monospace, fontSize, notificationCache, true);
+                    if (pg && pg->glyphBmp)
+                        renderGlyph(pg, static_cast<float>(static_cast<s32>(static_cast<float>(x) * 1.5f) - s_textShift),
+                                    static_cast<float>(hpy(y)), color, skipAlphaLimit);
+                    return;
+                }
+            #endif
+                renderGlyph(glyph, x - s_textShift, y, color, skipAlphaLimit);
+            }
+
+            // Scrolling text: while one exists, strings are drawn this many logical pixels further left,
+            // rounded once to a whole pixel of the frame, for all their glyphs. (Moving the string's own
+            // x with HiDPI on, each glyph's x times 1.5 was rounded by itself: odd ones half a pixel off,
+            // even ones not, so the letters moved against each other at every step.)
+            struct TextShift {
+                explicit TextShift(float logical) {
+                #if TSL_HIDPI
+                    if (scaleNow()) logical *= 1.5f;
+                #endif
+                    s_textShift = static_cast<s32>(logical + 0.5f);
+                }
+                ~TextShift() { s_textShift = 0; }
+                TextShift(const TextShift&) = delete;
+                TextShift& operator=(const TextShift&) = delete;
+            };
+            static inline s32 s_textShift = 0;   // pixels of the frame
+
             inline std::pair<s32, s32> drawString(const std::string& originalString, bool monospace, 
                                                   const s32 x, const s32 y, const u32 fontSize, 
                                                   const Color& defaultColor, const ssize_t maxWidth = 0, 
@@ -6657,6 +8799,9 @@ namespace tsl {
                 bool inHighlight = false;
                 const Color* currentColor = &defaultColor;
                 
+                if (draw && s_textBorder)
+                    s_borderAll = (highlightColor && takesBorder(defaultColor)) || isDivider(*text);
+                
                 // Main processing loop
                 if (isAsciiOnly && !specialSymbols) {
                     // Fast ASCII-only path
@@ -6692,11 +8837,13 @@ namespace tsl {
                         maxY = std::max(maxY, currY + lineHeight);
                         
                         // Render if needed
+                        const s32 adv = static_cast<s32>(glyph->xAdvance * glyph->currFontSize);
                         if (draw && glyph->glyphBmp && currCharacter > 32) {
-                            renderGlyph(glyph, currX, currY, *currentColor, useNotificationCache);
+                            drawGlyphAt(glyphs, glyph, currCharacter, monospace, fontSize, useNotificationCache,
+                                        currX, currY, *currentColor, useNotificationCache);
                         }
                         
-                        currX += static_cast<s32>(glyph->xAdvance * glyph->currFontSize);
+                        currX += adv;
                     }
                 } else {
                     // UTF-8 path with special symbols support
@@ -6732,10 +8879,12 @@ namespace tsl {
                                             if (glyph) {
                                                 maxY = std::max(maxY, currY + lineHeight);
                                                 
+                                                const s32 adv = static_cast<s32>(glyph->xAdvance * glyph->currFontSize);
                                                 if (draw && glyph->glyphBmp && symChar > 32) {
-                                                    renderGlyph(glyph, currX, currY, *highlightColor, useNotificationCache);
+                                                    drawGlyphAt(glyphs, glyph, symChar, monospace, fontSize, false,
+                                                                currX, currY, *highlightColor, useNotificationCache);
                                                 }
-                                                currX += static_cast<s32>(glyph->xAdvance * glyph->currFontSize);
+                                                currX += adv;
                                             }
                                         }
                                         i += symWidth;
@@ -6792,14 +8941,17 @@ namespace tsl {
                         maxY = std::max(maxY, currY + lineHeight);
                         
                         // Render if needed
+                        const s32 adv = static_cast<s32>(glyph->xAdvance * glyph->currFontSize);
                         if (draw && glyph->glyphBmp && currCharacter > 32) {
-                            renderGlyph(glyph, currX, currY, *currentColor, useNotificationCache);
+                            drawGlyphAt(glyphs, glyph, currCharacter, monospace, fontSize, false,
+                                        currX, currY, *currentColor, useNotificationCache);
                         }
                         
-                        currX += static_cast<s32>(glyph->xAdvance * glyph->currFontSize);
+                        currX += adv;
                     }
                 }
                 
+                if (draw) s_borderAll = false;
                 maxX = std::max(currX, maxX);
                 return {maxX - x, maxY - y};
             }
@@ -7075,6 +9227,11 @@ namespace tsl {
             }
 
             void updateLayerSize() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                layoutLayer(0, 0);
+                ouncePlaceLayer();
+                return;
+            #endif
                 const auto [horizontalUnderscanPixels, verticalUnderscanPixels] = getUnderscanPixels();
 
                 // ── Z-order adjustment on underscan transitions ──────────────────
@@ -7127,7 +9284,9 @@ namespace tsl {
                 // Simply set the position to what was requested - no automatic right alignment
                 cfg::LayerPosX = x;
                 cfg::LayerPosY = y;
-            #if ULT_GLASS_REGIONS
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                ouncePlaceLayer();
+            #elif ULT_GLASS_REGIONS
                 // Panels (Status Monitor's movable modes, UltraGB's Free 3x): the new place is used at once
                 // (cfg::LayerPosX / Y, so this frame's panel glass is made for it) but given to vi only in
                 // flushThenWaitVSync, before the vsync wait: vi applies a position at the next refresh, the
@@ -7145,7 +9304,11 @@ namespace tsl {
             inline void applyLayerPos() {
                 if (s_layerPosPending) {
                     s_layerPosPending = false;
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    ouncePlaceLayer();
+                #else
                     ASSERT_FATAL(viSetLayerPosition(&this->m_layer, cfg::LayerPosX, cfg::LayerPosY));
+                #endif
                 }
             }
         #endif
@@ -7413,8 +9576,8 @@ namespace tsl {
                 if (nv <= 0 || !d2) { free(d2); if (v) stbtt_FreeShape(g->currFont, v); return nullptr; }
                 std::fill(d2, d2 + W * H, 1e9f);
                 const float sc = g->currFontSize;
-                const float ox = static_cast<float>(kPad - g->bounds[0]);   // font units -> this box
-                const float oy = static_cast<float>(kPad - g->bounds[1]);
+                const float ox = static_cast<float>(kPad - g->bounds[0]) + g->shiftX;   // font units -> this box
+                const float oy = static_cast<float>(kPad - g->bounds[1]) + g->shiftY;
                 auto seg = [&](float x0, float y0, float x1, float y1) {
                     const s32 xa = std::max<s32>(0, static_cast<s32>(std::floor(std::min(x0, x1) - kReach)));
                     const s32 xb = std::min<s32>(W - 1, static_cast<s32>(std::ceil(std::max(x0, x1) + kReach)));
@@ -7505,13 +9668,27 @@ namespace tsl {
             // Ring opacity in 1/15 (15 = solid black): slightly see-through. Applied when the
             // border is built, so it costs nothing per frame. The letter itself stays opaque.
             static constexpr u32 kTextBorderAlpha = 13;
+            // Luma-weighted, 4-bit channels: 2R + 5G + B < 48 = darker than ~40 %
+            static bool takesBorder(const Color& c) { return 2u * c.r + 5u * c.g + c.b >= 48u; }
+            // The string being drawn has a border as a whole, its darker parts too: the dividers
+            // between brighter text (text_separator_color is a dark grey) had none.
+            static inline bool s_borderAll = false;
+            // A divider drawn by itself (with the spaces around it) counts as part of such a string
+            [[gnu::noinline]] static bool isDivider(const std::string& t) {
+                const size_t from = t.find_first_not_of(' ');
+                if (from == std::string::npos) return false;
+                return t.find_last_not_of(' ') + 1 - from == ult::DIVIDER_SYMBOL.size() &&
+                       t.compare(from, ult::DIVIDER_SYMBOL.size(), ult::DIVIDER_SYMBOL) == 0;
+            }
             static const TextBorderBmp* textBorder(const FontManager::Glyph* g) {
                 if (g->border) return g->border.get();
                 if (!g->codepoint || !g->currFont || !g->glyphBmp) return nullptr;
                 constexpr s32 kPad = 2;
                 const s32 w = g->width, h = g->height, W = w + 2 * kPad, H = h + 2 * kPad;
                 float* const d2 = glyphEdgeDist2(g, kPad, kTextBorderPx + 1.0f);
-                u8* const box = d2 ? static_cast<u8*>(malloc(static_cast<size_t>(W) * H)) : nullptr;
+                // (RGBA8888 frame: two 8-bit planes, ring then letter, instead of 4 + 4 bits)
+                const s32 planes = g_canvas8 ? 2 : 1;
+                u8* const box = d2 ? static_cast<u8*>(malloc(static_cast<size_t>(W) * H * planes)) : nullptr;
                 if (!box) { free(d2); return nullptr; }
                 s32 x0 = W, x1 = -1, y0 = H, y1 = -1;                   // extent of the ring
                 for (s32 y = 0; y < H; ++y)
@@ -7521,7 +9698,12 @@ namespace tsl {
                         const float c = cov >= 128u ? 1.0f : kTextBorderPx + 0.5f - std::sqrt(d2[y * W + x]);
                         const u32 ring = c >= 1.0f ? 255u : (c <= 0.0f ? 0u : static_cast<u32>(c * 255.0f + 0.5f));
                         const u32 f4 = cov >> 4;                         // as renderCoverage: same letter weight
-                        const u32 b4 = std::max(f4, (ring * kTextBorderAlpha + 127u) / 255u);  // 0..15, b4 >= f4
+                        u32 b4 = std::max(f4, (ring * kTextBorderAlpha + 127u) / 255u);        // 0..15, b4 >= f4
+                        if (g_canvas8) {
+                            b4 = std::max(cov, (ring * kTextBorderAlpha * 17u + 127u) / 255u);  // 0..255
+                            box[y * W + x] = static_cast<u8>(b4);
+                            box[(H + y) * W + x] = static_cast<u8>(cov);
+                        } else
                         box[y * W + x] = static_cast<u8>(b4 << 4 | f4);
                         if (b4) { x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y); }
                     }
@@ -7529,9 +9711,10 @@ namespace tsl {
                 if (x1 < 0) { x0 = y0 = 0; x1 = y1 = 0; }                // nothing drawn: 1x1 empty box
                 const s32 cw = x1 - x0 + 1, ch = y1 - y0 + 1;
                 std::unique_ptr<TextBorderBmp> tb(new (std::nothrow) TextBorderBmp());
-                if (tb) tb->bmp = static_cast<u8*>(malloc(static_cast<size_t>(cw) * ch));
+                if (tb) tb->bmp = static_cast<u8*>(malloc(static_cast<size_t>(cw) * ch * planes));
                 if (!tb || !tb->bmp) { free(box); return nullptr; }
-                for (s32 y = 0; y < ch; ++y) memcpy(tb->bmp + y * cw, box + (y0 + y) * W + x0, cw);
+                for (s32 p = 0; p < planes; ++p)
+                    for (s32 y = 0; y < ch; ++y) memcpy(tb->bmp + (p * ch + y) * cw, box + (p * H + y0 + y) * W + x0, cw);
                 free(box);
                 tb->x = static_cast<s16>(g->bounds[0] - kPad + x0); tb->y = static_cast<s16>(g->bounds[1] - kPad + y0);
                 tb->w = static_cast<s16>(cw); tb->h = static_cast<s16>(ch);
@@ -7558,8 +9741,8 @@ namespace tsl {
                         return;
                     }
                 // (Dark text gets no border: a black ring around dark letters only makes them
-                // look bolder. Luma-weighted, 4-bit channels: 2R + 5G + B < 48 = darker than ~40 %.)
-                if (s_textBorder && (2u * color.r + 5u * color.g + color.b) >= 48u) [[unlikely]]
+                // look bolder. Except in a string that has one: see s_borderAll.)
+                if (s_textBorder && (s_borderAll || takesBorder(color))) [[unlikely]]
                     if (const TextBorderBmp* tb = textBorder(glyph)) {
                         renderPackedBorder(tb->bmp, tb->w, tb->h,
                                            static_cast<s32>(x) + tb->x, static_cast<s32>(y) + tb->y,
@@ -7576,11 +9759,12 @@ namespace tsl {
             inline void renderPackedBorder(const u8* const packed, const s32 bw, const s32 bh,
                                            const s32 xPos, const s32 yPos,
                                            const Color& color, bool skipAlphaLimit) {
-                if (xPos >= static_cast<s32>(cfg::FramebufferWidth) || yPos >= static_cast<s32>(cfg::FramebufferHeight) ||
+                if (g_canvas8) { renderCover8(packed, packed + static_cast<size_t>(bw) * bh, bw, bh, xPos, yPos, color, skipAlphaLimit); return; }
+                if (xPos >= static_cast<s32>(s_physW) || yPos >= static_cast<s32>(s_physH) ||
                     xPos + bw <= 0 || yPos + bh <= 0) [[unlikely]] return;
                 s32 startX = std::max(0, -xPos), startY = std::max(0, -yPos);
-                s32 endX = std::min(bw, static_cast<s32>(cfg::FramebufferWidth) - xPos);
-                s32 endY = std::min(bh, static_cast<s32>(cfg::FramebufferHeight) - yPos);
+                s32 endX = std::min(bw, static_cast<s32>(s_physW) - xPos);
+                s32 endY = std::min(bh, static_cast<s32>(s_physH) - yPos);
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
                     startX = std::max(startX, static_cast<s32>(sc.x) - xPos);
@@ -7666,11 +9850,12 @@ namespace tsl {
             inline void renderBorderedCoverage(const u8* const border, const u8* const fill,
                                                const s32 bw, const s32 bh, const s32 xPos, const s32 yPos,
                                                const Color& color, bool skipAlphaLimit) {
-                if (xPos >= static_cast<s32>(cfg::FramebufferWidth) || yPos >= static_cast<s32>(cfg::FramebufferHeight) ||
+                if (g_canvas8) { renderCover8(border, fill, bw, bh, xPos, yPos, color, skipAlphaLimit); return; }
+                if (xPos >= static_cast<s32>(s_physW) || yPos >= static_cast<s32>(s_physH) ||
                     xPos + bw <= 0 || yPos + bh <= 0) [[unlikely]] return;
                 s32 startX = std::max(0, -xPos), startY = std::max(0, -yPos);
-                s32 endX = std::min(bw, static_cast<s32>(cfg::FramebufferWidth) - xPos);
-                s32 endY = std::min(bh, static_cast<s32>(cfg::FramebufferHeight) - yPos);
+                s32 endX = std::min(bw, static_cast<s32>(s_physW) - xPos);
+                s32 endY = std::min(bh, static_cast<s32>(s_physH) - yPos);
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
                     startX = std::max(startX, static_cast<s32>(sc.x) - xPos);
@@ -7679,7 +9864,13 @@ namespace tsl {
                     endY   = std::min(endY,   static_cast<s32>(sc.y_max) - yPos);
                     if (endX <= startX || endY <= startY) return;
                 }
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // Glyphs wider than this lost their right part (UltraGB's D-pad, 134 px at 1x: 201
+                // with HiDPI). 512 covers any glyph on a 672-wide frame.
+                constexpr s32 kMaxSpan = 512;
+            #else
                 constexpr s32 kMaxSpan = 128;
+            #endif
                 const s32 span = std::min(endX - startX, kMaxSpan);
                 const u32 limit = skipAlphaLimit ? color.a : static_cast<u32>(0xF * Renderer::s_opacity);
                 u16* const fb16 = reinterpret_cast<u16*>(this->m_currentFramebuffer);
@@ -7740,16 +9931,17 @@ namespace tsl {
             inline void renderCoverage(const u8* const bmp, const s32 glyphWidth, const s32 glyphHeight,
                                        const s32 xPos, const s32 yPos,
                                        const Color& color, bool skipAlphaLimit) {
+                if (g_canvas8) { renderCover8(bmp, bmp, glyphWidth, glyphHeight, xPos, yPos, color, skipAlphaLimit); return; }
 
-                if (xPos >= static_cast<s32>(cfg::FramebufferWidth)  ||
-                    yPos >= static_cast<s32>(cfg::FramebufferHeight)  ||
+                if (xPos >= static_cast<s32>(s_physW)  ||
+                    yPos >= static_cast<s32>(s_physH)  ||
                     xPos + glyphWidth  <= 0 ||
                     yPos + glyphHeight <= 0) [[unlikely]] return;
 
                 s32 startX = std::max(0, -xPos);
                 s32 startY = std::max(0, -yPos);
-                s32 endX   = std::min(glyphWidth,  static_cast<s32>(cfg::FramebufferWidth)  - xPos);
-                s32 endY   = std::min(glyphHeight, static_cast<s32>(cfg::FramebufferHeight) - yPos);
+                s32 endX   = std::min(glyphWidth,  static_cast<s32>(s_physW)  - xPos);
+                s32 endY   = std::min(glyphHeight, static_cast<s32>(s_physH) - yPos);
 
                 if (this->m_scissorDepth != 0) [[unlikely]] {
                     const auto& sc = this->m_scissorStack[this->m_scissorDepth - 1];
@@ -7766,7 +9958,13 @@ namespace tsl {
 
                 u16* const fb16 = reinterpret_cast<u16*>(static_cast<Color*>(this->m_currentFramebuffer));
 
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // Glyphs wider than this lost their right part (UltraGB's D-pad, 134 px at 1x: 201
+                // with HiDPI). 512 covers any glyph on a 672-wide frame.
+                constexpr s32 kMaxSpan = 512;
+            #else
                 constexpr s32 kMaxSpan = 128;
+            #endif
                 u32 colOff[kMaxSpan];
                 const s32  safeSpan   = std::min(spanW, kMaxSpan);
                 prefetchArea(fb16, xPos + startX, xPos + startX + safeSpan, yPos + startY, yPos + endY);
@@ -7910,11 +10108,39 @@ namespace tsl {
             /**
              * @brief Get the current framebuffer address
              *
+             * The frame is RGBA4444 (u16 a pixel) for an overlay that calls this: using it anywhere
+             * in an overlay keeps the frame RGBA4444 on Switch 2 (RawFrameUse, noted before main).
+             * For the RGBA8888 one see getCanvas8888().
+             *
              * @return Framebuffer address
              */
+            template<typename T = void>
             inline void* getCurrentFramebuffer() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                (void)&RawFrameUse<T>::noted;
+            #endif
                 return this->m_currentFramebuffer;
             }
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            static inline bool s_rawFrameUse = false;
+            // Set before tsl::loop by an overlay that uses getCurrentFramebuffer() but writes RGBA8888
+            // too: the frame can then be either, so it asks getCanvas8888() for every frame's writes
+            // and takes getCurrentFramebuffer() when that is null (UltraGB's players).
+            static inline bool s_rawFrameBoth = false;
+            // Memory the RGBA8888 frame must leave free, in place of the usual (6 MB, or
+            // s_screenKeepFree with a whole-screen frame); 0: the usual. Set before tsl::loop.
+            static inline u64  s_canvas8KeepFree = 0;
+            template<typename T> struct RawFrameUse {
+                static inline const bool noted = (s_rawFrameUse = true);
+            };
+        #endif
+
+            /**
+             * @brief The RGBA8888 frame (R in the low byte), nullptr when the frame is RGBA4444.
+             * Pixel (x, y), in physical pixels (physLength), is at canvasOffset(x, y).
+             */
+            u32* getCanvas8888() { return g_canvas8 ? this->fb32() : nullptr; }
+            static u32 canvasOffset(u32 x, u32 y) { return blockLinearOffset(x, blockLinearYPart(y, offsetWidthVar)); }
             
 
         private:
@@ -7929,7 +10155,21 @@ namespace tsl {
                 opacity = std::clamp(opacity, 0.0F, 1.0F);
                 
                 Renderer::s_opacity = opacity;
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                updateFade();   // (this frame's: set after startFrame)
+            #endif
             }
+
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // The fade for the RGBA8888 frame (see alpha8), from s_opacity. Set with it: read only at
+            // startFrame it was the frame before's, and an overlay hidden with no fade (a notification
+            // up) and opened again drew its first frame's text at full, then faded in from nothing.
+            inline static void updateFade() {
+                const bool fading = s_opacity < 1.0f && !ult::disableTransparency;
+                s_fade4 = fading ? static_cast<u8>(0xF * s_opacity) : kNoFade;
+                s_fade8 = static_cast<u8>(255.0f * s_opacity + 0.5f);
+            }
+        #endif
             
             bool m_initialized = false;
             ViDisplay m_display;
@@ -7939,6 +10179,9 @@ namespace tsl {
             NWindow m_window;
             Framebuffer m_framebuffer;
             void *m_currentFramebuffer = nullptr;
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            u16 *m_linearFb = nullptr;
+        #endif
 
             // Full-colour output (see composeFullColor)
             bool   m_fullColor = false;   // layer is RGBA8888, UI draws into m_uiBuf
@@ -7950,6 +10193,11 @@ namespace tsl {
             FcImage m_fcImg[kFcImageMax];
             u32     m_fcImgN = 0;
         #endif
+            // Notification icons at 8 bits this frame (see addNotifIcon)
+            struct NotifIcon { const u8* px; s32 x, y; u32 w, h; };
+            static constexpr u32 kNotifIconMax = 8;
+            NotifIcon m_niImg[kNotifIconMax];
+            u32       m_niN = 0;
             bool   m_cgOn = false;        // glass drawn this frame
             bool   m_cgDirty = false;     // glass changed since last frame
         #if USING_LIVE_LOGGING_DIRECTIVE
@@ -7975,7 +10223,7 @@ namespace tsl {
             bool   m_fcSlotOk[2] = {};
             u8     m_cgA8 = 0;
             const u8* m_cgMix = nullptr;
-            const u8 *m_cgIy = nullptr, *m_cgWy = nullptr;
+            const GlassRow *m_cgIy = nullptr; const u8 *m_cgWy = nullptr;
             s32    m_cgShift = 0;         // px the glass is shifted by (the layer moved since it was captured)
         #if IS_STATUS_MONITOR_DIRECTIVE
             // Full colour, any size: this frame's panel, set by drawGlassPanel for composePanel
@@ -8051,7 +10299,16 @@ namespace tsl {
              *
              */
             inline void waitForVSync() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // No vi vsync event on Switch 2: the host thread (vi2_backend.cpp) presents,
+                // so frames are paced by its presents: wait until it has taken the last one.
+                // (A fixed 16 ms sleep drew frames that were never shown and drifted
+                // against the presents.) The timeout keeps the loop going while nothing is
+                // presented (the overlay hidden, an app launching).
+                uhBackendWaitFrameTaken(50'000'000ULL);
+            #else
                 eventWait(&this->m_vsyncEvent, UINT64_MAX);
+            #endif
             }
 
             // framebufferEnd() in two halves: the data-cache flush of the finished frame (645 KB /
@@ -8060,6 +10317,9 @@ namespace tsl {
             // vsync. Same work and order as libnx's framebufferEnd (flush after the last write,
             // then queue). A linear-buffer framebuffer (not used here) still uses framebufferEnd.
             inline void flushThenWaitVSync() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                return;   // (Switch 2: the wait comes after submitting, in queueFrame)
+            #endif
             #if ULT_GLASS_REGIONS
                 this->applyLayerPos();                   // (see setLayerPosImpl)
             #endif
@@ -8070,7 +10330,65 @@ namespace tsl {
                 }
                 this->waitForVSync();
             }
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // A newer picture of what is behind came while the UI was drawn: the glass is made again
+            // with it (it lies under the frame, which stays as it is)
+            inline void freshenGlass() {
+                if (!s_ounceGlassBy || s_screenDone || !ult::glass::newerThan(s_ounceGlassGen)) return;
+                if (s_ounceGlassBy == 1) {
+                    s_ounceGlassAgain = true;
+                    this->drawGlassBackdrop();
+                    s_ounceGlassAgain = false;
+                }
+            #if IS_STATUS_MONITOR_DIRECTIVE
+                else this->redrawLastPanel();
+            #endif
+            }
+        #endif
             inline void queueFrame() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                this->freshenGlass();
+            #if IS_STATUS_MONITOR_DIRECTIVE
+                {
+                    // The last frame's pixels over the same glass: nothing to show. (Every 16th is
+                    // submitted all the same, in case the backend gave the last one back unread.)
+                    static u64 s_shownKey = 0;
+                    static u32 s_skipped = 0;
+                    if (s_ounceReused && s_shownKey == s_ounceGlassKey && s_skipped < 15u && !tsl::notificationShowing()) {
+                        ++s_skipped;
+                        s_ounceWallA = -1;
+                        uhBackendFrameWallpaper(nullptr, 0, 0, 0, 0, 0, nullptr);
+                        svcSleepThread(16'000'000ULL);
+                        return;
+                    }
+                    s_shownKey = s_ounceGlassKey;
+                    s_skipped = 0;
+                }
+            #endif
+                {
+                    // The alpha this frame's background was drawn with (the wallpaper's own, or the
+                    // theme's), before any fade: the backend corrects that one for Switch 2.
+                    u8 bgA = s_ounceWallA >= 0 ? static_cast<u8>(s_ounceWallA)
+                                               : static_cast<u8>(tsl::defaultBackgroundColor.a);
+                    if (ult::disableTransparency)
+                        bgA = ult::useOpaqueScreenshots ? 0xF : (bgA > 0xE ? bgA : 0xE);
+                    uhBackendSetBackgroundAlpha(bgA);
+                    s_ounceWallA = -1;
+                }
+                if (s_screenFb) {
+                    this->composeScreenFrame();
+                    if (g_canvas8) uhBackendSubmitFrame8888(reinterpret_cast<const u32*>(s_screenFb), s_screenW, s_screenH);
+                    else           uhBackendSubmitFrame(s_screenFb, s_screenW, s_screenH);
+                } else if (this->m_linearFb) {
+                    if (g_canvas8) uhBackendSubmitFrame8888(reinterpret_cast<const u32*>(this->m_linearFb), s_physW, s_physH);
+                    else           uhBackendSubmitFrame(this->m_linearFb, s_physW, s_physH);
+                }
+                // The host thread reads the frame from m_linearFb (no copy is made at submit), so
+                // the next one is drawn once it has: the wait for it is here, after submitting
+                // (it paces the frames by the presents, as the vsync wait did; see waitForVSync).
+                this->waitForVSync();
+                return;
+            #endif
                 Framebuffer* const fb = &this->m_framebuffer;
                 if (this->m_fbFlushed) {
                     this->m_fbFlushed = false;
@@ -8101,9 +10419,11 @@ namespace tsl {
                     }
                 }
                 
-                return ((((y & 127) >> 4) + ((x >> 5) << 3) + ((y >> 7) * offsetWidthVar)) << 9) +
-                       ((y & 8) << 5) + ((x & 16) << 3) + ((y & 6) << 4) + 
-                       ((x & 8) << 1) + ((y & 1) << 3) + (x & 7);
+                // ((y & 127) >> 4) << 9 and (y & 8) << 5 are the one mask (y & 0x78) << 5
+                // (same offsets for every x, y: checked over 4096 x 4096 and every width)
+                return ((((y >> 7) * offsetWidthVar) + ((x >> 5) << 3)) << 9) +
+                       ((y & 0x78u) << 5) + ((y & 6u) << 4) + ((y & 1u) << 3) +
+                       ((x & 16u) << 3) + ((x & 8u) << 1) + (x & 7u);
             }
 
             
@@ -8112,8 +10432,13 @@ namespace tsl {
              *
              */
             void init() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                const int horizontalUnderscanPixels = 0;
+                const int verticalUnderscanPixels   = 0;
+            #else
                 // Get the underscan pixel values for both horizontal and vertical borders
                 const auto [horizontalUnderscanPixels, verticalUnderscanPixels] = getUnderscanPixels();
+            #endif
                 
                 ult::useRightAlignment = (ult::parseValueFromIniSection(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, "right_alignment") == ult::TRUE_STR);
 
@@ -8122,7 +10447,61 @@ namespace tsl {
                 cfg::FramebufferWidth  = ult::DefaultFramebufferWidth;
                 cfg::FramebufferHeight = ult::DefaultFramebufferHeight;
 
-                offsetWidthVar = (((cfg::FramebufferWidth / 2) >> 4) << 3);
+            #if defined(ULTRAHAND_OUNCE_BACKEND) && !defined(ULTRAHAND_NO_HIDPI)
+                if (!this->m_initialized) {
+                    // The "hidpi" setting (on unless set to false), and enough free memory for the
+                    // larger frame and the backend's copies of it (kHidpiMinFree: checked here,
+                    // before they are taken)
+                    constexpr u64 kHidpiMinFree = 10ull * 1024 * 1024;
+                    const bool wanted = ult::parseValueFromIniSection(ult::ULTRAHAND_CONFIG_INI_PATH,
+                                            ult::ULTRAHAND_PROJECT_NAME, "hidpi") != ult::FALSE_STR;
+                    const u64 freeNow = ult::ounceFreeHeapBytes();
+                    s_hidpi = wanted && freeNow >= kHidpiMinFree &&
+                              ult::DefaultFramebufferWidth == 448 && ult::DefaultFramebufferHeight == 720;
+                #ifndef ULTRAHAND_NO_HIDPI_WALLPAPER
+                    // Wallpapers: a 672x1080 one is kept at that size on a HiDPI frame (else a
+                    // still one is scaled to 448x720). An overlay that draws the wallpaper itself
+                    // and only at 448x720 builds with ULTRAHAND_NO_HIDPI_WALLPAPER.
+                    ult::wallpaperHiDPI = s_hidpi;
+                #endif
+                    s_ounceGlassHi = s_hidpi;   // (the glass at 672x1080: sized for in the shared block below)
+                #if VI_LOGGING
+                    char line[128];
+                    std::snprintf(line, sizeof(line), "[ultrahand] hidpi: %s (setting %s, memory free %llu KiB)\n",
+                                  s_hidpi ? "on, 672x1080 frame" : "off", wanted ? "on" : "off",
+                                  static_cast<unsigned long long>(freeNow / 1024));
+                    uhBackendLog(line);
+                #endif
+                }
+            #endif
+            #if defined(ULTRAHAND_OUNCE_BACKEND) && !defined(ULTRAHAND_NO_FULL_COLOR)
+                if (!this->m_initialized) {
+                    // Full colour as on Switch 1 above 8 MB (the "full_color_glass" setting, on unless
+                    // set to false): the wallpaper kept at 8 bits and put under the frame by the
+                    // backend (see s_ounceFullColor). It costs the wallpaper's third byte per pixel
+                    // (+0.3 MB for a 448x720 one, +0.7 MB for a 672x1080 one): only with the memory
+                    // HiDPI asks for. An overlay that reads the wallpaper's pixels itself, as 4-bit,
+                    // builds with ULTRAHAND_NO_FULL_COLOR.
+                    constexpr u64 kFullColorMinFree = 10ull * 1024 * 1024;
+                    const u64 freeNow = ult::ounceFreeHeapBytes();
+                    // (as Switch 1: only a 448x720 frame, HiDPI or not; an overlay's own layer of
+                    // another size, as UltraGB's Free 3x, keeps the 4-bit wallpaper it reads itself)
+                    s_ounceFullColor = ult::useGlassLayer && ult::furtherExpandedMemory && !ult::limitedMemory &&
+                                       freeNow >= kFullColorMinFree &&
+                                       ult::DefaultFramebufferWidth == 448 && ult::DefaultFramebufferHeight == 720;
+                    ult::fullColorWallpaper = s_ounceFullColor;
+                #if VI_LOGGING
+                    char line[128];
+                    std::snprintf(line, sizeof(line), "[ultrahand] full colour: %s (setting %s, memory free %llu KiB)\n",
+                                  s_ounceFullColor ? "on, 8-bit wallpaper" : "off", ult::useGlassLayer ? "on" : "off",
+                                  static_cast<unsigned long long>(freeNow / 1024));
+                    uhBackendLog(line);
+                #endif
+                }
+            #endif
+                s_physW = static_cast<u16>(s_hidpi ? cfg::FramebufferWidth  * 3u / 2u : cfg::FramebufferWidth);
+                s_physH = static_cast<u16>(s_hidpi ? cfg::FramebufferHeight * 3u / 2u : cfg::FramebufferHeight);
+                offsetWidthVar = (((s_physW / 2) >> 4) << 3);   // (the framebuffer's: physical)
 
                 ult::correctFrameSize = (cfg::FramebufferWidth == 448 && cfg::FramebufferHeight == 720); // for detecting the correct Overlay display size
                 //cfg::LayerWidth  = cfg::ScreenWidth * (float(cfg::FramebufferWidth) / float(cfg::LayerMaxWidth));
@@ -8133,6 +10512,85 @@ namespace tsl {
                 
                 if (this->m_initialized)
                     return;
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                const bool fullColorWanted = ult::useGlassLayer;   // (the "full_color_glass" setting)
+                ult::useGlassLayer   = false;
+                this->m_fullColor    = false;
+                const size_t alignedH = (static_cast<size_t>(s_physH) + 127u) & ~size_t(127u);
+                const size_t fbPixels = static_cast<size_t>(s_physW) * alignedH;
+                size_t fbBytes        = fbPixels * sizeof(u16);
+                // RGBA8888 when the memory allows: the frame (4 bytes a pixel), the backend's copy of
+                // it (4) and its hashes (1/2), and kCanvas8KeepFree left for the overlay itself. A
+                // full 1920x1080 frame fits the default 48 MB. Not for an overlay that writes the
+                // frame's pixels itself (getCurrentFramebuffer), and with the "full_color_glass"
+                // setting off or no room for the full colour wallpaper everything stays at 4 bits.
+                {
+                    constexpr u64 kCanvas8KeepFree = 6ull * 1024 * 1024;
+                    // (with a whole-screen frame, see s_wantScreenFrame: that one too, and the backend's
+                    // copy and hashes are its size)
+                    u64 need = static_cast<u64>(fbPixels) * 4u, keep = kCanvas8KeepFree;
+                #if TSL_HIDPI
+                    if (s_wantScreenFrame) {
+                        const bool native = s_hidpi || ult::windowedLayerPixelPerfect;
+                        const u64 sw = native ? 1920 : 1280, sh = native ? 1080 : 720;
+                        need += sw * ((sh + 127u) & ~u64(127u)) * 4u + sw * sh * 9u / 2u;
+                        keep  = s_screenKeepFree;
+                    } else
+                #endif
+                        need += static_cast<u64>(s_physW) * s_physH * 9u / 2u;
+                    if (s_canvas8KeepFree) keep = s_canvas8KeepFree;
+                    const u64 freeNow = ult::ounceFreeHeapBytes();
+                    const bool menus  = cfg::FramebufferWidth == 448 && cfg::FramebufferHeight == 720;
+                    g_canvas8 = (!s_rawFrameUse || s_rawFrameBoth) && fullColorWanted && ult::furtherExpandedMemory && !ult::limitedMemory &&
+                                (!menus || s_ounceFullColor) && freeNow >= need + keep;
+                    if (g_canvas8) {
+                        this->m_linearFb = static_cast<u16*>(calloc(fbPixels, sizeof(u32)));
+                        if (this->m_linearFb) fbBytes = fbPixels * sizeof(u32);
+                        else                  g_canvas8 = false;
+                    }
+                #if VI_LOGGING
+                    char line[128];
+                    std::snprintf(line, sizeof(line), "[ultrahand] frame %ux%u: %s (memory free %llu KiB)\n", s_physW, s_physH,
+                                  g_canvas8 ? "RGBA8888" : s_rawFrameUse ? "RGBA4444 (the overlay writes it itself)" : "RGBA4444",
+                                  static_cast<unsigned long long>(freeNow / 1024));
+                    uhBackendLog(line);
+                #endif
+                }
+                if (!g_canvas8)
+                    this->m_linearFb  = static_cast<u16*>(calloc(1, fbBytes));
+                this->m_framebuffer.fb_size = static_cast<u32>(fbBytes);
+            #if TSL_HIDPI
+                // The whole-screen frame (s_wantScreenFrame): itself (2 or 4 bytes a pixel), the backend's
+                // copy of it (4) and its hashes (1/2), and s_screenKeepFree left
+                if (s_wantScreenFrame && this->m_linearFb) {
+                    const bool native = s_hidpi || ult::windowedLayerPixelPerfect;
+                    s_screenW = native ? 1920 : 1280;
+                    s_screenH = native ? 1080 : 720;
+                    const size_t bytes = screenFrameBytes(s_screenW, s_screenH);
+                    const u64 need     = bytes + static_cast<u64>(s_screenW) * s_screenH * 9u / 2u;
+                    const u64 freeNow  = ult::ounceFreeHeapBytes();
+                    const u64 keep     = g_canvas8 && s_canvas8KeepFree ? s_canvas8KeepFree : s_screenKeepFree;
+                    if (s_physW <= s_screenW && s_physH <= s_screenH && freeNow >= need + keep)
+                        s_screenFb = static_cast<u16*>(calloc(1, bytes));
+                #if VI_LOGGING
+                    char line[128];
+                    std::snprintf(line, sizeof(line), "[ultrahand] whole-screen frame %ux%u: %s (memory free %llu KiB)\n",
+                                  s_screenW, s_screenH, s_screenFb ? "on" : "no room", static_cast<unsigned long long>(freeNow / 1024));
+                    uhBackendLog(line);
+                #endif
+                    if (s_screenFb) uhBackendSetLayerPlace(0, 0, cfg::ScreenWidth, cfg::ScreenHeight);
+                }
+            #endif
+                ouncePlaceLayer();
+                if (R_SUCCEEDED(setInitialize())) {
+                    (void)this->initFonts();
+                    setExit();
+                } else {
+                    (void)this->initFonts();
+                }
+                this->m_initialized = true;
+                return;
+            #endif
                 
                 tsl::hlp::doWithSmSession([this, horizontalUnderscanPixels]{
 
@@ -8227,7 +10685,11 @@ namespace tsl {
                 // it on first use: most of its modes never draw glass.
                 ult::glass::s_onRelease = &glassReleaseDraw;
                 // Sizes the block the glass shares with the wallpaper (ult::glass::sharedAlloc)
-                ult::glass::s_drawBytes = sizeof(GlassDraw) + (this->m_fullColor ? sizeof(H8More) + 64 : 0);
+                ult::glass::s_drawBytes = sizeof(GlassDraw) + (this->m_fullColor ? sizeof(H8More) + 64 : 0)
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                                            + ounceGlassBytes() + 64
+                #endif
+                    ;
                 if (ult::useFrostedGlass && !ult::limitedMemory) {
                     ult::glass::reserve();
                     glassReserve(this->m_fullColor);
@@ -8243,10 +10705,34 @@ namespace tsl {
             [[gnu::noinline]] void exit() {
                 if (!this->m_initialized)
                     return;
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                uhBackendSetVisible(false);
+                // As the Switch 1 path below: no thread may outlive the overlay. nx-ovlloader
+                // unmaps this program once it returns, so a thread still running (the animated
+                // wallpaper's reader) crashes the process (2168-0008 on exit).
+                ult::glass::shutdown();
+                ult::anim::saveState(); // the next overlay continues the animated wallpaper from here
+                ult::anim::stop();      // stop the reader thread, close the .uaw and free the ring
+                FontManager::cleanup();
+                std::free(s_ounceSdFont);
+                s_ounceSdFont = nullptr;
+                uhBackendReclaimFrame();   // (the host thread reads it while a frame is held)
+                ounceFreeAdj8();           // (the live preview's adjusted wallpaper, if any)
+                ounceFreeGlass();
+                free(this->m_linearFb);
+                this->m_linearFb = nullptr;
+                free(s_screenFb);
+                s_screenFb = nullptr;
+                g_canvas8 = false;
+                this->m_currentFramebuffer = nullptr;
+                this->m_initialized = false;
+                return;
+            #endif
                 
             #if USING_LIVE_LOGGING_DIRECTIVE
                 const u64 tExit0 = ult::glassLog ? armGetSystemTick() : 0;
             #endif
+                s_drawHelpers.stop();
                 ult::glass::shutdown(); // stop the frosted glass capture thread
             #if USING_LIVE_LOGGING_DIRECTIVE
                 const u64 tExit1 = ult::glassLog ? armGetSystemTick() : 0;
@@ -8286,6 +10772,81 @@ namespace tsl {
             #endif
             }
             
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            static inline u8* s_ounceSdFont = nullptr;   // sdmc font, only when pl:u has no standard face
+
+        #if VI_LOGGING
+            [[gnu::format(printf, 1, 2)]] static void ounceFontLog(const char* fmt, ...) {
+                char line[192];
+                va_list ap;
+                va_start(ap, fmt);
+                std::vsnprintf(line, sizeof(line), fmt, ap);
+                va_end(ap);
+                uhBackendLog(line);
+            }
+        #else
+            #define ounceFontLog(...) ((void)0)   // (the VI2 log: VI_LOGGING=1 only)
+        #endif
+
+            // Inits a face from font bytes. Also accepts the data with the 8-byte BFTTF header
+            // still in front (Switch 1's pl skips it; Switch 2's record offset may not).
+            static bool ounceInitFontBytes(stbtt_fontinfo* out, const u8* data, u32 size, const char* name) {
+                for (const u32 skip : {0u, 8u}) {
+                    if (size <= skip + 12u) break;
+                    const u8* f = data + skip;
+                    const int off = stbtt_GetFontOffsetForIndex(f, 0);
+                    if (off >= 0 && stbtt_InitFont(out, f, off)) {
+                    #if VI_LOGGING
+                        // Vertical metrics: notifications centre their text with these (the
+                        // menu uses fixed baselines), so a face shaped unlike Switch 1's moves it.
+                        int asc = 0, desc = 0, gap = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+                        stbtt_GetFontVMetrics(out, &asc, &desc, &gap);
+                        stbtt_GetCodepointBox(out, 'A', &x0, &y0, &x1, &y1);
+                        const float upem = 1.0f / stbtt_ScaleForMappingEmToPixels(out, 1.0f);
+                        ounceFontLog("[ultrahand] font %s: ok (%u bytes%s) units/em %d, ascent %d, descent %d, gap %d, 'A' height %d\n",
+                                     name, size, skip ? ", BFTTF header skipped" : "",
+                                     static_cast<int>(upem + 0.5f), asc, desc, gap, y1);
+                    #endif
+                        return true;
+                    }
+                }
+                ounceFontLog("[ultrahand] font %s: not a TrueType/OpenType face (size %u, starts %02x %02x %02x %02x %02x %02x %02x %02x)\n",
+                             name, size, data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]);
+                return false;
+            }
+
+            static bool ounceLoadSharedFont(stbtt_fontinfo* out, PlSharedFontType type, const char* name) {
+                PlFontData d{};
+                const Result rc = plGetSharedFontByType(&d, type);
+                if (R_FAILED(rc) || !d.address || !d.size) {
+                    ounceFontLog("[ultrahand] font %s: pl:u rc=0x%08x size=%u\n", name, rc, d.size);
+                    return false;
+                }
+                return ounceInitFontBytes(out, static_cast<const u8*>(d.address), d.size, name);
+            }
+
+            // Last resort, only if pl:u has no standard face: a TTF/OTF placed on the SD card.
+            static bool ounceLoadSdFont(stbtt_fontinfo* out) {
+                static constexpr const char* kPath = "sdmc:/config/ultrahand/font.ttf";
+                FILE* f = std::fopen(kPath, "rb");
+                if (!f) {
+                    ounceFontLog("[ultrahand] font: no %s to fall back on\n", kPath);
+                    return false;
+                }
+                std::fseek(f, 0, SEEK_END);
+                const long size = std::ftell(f);
+                std::fseek(f, 0, SEEK_SET);
+                u8* buf = (size > 12 && size < 8 * 1024 * 1024) ? static_cast<u8*>(std::malloc(size)) : nullptr;
+                const bool ok = buf && std::fread(buf, 1, size, f) == static_cast<size_t>(size) &&
+                                ounceInitFontBytes(out, buf, static_cast<u32>(size), "sd fallback");
+                std::fclose(f);
+                if (!ok) { std::free(buf); return false; }
+                std::free(s_ounceSdFont);
+                s_ounceSdFont = buf;
+                return true;
+            }
+            
+        #endif
             /**
              * @brief Initializes Nintendo's shared fonts. Default and Extended
              *
@@ -8294,8 +10855,86 @@ namespace tsl {
             Result initFonts() {
                 PlFontData stdFontData, localFontData, extFontData;
                 
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // Switch 2 (libounce pl:u): each face is loaded on its own. The Switch 1 path below
+                // stops at the first face that fails (TSL_R_TRY) before FontManager is given any
+                // font, which left the overlay with no text at all. A face the firmware lacks now
+                // falls back to the standard one instead.
+                (void)stdFontData; (void)localFontData; (void)extFontData;
+                {
+                    if (!ounceLoadSharedFont(&this->m_stdFont, PlSharedFontType_Standard, "standard") &&
+                        !ounceLoadSdFont(&this->m_stdFont)) {
+                        uhBackendLog("[ultrahand] font: no usable font, nothing can be drawn\n");
+                        return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+                    }
+                    {   // the standard font's capitals at Switch 1's height (see tsl::kS1CapH)
+                        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+                        const float upem = 1.0f / stbtt_ScaleForMappingEmToPixels(&this->m_stdFont, 1.0f);
+                        tsl::ounceStdData  = this->m_stdFont.data;
+                        tsl::ounceStdScale = 1.0f;
+                        if (stbtt_GetCodepointBox(&this->m_stdFont, 'H', &x0, &y0, &x1, &y1) && y1 > 0 && upem > 0.0f)
+                            tsl::ounceStdScale = tsl::kS1CapH / (static_cast<float>(y1) / upem);
+                        ounceFontLog("[ultrahand] font standard: H %d of %d units/em, scaled x%.3f to Switch 1's capitals\n",
+                                     y1, static_cast<int>(upem + 0.5f), static_cast<double>(tsl::ounceStdScale));
+                    }
+                    if (!ounceLoadSharedFont(&this->m_extFont, PlSharedFontType_NintendoExt, "nintendo ext"))
+                        this->m_extFont = this->m_stdFont;
+                    else {
+                        tsl::ounceExtData = this->m_extFont.data;
+                    #if VI_LOGGING
+                        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;   // (the A button, against Switch 1's)
+                        const float upem = 1.0f / stbtt_ScaleForMappingEmToPixels(&this->m_extFont, 1.0f);
+                        if (stbtt_GetCodepointBox(&this->m_extFont, 0xE0E0, &x0, &y0, &x1, &y1)) {
+                            const s1ext::Box* a = s1ext::find(0xE0E0);
+                            ounceFontLog("[ultrahand] font nintendo ext: A button %d,%d-%d,%d of %d units/em (Switch 1: %d,%d-%d,%d of 1024): drawn as Switch 1's\n",
+                                         x0, y0, x1, y1, static_cast<int>(upem + 0.5f),
+                                         a ? a->x0 : 0, a ? a->y0 : 0, a ? a->x1 : 0, a ? a->y1 : 0);
+                        }
+                    #endif
+                    }
+                    const bool haveCN = ounceLoadSharedFont(&this->m_localFontCN, PlSharedFontType_ChineseSimplified, "chinese simplified");
+                    if (!haveCN) this->m_localFontCN = this->m_stdFont;
+                    const bool haveTW = ounceLoadSharedFont(&this->m_localFontTW, PlSharedFontType_ChineseTraditional, "chinese traditional");
+                    if (!haveTW) this->m_localFontTW = this->m_stdFont;
+                    const bool haveKO = ounceLoadSharedFont(&this->m_localFontKO, PlSharedFontType_KO, "korean");
+                    if (!haveKO) this->m_localFontKO = this->m_stdFont;
+
+                    this->m_localFont    = this->m_stdFont;
+                    this->m_hasLocalFont = false;
+                    u64 languageCode = 0;
+                    SetLanguage setLanguage;
+                    if (R_SUCCEEDED(setGetSystemLanguage(&languageCode)) &&
+                        R_SUCCEEDED(setMakeLanguage(languageCode, &setLanguage))) {
+                        switch (setLanguage) {
+                        case SetLanguage_ZHCN:
+                        case SetLanguage_ZHHANS:
+                            if (haveCN) { this->m_localFont = this->m_localFontCN; this->m_hasLocalFont = true; }
+                            break;
+                        case SetLanguage_ZHTW:
+                        case SetLanguage_ZHHANT:
+                            if (haveTW) { this->m_localFont = this->m_localFontTW; this->m_hasLocalFont = true; }
+                            break;
+                        case SetLanguage_KO:
+                            if (haveKO) { this->m_localFont = this->m_localFontKO; this->m_hasLocalFont = true; }
+                            break;
+                        default:
+                            break;
+                        }
+                    }
+
+                    FontManager::initializeFonts(&this->m_stdFont,
+                                                 &this->m_localFont,
+                                                 &this->m_localFontCN,
+                                                 &this->m_localFontTW,
+                                                 &this->m_localFontKO,
+                                                 &this->m_extFont,
+                                                 this->m_hasLocalFont);
+                    return 0;
+                }
+            #else
                 // Nintendo's default font
                 TSL_R_TRY(plGetSharedFontByType(&stdFontData, PlSharedFontType_Standard));
+            #endif
                 
                 u8 *fontBuffer = reinterpret_cast<u8*>(stdFontData.address);
                 stbtt_InitFont(&this->m_stdFont, fontBuffer, stbtt_GetFontOffsetForIndex(fontBuffer, 0));
@@ -8363,6 +11002,43 @@ namespace tsl {
             }
             
 
+        #if defined(ULTRAHAND_OUNCE_BACKEND) && VI_LOGGING
+            // Switch 2, logging builds only: how long Tesla
+            // itself takes to draw a frame (startFrame to the hand-over in endFrame), wall time and
+            // this thread's own run time, with the free memory; one line every 10 s of drawing.
+            struct OunceDrawStats { u64 start, runStart, wall, run, maxWall, t0; u32 n; };
+            static inline OunceDrawStats s_ounceDraw{};
+            static u64 ounceRunTicks() {
+                u64 v = 0;
+                if (R_FAILED(svcGetInfo(&v, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, TickCountInfo_Total)))
+                    return 0;
+                return v;
+            }
+            static void ounceDrawEnd() {
+                OunceDrawStats& d = s_ounceDraw;
+                if (!d.start) return;
+                const u64 now = armGetSystemTick();
+                const u64 wall = now - d.start;
+                const u64 runNow = ounceRunTicks();
+                d.wall += wall;
+                d.run  += (runNow && d.runStart) ? runNow - d.runStart : 0;
+                if (wall > d.maxWall) d.maxWall = wall;
+                ++d.n;
+                d.start = 0;
+                if (!d.t0) { d.t0 = now; return; }
+                if (armTicksToNs(now - d.t0) < 10'000'000'000ULL) return;
+                char line[200];
+                std::snprintf(line, sizeof(line),
+                              "[ultrahand] draw: %u frames, %.2f ms each (this thread ran %.2f), longest %.2f ms; "
+                              "%ux%u frame; memory free %llu KiB\n",
+                              d.n, armTicksToNs(d.wall / d.n) / 1e6, armTicksToNs(d.run / d.n) / 1e6,
+                              armTicksToNs(d.maxWall) / 1e6, s_physW, s_physH,
+                              static_cast<unsigned long long>(ult::ounceFreeHeapBytes() / 1024));
+                uhBackendLog(line);
+                d = OunceDrawStats{};
+                d.t0 = now;
+            }
+        #endif
         #if USING_LIVE_LOGGING_DIRECTIVE
             // Frame-time breakdown (full colour): where the 16.7 ms go.
             struct FrameTimes { u64 frameStart, runStart, glassPrep;
@@ -8402,6 +11078,9 @@ namespace tsl {
              * @warning Don't call this more than once before calling \ref endFrame
              */
             inline void startFrame() {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                uhBackendReclaimFrame();   // m_linearFb is drawn into: not read by the host any more
+            #endif
             #if IS_STATUS_MONITOR_DIRECTIVE
                 // Frame limiter: wait before the frame is drawn rather than before it's presented,
                 // so what's shown is one interval fresher.
@@ -8421,6 +11100,9 @@ namespace tsl {
                     // Just wait - touch thread will signal if needed
                     leventWait(&renderingStopEvent, cachedIntervalNs);
                 }
+            #endif
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                uhBackendFrameStarted();   // (the drawing starts here: see g_drawNs in vi2_backend.cpp)
             #endif
                 // Closing with the wallpaper colour sliders still in live preview: bake the values
                 // in once now, so the fade-out frames don't each re-apply them to the whole
@@ -8462,13 +11144,29 @@ namespace tsl {
                 #if TSL_FC_IMAGES
                     this->m_fcImgN = 0;
                 #endif
+                    this->m_niN = 0;
                     this->m_cgOn = false;
                     this->m_cgDirty = false;
                     this->m_cgBands = 0;
                     this->m_bgWall = false;
                     return;
                 }
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                this->m_currentFramebuffer = this->m_linearFb;
+                s_screenDone = false;
+                s_ounceGlassBy = 0;
+            #if IS_STATUS_MONITOR_DIRECTIVE
+                this->m_pgOn = false;
+                s_ounceReused = false;
+            #endif
+                updateFade();
+            #if VI_LOGGING
+                s_ounceDraw.start = armGetSystemTick();
+                s_ounceDraw.runStart = ounceRunTicks();
+            #endif
+            #else
                 this->m_currentFramebuffer = framebufferBegin(&this->m_framebuffer, nullptr);
+            #endif
             }
 
             inline void endFrame() {
@@ -8548,10 +11246,19 @@ namespace tsl {
                 #else
                     const u64 sig = hashUi ? this->uiSignature() : 0ull;
                 #endif
-                    const u64 bgKey = this->m_bgWall
+                    u64 bgKey = this->m_bgWall
                         ? (1ull | (u64)this->m_wOp8 << 8 | (u64)this->m_wBgA8 << 16 |
                            (u64)ult::wallpaperGeneration.load(std::memory_order_acquire) << 32)
                         : 0ull;
+                    // Wallpaper sliders in live preview: their values are applied as the frame is
+                    // composed (the buffer and its generation don't change), so they're part of the
+                    // key too. Without them, a still wallpaper's bands would be kept as they were.
+                    if (this->m_bgWall && ult::wallpaperAdjustLive.load(std::memory_order_acquire)) {
+                        u64 h = 0xCBF29CE484222325ull;
+                        for (u32 i = 0; i < ult::WA_COUNT; ++i)
+                            h = (h ^ static_cast<u8>(ult::wallpaperAdjust[i].load(std::memory_order_relaxed))) * 0x100000001B3ull;
+                        bgKey ^= h;
+                    }
                     const bool same = !glassNew0 && this->m_fcSigValid &&
                                       this->m_fcHave && sig == this->m_fcLastSig && bgKey == this->m_fcLastBgKey &&
                                       this->m_cgOn == this->m_fcLastGlass;
@@ -8622,6 +11329,7 @@ namespace tsl {
                     #if TSL_FC_IMAGES
                         if (out && this->m_fcImgN) this->composeFcImages(static_cast<u32*>(out), bands);
                     #endif
+                        if (out && this->m_niN) this->composeNotifIcons(static_cast<u32*>(out), bands);
                     #if USING_LIVE_LOGGING_DIRECTIVE
                         const u64 tComp = tick();
                         const u64 runC1 = ult::glassLog ? threadRunTicks() : 0;
@@ -8704,6 +11412,9 @@ namespace tsl {
                 #if USING_LIVE_LOGGING_DIRECTIVE
                     const u64 tDraw = ult::glassLog ? armGetSystemTick() : 0;
                     const u64 runDraw = ult::glassLog ? threadRunTicks() : 0;
+                #endif
+                #if defined(ULTRAHAND_OUNCE_BACKEND) && VI_LOGGING
+                    ounceDrawEnd();                          // (drawn: before the wait for the backend)
                 #endif
                     if (s_moveReady) applyLayerMove();       // see s_moveLayerX
                     this->flushThenWaitVSync();
@@ -9091,7 +11802,7 @@ namespace tsl {
                     const s32 rrH = this->getHeight() + 1;
                     const s32 fillW = static_cast<s32>(rrW * (activePercentage * 0.01f));
                     if (fillW > 0) {
-                        renderer->enableScissoring(rrX, rrY, fillW, rrH);
+                        renderer->enableScissoring(rrX, rrY - 2, fillW, rrH + 2);   // (cuts the width; 2: see RowShift)
                         renderer->drawRoundedRect(rrX, rrY, rrW, rrH, 7, aWithOpacity(progressColor));
                         renderer->disableScissoring();
                     }
@@ -9188,7 +11899,7 @@ namespace tsl {
                     const float clickBlend = std::max(0.0f, std::min(1.0f,
                         static_cast<float>(this->m_clickAnimationProgress) / static_cast<float>(tsl::style::ListItemHighlightLength)));
                     const Switch2Wheel w2 = blendSwitch2Wheels(makeSwitch2Wheel(), makeSwitch2WheelAlt(), clickBlend);
-                    renderer->drawBorderedRoundedRect(this->getX() + x - 8, this->getY() + y - 5, this->getWidth() + 16, this->getHeight() + 11, 5, 12, a(s_highlightColor), &w2);
+                    renderer->drawBorderedRoundedRect(this->getX() + x - 8+1, this->getY() + y - 5+1, this->getWidth() + 16-1, this->getHeight() + 11-2, 4, 12, a(s_highlightColor), &w2);
                 } else {
                     renderer->drawBorderedRoundedRect(this->getX() + x - 1, this->getY() + y - 5, this->getWidth() + 2, this->getHeight() + 11, 5, 5, a(s_highlightColor));
                 }
@@ -9370,7 +12081,7 @@ namespace tsl {
                         // Command in progress (interpreter running) cross-fades to the
                         // alternate wheel palette; the normal cursor uses the default.
                         const Switch2Wheel w2 = buildSwitch2Wheel(lastInterpreterState, S2_WHEEL_SLOT_HANDLE);
-                        renderer->drawBorderedRoundedRect(this->getX() + x - 8, this->getY() + y - 5, this->getWidth() + 16, this->getHeight() + 11, 5, 12, a(s_highlightColor), &w2);
+                        renderer->drawBorderedRoundedRect(this->getX() + x - 8+1, this->getY() + y - 5+1, this->getWidth() + 16-1, this->getHeight() + 11-2, 4, 12, a(s_highlightColor), &w2);
                     } else {
                         renderer->drawBorderedRoundedRect(this->getX() + x - 1, this->getY() + y - 5, this->getWidth() + 2, this->getHeight() + 11, 5, 5, a(s_highlightColor));
                     }
@@ -9899,8 +12610,9 @@ namespace tsl {
                     } else if (subScroll.trunc) {
                         if (!subScroll.active) { subScroll.active = true; subScroll.timeIn = ult::nowNs(); }
                         renderer->enableScissoring(subtitleX, subtitleY - 16, subScroll.maxW, 24);
+                        const gfx::Renderer::TextShift shift(subScroll.offset);
                         renderer->drawStringWithColoredSections(subScroll.scrollText, false, tsl::s_dividerSpecialChars,
-                            subtitleX - static_cast<s32>(subScroll.offset), subtitleY, 15, bannerVersionTextColor, textSeparatorColor);
+                            subtitleX, subtitleY, 15, bannerVersionTextColor, textSeparatorColor);
                         renderer->disableScissoring();
                         updateScroll(subScroll);
                     } else {
@@ -9925,8 +12637,9 @@ namespace tsl {
                     if (subScroll.trunc) {
                         if (!subScroll.active) { subScroll.active = true; subScroll.timeIn = ult::nowNs(); }
                         renderer->enableScissoring(subtitleX, subtitleY - 16, subScroll.maxW, 24);
+                        const gfx::Renderer::TextShift shift(subScroll.offset);
                         renderer->drawString(subScroll.scrollText, false,
-                            subtitleX - static_cast<s32>(subScroll.offset), subtitleY, 15, bannerVersionTextColor);
+                            subtitleX, subtitleY, 15, bannerVersionTextColor);
                         renderer->disableScissoring();
                         updateScroll(subScroll);
                     } else {
@@ -10212,7 +12925,10 @@ namespace tsl {
                     }
                     
                     renderer->enableScissoring(xPos, yPos - scissorYOffset, s.maxW, scissorHeight);
-                    renderer->drawString(s.scrollText, false, xPos - static_cast<s32>(s.offset), yPos, fontSize, clr);
+                    {
+                        const gfx::Renderer::TextShift shift(s.offset);
+                        renderer->drawString(s.scrollText, false, xPos, yPos, fontSize, clr);
+                    }
                     renderer->disableScissoring();
                     
                     updateScroll(s);
@@ -10320,7 +13036,7 @@ namespace tsl {
                     // UI reuse (see Renderer::s_keepUi): nothing the mode draws changed, the last frame drew
                     // it all on the glass path: only the glass this frame, the UI buffer keeps the rest
                     const bool notif = tsl::notificationShowing();
-                    const bool keepUi = gfx::Renderer::s_keepUi && gfx::Renderer::s_uiValid && renderer->fullColorUi() &&
+                    const bool keepUi = gfx::Renderer::s_keepUi && gfx::Renderer::s_uiValid && renderer->keepsUi() &&
                                         gfx::Renderer::s_opacity >= 1.0f && !notif;
                     gfx::Renderer::s_keepUi = false;           // (one frame per request)
                     gfx::Renderer::s_keepUiNow = keepUi;
@@ -10341,8 +13057,12 @@ namespace tsl {
                         }
                     }
                 #endif
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    gfx::Renderer::s_ounceReused = glassDrawn && keepUi;
+                    if (keepUi && !glassDrawn) renderer->clearScreen();
+                #endif
                     if (glassDrawn && keepUi) return;
-                    gfx::Renderer::s_uiValid = glassDrawn && renderer->fullColorUi() && gfx::Renderer::s_opacity >= 1.0f && !notif;
+                    gfx::Renderer::s_uiValid = glassDrawn && renderer->keepsUi() && gfx::Renderer::s_opacity >= 1.0f && !notif;
                     if (glassDrawn) {
                         // frosted glass (Status Monitor menus and Full mode, as the menus draw it; see drawGlassBackdrop)
                     } else if (!gfx::Renderer::glassExpected() &&
@@ -10357,7 +13077,7 @@ namespace tsl {
                 #if IS_STATUS_MONITOR_DIRECTIVE
                     // UI reuse in a monitoring mode (Mini, Micro, FPS Counter / Graph, Game Resolutions):
                     // as in Full mode, with the last panel's glass (s_uiValid is set below).
-                    const bool keepUi = gfx::Renderer::s_keepUi && gfx::Renderer::s_uiValid && renderer->fullColorUi() &&
+                    const bool keepUi = gfx::Renderer::s_keepUi && gfx::Renderer::s_uiValid && renderer->keepsUi() &&
                                         gfx::Renderer::s_opacity >= 1.0f && !tsl::notificationShowing();
                     gfx::Renderer::s_keepUi = false;           // (one frame per request)
                     const bool reused = keepUi && renderer->redrawLastPanel();
@@ -10376,6 +13096,9 @@ namespace tsl {
                         }
                     }
                 #endif
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    gfx::Renderer::s_ounceReused = reused;
+                #endif
                     if (reused) return;
                 #endif
                     renderer->fillScreen({ 0x0, 0x0, 0x0, 0x0});
@@ -10393,16 +13116,18 @@ namespace tsl {
                     // section's title (baseline 101, letters from ~89): letters ~23 px tall, centred at
                     // y 44.5 -> baseline 56; the version on the same line (digits ~11 px tall -> 50),
                     // left-aligned where "<version> | SaltyNX x.y.z" ends at the right margin, so it
-                    // starts at the same place with or without SaltyNX; no footer, so no bottom line
+                    // starts at the same place with SaltyNX, with a shorter name (Switch 2's L-Salt) or
+                    // with neither (only a longer text starts further left); no footer, so no bottom line
                     static constexpr s32 kTitleBase = 56, kVersionBase = 50, kRight = 448 - 20;
                     renderer->drawString(renderTitle, false, 20, kTitleBase, 32, defaultOverlayColor);
                     static std::string s_verFor;
                     static s32 s_verX = 0;
                     if (s_verFor != renderSubtitle) {
                         s_verFor = renderSubtitle;
-                        const std::string ref = renderSubtitle.find(ult::DIVIDER_SYMBOL) != std::string::npos
-                                                ? renderSubtitle : renderSubtitle + " " + ult::DIVIDER_SYMBOL + " SaltyNX 0.0.0";
-                        s_verX = kRight - renderer->getTextDimensions(ref, false, 15).first - 2;   // (2 px nearer the title)
+                        const size_t divider = renderSubtitle.find(" " + ult::DIVIDER_SYMBOL);
+                        const std::string ref = renderSubtitle.substr(0, divider) + " " + ult::DIVIDER_SYMBOL + " SaltyNX 0.0.0";
+                        s_verX = kRight - std::max(renderer->getTextDimensions(ref, false, 15).first,
+                                                   renderer->getTextDimensions(renderSubtitle, false, 15).first) - 2;   // (2 px nearer the title)
                     }
                     renderer->drawStringWithColoredSections(renderSubtitle, false, tsl::s_dividerSpecialChars,
                                                             s_verX, kVersionBase, 15, bannerVersionTextColor, separatorColor);
@@ -10451,7 +13176,7 @@ namespace tsl {
                     drawEdgeSeparator(renderer);
             #if IS_STATUS_MONITOR_DIRECTIVE
                 else   // a monitoring mode: its UI can be reused next frame if it was drawn over panel glass
-                    gfx::Renderer::s_uiValid = renderer->panelOn() && renderer->fullColorUi() &&
+                    gfx::Renderer::s_uiValid = renderer->panelOn() && renderer->keepsUi() &&
                                                gfx::Renderer::s_opacity >= 1.0f && !tsl::notificationShowing();
             #endif
             }
@@ -10885,15 +13610,24 @@ namespace tsl {
                 // Worst case (smallest endGap = 3) → 19 px; use 20 to be safe.
                 static constexpr s32 kTableBGOverhang   = 20;
 
-                for (Element* entry : m_items) {
-                    if (entry->isTable()) {
-                        if (entry->getBottomBound() + kTableBGOverhang  > kTableScissorTop &&
-                            entry->getTopBound()                         < kTableScissorBottom) {
-                            entry->frame(renderer);
-                        }
-                    } else {
-                        if (entry->getBottomBound() > topBound && entry->getTopBound() < bottomBound) {
-                            entry->frame(renderer);
+                {
+                #if TSL_HIDPI
+                    const gfx::Renderer::RowShift shift(m_rowShift);
+                    // (the items are up to 4/3 of a logical pixel higher than they say)
+                    const s32 below = m_rowShift ? 2 : 0;
+                #else
+                    static constexpr s32 below = 0;
+                #endif
+                    for (Element* entry : m_items) {
+                        if (entry->isTable()) {
+                            if (entry->getBottomBound() + kTableBGOverhang  > kTableScissorTop &&
+                                entry->getTopBound()                         < kTableScissorBottom + below) {
+                                entry->frame(renderer);
+                            }
+                        } else {
+                            if (entry->getBottomBound() > topBound && entry->getTopBound() < bottomBound + below) {
+                                entry->frame(renderer);
+                            }
                         }
                     }
                 }
@@ -11002,6 +13736,12 @@ namespace tsl {
             
             virtual void layout(u16 parentX, u16 parentY, u16 parentWidth, u16 parentHeight) override {
                 s32 y = getY() - m_offset;
+            #if TSL_HIDPI
+                // To the nearest pixel of the frame: the part that is no even logical row is left to
+                // the drawing (Renderer::RowShift)
+                if (gfx::Renderer::hidpi())
+                    y = getY() - gfx::Renderer::evenRows(static_cast<s32>(std::lround(m_offset * 1.5f)), m_rowShift);
+            #endif
                 
                 // Position all items first (don't calculate m_listHeight here)
                 for (Element* entry : m_items) {
@@ -11525,6 +14265,10 @@ namespace tsl {
 
             std::vector<Element*> m_items;
             u16 m_focusedIndex = 0;
+            // ZL / ZR page skips made in a row: where each started and where it ended, so a skip the
+            // other way straight after returns to the exact item and offset it came from.
+            struct SkipMark { u16 fromIndex, toIndex; float fromOffset, toOffset; s8 dir; };
+            std::vector<SkipMark> m_skipMarks;
             // Navigation (Switch 2 behaviour)
             static constexpr float kS2FocusTop    = 0.28f;   // focus points, fractions of the list height
             static constexpr float kS2FocusBottom = 0.70f;
@@ -11542,6 +14286,9 @@ namespace tsl {
             u64   m_s2EaseStartNs = 0;
             
             float m_offset = 0, m_nextOffset = 0;
+        #if TSL_HIDPI
+            s32 m_rowShift = 0;           // see layout()
+        #endif
             s32 m_listHeight = 0;
             
             bool m_clearList = false;
@@ -11884,6 +14631,17 @@ namespace tsl {
                 
                 scrollbarOffset = std::min(static_cast<u32>((m_offset / maxScrollableHeight) * (viewHeight - scrollbarHeight)), 
                                          static_cast<u32>(viewHeight - scrollbarHeight));
+            
+            #if TSL_HIDPI
+                // To the nearest pixel of the frame, as the items
+                s32 barShift = 0;
+                if (gfx::Renderer::hidpi()) {
+                    const float room = viewHeight - static_cast<float>(scrollbarHeight);
+                    const float at = std::clamp(m_offset / static_cast<float>(maxScrollableHeight), 0.0f, 1.0f) * room;
+                    scrollbarOffset = static_cast<u32>(gfx::Renderer::evenRows(static_cast<s32>(std::lround(at * 1.5f)), barShift));
+                }
+                const gfx::Renderer::RowShift shift(-barShift);   // (that much lower)
+            #endif
             
                 const u32 scrollbarX = getRightBound() + SCROLLBAR_X_OFFSET;
                 const u32 scrollbarY = getY() + scrollbarOffset + SCROLLBAR_Y_OFFSET;
@@ -12822,10 +15580,50 @@ namespace tsl {
             Element* handleJumpToTop   (Element* oldFocus) { return handleJumpToEdge(oldFocus, false); }
             
 
-            // Unified page-skip: skipDown=true → skip down, false → skip up
+            // Unified page-skip: skipDown=true → skip down, false → skip up.
+            // A skip moves the view a page (the list's height) and puts the focus on the item nearest
+            // the middle of that page, centred (at the top or bottom: the edge, as before). A skip
+            // back the other way straight after returns to the exact item and offset it left
+            // (m_skipMarks), also from the clamped last page.
             Element* handleSkip(Element* oldFocus, bool skipDown) {
                 if (m_items.empty()) return oldFocus;
 
+                // Back the way the last skip came, nothing moved since: undo it exactly
+                const s8 dir = skipDown ? 1 : -1;
+                if (!m_skipMarks.empty()) {
+                    const SkipMark& m = m_skipMarks.back();
+                    const bool untouched = m.toIndex == m_focusedIndex && std::abs(m.toOffset - m_nextOffset) < 0.5f;
+                    if (!untouched) {
+                        m_skipMarks.clear();
+                    } else if (m.dir == -dir && m.fromIndex < m_items.size()) {
+                        const SkipMark back = m;
+                        m_skipMarks.pop_back();
+                        invalidate();
+                        resetNavigationState();
+                        if (Element* f = m_items[back.fromIndex]->requestFocus(oldFocus, FocusDirection::None)) {
+                            m_focusedIndex = back.fromIndex;
+                            const float maxOff = (m_listHeight > getHeight()) ? static_cast<float>(m_listHeight - getHeight()) : 0.0f;
+                            m_nextOffset = std::max(0.0f, std::min(back.fromOffset, maxOff));
+                            m_freeScroll = false;
+                            m_flingVel = 0.0f;
+                            isTableScrolling.store(false, std::memory_order_release);
+                            if (f != oldFocus) triggerNavigationFeedback();
+                            return f;
+                        }
+                        m_skipMarks.clear();
+                    }
+                }
+                const u16   fromIndex  = m_focusedIndex;
+                const float fromOffset = m_nextOffset;
+                Element* const result = handleSkipPage(oldFocus, skipDown);
+                if (m_focusedIndex != fromIndex || std::abs(m_nextOffset - fromOffset) >= 0.5f) {
+                    if (m_skipMarks.size() >= 64) m_skipMarks.erase(m_skipMarks.begin());
+                    m_skipMarks.push_back(SkipMark{ fromIndex, m_focusedIndex, fromOffset, m_nextOffset, dir });
+                }
+                return result;
+            }
+
+            Element* handleSkipPage(Element* oldFocus, bool skipDown) {
                 invalidate();
                 resetNavigationState();
 
@@ -12869,7 +15667,9 @@ namespace tsl {
                     ? (targetViewportTop - base)
                     : (base - targetViewportTop);
                 const bool traveledFullViewport = (actualTravelDistance >= viewHeight - tolerance);
-                const float targetViewportCenter = targetViewportTop + (viewHeight * 0.5f + m_viewCenterOffset);
+                // The new focus: the item nearest the middle of the page a page on (centred below)
+                const float focusLine = viewHeight * 0.5f + m_viewCenterOffset;
+                const float targetViewportCenter = targetViewportTop + focusLine;
 
                 // Find the focusable item closest to the target viewport center
                 float itemTop = 0.0f;
@@ -12897,7 +15697,17 @@ namespace tsl {
                         nearEdge = false;
                     }
                     isTableScrolling.store(false, std::memory_order_release);
-                    updateScrollOffset();
+                    if (!nearEdge && Element::getInputMode() == InputMode::Controller) {
+                        // The new focus centred (a page on, give or take half an item), not left at
+                        // the edge of updateScrollOffset's focus band. Near the top or bottom the
+                        // offset is clamped and the focus sits where the page puts it.
+                        const float c = calculateItemPosition(targetIndex) + m_items[targetIndex]->getHeight() * 0.5f;
+                        m_nextOffset = std::max(0.0f, std::min(c - (viewHeight * 0.5f + m_viewCenterOffset + 0.5f), maxOffset));
+                        m_freeScroll = false;
+                        m_flingVel = 0.0f;
+                    } else {
+                        updateScrollOffset();
+                    }
 
                     Element* newFocus = m_items[targetIndex]->requestFocus(oldFocus, FocusDirection::None);
                     if (newFocus && newFocus != oldFocus && !nearEdge && traveledFullViewport) {
@@ -13704,11 +16514,12 @@ namespace tsl {
                             : getX() + m_maxWidth + 53 + (switch2ExtendsRight() ? s2Ext : 0);
                         renderer->enableScissoring(scissorX, 97, scissorRight - scissorX, tsl::cfg::FramebufferHeight - 170);
                     }
+                    const gfx::Renderer::TextShift shift(m_scrollOffset);
                 #if IS_LAUNCHER_DIRECTIVE
-                    renderer->drawStringWithColoredSections(m_scrollText, false, specialSymbols, getX() + 19 - static_cast<s32>(m_scrollOffset), baselineY, 23,
+                    renderer->drawStringWithColoredSections(m_scrollText, false, specialSymbols, getX() + 19, baselineY, 23,
                         m_flags.m_hasCustomTextColor ? m_customTextColor : (!ult::useSelectionText ? (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor) : (useClickTextColor ? clickTextColor : selectedTextColor)), starColor);
                 #else
-                    renderer->drawStringWithColoredSections(m_scrollText, false, specialSymbols, getX() + 19 - static_cast<s32>(m_scrollOffset), baselineY, 23,
+                    renderer->drawStringWithColoredSections(m_scrollText, false, specialSymbols, getX() + 19, baselineY, 23,
                         m_flags.m_hasCustomTextColor ? m_customTextColor : (!ult::useSelectionText ? (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor) : (useClickTextColor ? clickTextColor : selectedTextColor)), symbolColor());
                 #endif
                     renderer->disableScissoring();
@@ -14603,9 +17414,10 @@ namespace tsl {
                     handleScrolling();
             
                     renderer->enableScissoring(textX, ult::activeHeaderHeight-9, m_maxWidth, cfg::FramebufferHeight - 73 - (ult::activeHeaderHeight-9));
+                    const gfx::Renderer::TextShift shift(m_scrollOffset);
                     renderer->drawStringWithColoredSections(
                         m_scrollText, false, s_dividerSpecialChars,
-                        textX - static_cast<s32>(m_scrollOffset),
+                        textX,
                         textY,
                         fontHeight,
                         headerTextColor,
@@ -15239,7 +18051,7 @@ namespace tsl {
                     } else {
                         renderer->drawCircle(xPos + x + handlePos, yPos + y, 16, true, a(s_highlightColor));
                     }
-                    renderer->drawCircle(xPos + x + handlePos, yPos + y, 12, true, a(isEffectivelyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
+                    renderer->drawCircle(xPos + x + handlePos, yPos + y, ult::useSwitch2Style ? 13 : 12, true, a(isEffectivelyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
                 }
             
                 // Draw icon (always if provided), then label + value (V2 style)
@@ -15347,7 +18159,7 @@ namespace tsl {
                         } else {
                             w2 = buildSwitch2Wheel(!isUnlocked, S2_WHEEL_SLOT_BORDER);
                         }
-                        renderer->drawBorderedRoundedRect(this->getX() + x + 11, this->getY() + y - 5, this->getWidth() + 1, this->getHeight() + 11, 5, 12, a(s_highlightColor), &w2);
+                        renderer->drawBorderedRoundedRect(this->getX() + x + 11+1, this->getY() + y - 5+1, this->getWidth() + 1-1, this->getHeight() + 11-2, 4, 12, a(s_highlightColor), &w2);
                     } else {
                         renderer->drawBorderedRoundedRect(this->getX() + x + 18, this->getY() + y - 5, this->getWidth() - 13, this->getHeight() + 11, 5, 5, a(s_highlightColor));
                     }
@@ -15881,7 +18693,7 @@ namespace tsl {
                     } else {
                         renderer->drawCircle(xPos + x + handlePos, yPos + y, 16, true, a(s_highlightColor));
                     }
-                    renderer->drawCircle(xPos + x + handlePos, yPos + y, 12, true, a(isEffectivelyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
+                    renderer->drawCircle(xPos + x + handlePos, yPos + y, ult::useSwitch2Style ? 13 : 12, true, a(isEffectivelyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
                 }
             
                 if (m_useV2Style) {
@@ -16422,7 +19234,7 @@ namespace tsl {
                     } else {
                         renderer->drawCircle(xPos + x + handlePos, yPos + y, 16, true, a(highlightColor));
                     }
-                    renderer->drawCircle(xPos + x + handlePos, yPos + y, 12, true, a(focusedVisuallyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
+                    renderer->drawCircle(xPos + x + handlePos, yPos + y, ult::useSwitch2Style ? 13 : 12, true, a(focusedVisuallyUnlocked ? trackBarSliderMalleableColor : trackBarSliderColor));
                 }
                  
                 if (!this->m_icon.empty())
@@ -16457,7 +19269,8 @@ namespace tsl {
             }
             
             virtual void layout(u16 parentX, u16 parentY, u16 parentWidth, u16 parentHeight) override {
-                this->setBoundaries(this->getX() - 16 , this->getY(), this->getWidth()+20+4, tsl::style::TrackBarDefaultHeight );
+                this->setBoundaries(this->getX() - 16 , this->getY(), this->getWidth()+20+4,
+                                    tsl::style::TrackBarDefaultHeight - (this->m_showLabel ? 0 : 2 * kNoLabelTrim));
             }
             
             virtual void drawFocusBackground(gfx::Renderer *renderer) {
@@ -16559,7 +19372,7 @@ namespace tsl {
                         } else {
                             w2 = buildSwitch2Wheel(!isUnlocked_v2, S2_WHEEL_SLOT_BORDER);
                         }
-                        renderer->drawBorderedRoundedRect(this->getX() + x + 11, this->getY() + y - 5, this->getWidth() + 1, this->getHeight() + 11, 5, 12, a(highlightColor), &w2);
+                        renderer->drawBorderedRoundedRect(this->getX() + x + 11+1, this->getY() + y - 5+1, this->getWidth() + 1-1, this->getHeight() + 11-2, 4, 12, a(highlightColor), &w2);
                     } else {
                         renderer->drawBorderedRoundedRect(this->getX() + x + 18, this->getY() + y - 5, this->getWidth() - 13, this->getHeight() + 11, 5, 5, a(highlightColor));
                     }
@@ -16703,13 +19516,16 @@ namespace tsl {
             static constexpr s32 kIconRoom = 37;
             s32 barX() { return this->getX() + 59 + (this->m_icon.empty() ? 0 : kIconRoom); }
             s32 barWidth() { return this->getWidth() - 95 - (this->m_icon.empty() ? 0 : kIconRoom); }
-            s32 barCenterY() { return this->getY() + 53 - (this->m_showLabel ? 0 : 11); }
+            // Without the label the row is also kNoLabelTrim px shorter at the top and the bottom
+            // (bar and icon move up with it, so they stay in its middle)
+            static constexpr s32 kNoLabelTrim = 4;
+            s32 barCenterY() { return this->getY() + 53 - (this->m_showLabel ? 0 : 11 + kNoLabelTrim); }
 
             // The icon where tsl::elm::TrackBar draws it (left, 30 px, in the label's colour). The
             // volume icon at the lowest value: muted (its left half and a cross), as in sys-tune.
             void drawIcon(gfx::Renderer* renderer) {
                 const Color color = (!this->m_focused || !ult::useSelectionText) ? defaultTextColor : selectedTextColor;
-                const s32 iconX = this->getX() + 42, iconBase = this->getY() + 54;
+                const s32 iconX = this->getX() + 42, iconBase = this->getY() + 54 - (this->m_showLabel ? 0 : kNoLabelTrim);
                 static constexpr const char* kVolumeIcon = "\uE13C";
                 if (this->m_value > this->m_minValue || this->m_icon != kVolumeIcon) {
                     renderer->drawString(this->m_icon, false, iconX, iconBase, 30, color);
@@ -16986,6 +19802,11 @@ namespace tsl {
             bool hasIcon             = false;
             bool iconPending         = false;
             bool silent              = false;   // no notification sound
+            bool update              = false;   // "update": its file is read again while shown
+            bool scroll              = false;   // "scroll": a line too wide scrolls, not wraps
+            u32  liveId              = 0;       // a direct live one (showLive): its id
+            u32  liveTimeoutMs       = 0;       // "live_timeout": live, unchanged this long: left behind
+            u64  lastChangeNs        = 0;       // when its text last changed (live)
             Alignment alignment      = Alignment::Center;
             SplitType splitType      = SplitType::Auto;
         };
@@ -17030,7 +19851,11 @@ namespace tsl {
                   std::string_view alignment = {},
                   std::string_view splitType = {},
                   std::string_view timestamp = {},
-                  bool silent = false) {
+                  bool silent = false,
+                  bool update = false,
+                  bool scroll = false,
+                  u32 liveId = 0,
+                  u32 liveTimeoutMs = 0) {
 
             if (msg.empty()) return;
             if (isStale()) return;
@@ -17059,6 +19884,12 @@ namespace tsl {
             data.priority     = static_cast<u8>(immediately ? 0u : priority);
             data.showTime     = showTime;
             data.silent       = silent;
+            // Live: a file's (re-read while shown) or a direct one's (showLive); without
+            // either nothing would ever end it, so "update" alone is ignored
+            data.update       = (update && !fileName.empty()) || liveId != 0;
+            data.liveId       = liveId;
+            data.liveTimeoutMs = data.update ? liveTimeoutMs : 0;
+            data.scroll       = scroll;
             data.alignment    = parseAlignment(alignment, !title.empty());
             // "char" / "word" explicit; anything else (including unset) = auto
             data.splitType    = splitType.empty()     ? SplitType::Auto
@@ -17066,6 +19897,7 @@ namespace tsl {
                               : (splitType[0] == 'w') ? SplitType::Word
                                                       : SplitType::Auto;
             data.arrivalNs    = ult::nowNs();
+            data.lastChangeNs = data.arrivalNs;
             if (!timestamp.empty()) {
                 const size_t n = std::min(timestamp.size(), sizeof(data.timestamp) - 1);
                 std::memcpy(data.timestamp, timestamp.data(), n);
@@ -17135,6 +19967,37 @@ namespace tsl {
 
         [[nodiscard]] bool hasActiveFile(std::string_view fname) const;
 
+        // ── Direct live notifications ──────────────────────────────────────────────
+        // A live notification shown by this overlay itself, changed in place by its id:
+        // no fade, no sound, the same spot, and no time-out while live (the user can still
+        // dismiss it). finishLive shows its last text, after which its time (finalDurationMs)
+        // starts, with the sound unless sound is false. These live in this overlay only and
+        // end with it; for one that carries on across overlays, or from a sysmodule or app,
+        // use a .notify file with "update" (ult::LiveNotification, NOTIFICATIONS.md).
+        //   const u32 id = tsl::notification->showLive("Downloading · 0%", "MyOverlay");
+        //   tsl::notification->updateLive(id, "Downloading · 42%");
+        //   tsl::notification->finishLive(id, "Download complete");
+        // Each returns false once the notification is gone (dismissed, or not shown).
+        // An empty title keeps the one it has. Thread-safe.
+        u32  showLive(const std::string& text, const std::string& title = {}, size_t fontSize = 26,
+                      u32 finalDurationMs = 4000, bool silent = true, bool scroll = true);
+        bool updateLive(u32 id, const std::string& text, const std::string& title = {});
+        bool finishLive(u32 id, const std::string& text, const std::string& title = {}, bool sound = true);
+        bool dismissLive(u32 id);
+        [[nodiscard]] bool isLiveShown(u32 id) const;
+
+        // Notifications written with "update": true (a progress report, say) are live: shown
+        // again with the new text when their file changes, in place (no fade, no sound, the
+        // same spot), and they don't time out while live (the user can still dismiss one).
+        // Rewritten with "update" false or left out, the last text is shown and its time
+        // ("duration") starts; with its sound, unless "silent". Their file gone (its writer
+        // is done with it), they fade out. updatableFiles: the file names of the live ones
+        // shown now (up to max); applyUpdate: a new text and title for one (live: still live;
+        // sound: the final one's sound), or nullptr when its file is gone.
+        int updatableFiles(std::string* out, int max) const;
+        void applyUpdate(const std::string& fname, const std::string* text, const std::string* title,
+                         bool live = true, bool sound = false);
+
         void draw(gfx::Renderer* renderer, bool promptOnly = false);
         void update();
         [[nodiscard]] bool isActive() const;
@@ -17164,7 +20027,19 @@ namespace tsl {
             u64                   slideStartNs = 0;
             u8                    flags        = 0;
             mutable s16           height       = 0;     // getEffectiveHeight(), 0 until measured
+            mutable Lines         lines;                // drawSlot's wrapped text, while linesOk
+            mutable bool          linesOk      = false;
             std::unique_ptr<u8[]> iconBuf;
+            // The icon at 8 bits as well, at the box's size: Switch 1 while the layer is full
+            // colour (Renderer::addNotifIcon), Switch 2 always (uhBackendFrameImage)
+            std::unique_ptr<u8[]> icon8888;
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // Switch 2: from a file larger than the box, the file as it is (iconHi, iconHiSide
+            // square), drawn at the screen's resolution. key: a new one for each icon loaded.
+            std::unique_ptr<u8[]> iconHi;
+            u16                   iconHiSide   = 0;
+            u32                   iconKey      = 0;
+        #endif
         };
 
         Slot               slots_[MAX_VISIBLE];
@@ -17194,6 +20069,14 @@ namespace tsl {
             }
             return hasTitle ? Alignment::Left : Alignment::Center;
         }
+
+        // A live one's new text (live: still live; else its final text, its time starting
+        // now, with the sound when sound). Caller holds state_mutex_.
+        void applyLiveText_NoLock(Slot& slot, const std::string& text, const std::string* title,
+                                  bool live, bool sound, u64 now);
+        // showLive's ones: what to do with one by id, shown or waiting
+        enum class LiveOp { Update, Finish, Dismiss };
+        bool liveOp(u32 id, LiveOp op, const std::string* text, const std::string* title, bool sound);
 
         void evictSlot_NoLock(int i) {
             if (!slots_[i].data.fileName.empty())
@@ -17297,6 +20180,9 @@ namespace tsl {
         // Scroll memory: tells pages of the same type apart (e.g. by mode or section). Declared even
         // with USING_PAGE_SCROLL_MEMORY 0, so overrides build either way.
         virtual size_t pageKey() const { return 0; }
+        // false: the header logo is not a button on this page (taps on it give no highlight,
+        // haptics, sound or simulated input).
+        virtual bool logoActive() const { return true; }
         Gui() {
             #if !IS_LAUNCHER_DIRECTIVE
             {
@@ -17553,6 +20439,9 @@ namespace tsl {
             
             this->onShow();
 
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            uhBackendKeepOutOfCaptures(ult::useFrostedGlass && !ult::limitedMemory);   // (from the next hide on, if it changed since)
+        #endif
             ult::glass::newSession(); // drop stale glass frames; fade in from tint
             // Glass will be drawn this showing (same test as the open-hold): start the
             // worker capturing right now instead of on the next render frame.
@@ -17571,6 +20460,10 @@ namespace tsl {
             selectUnfocusSince_ns = 0;
             selectFocusSettled = false;
             ult::isHidden.store(false);
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            uhBackendSetVisible(true);
+            uhBackendSetPromptVisible(false);   // (a notification is in the overlay's frames from here)
+        #endif
             
             if (ult::useButtonHaptics || ult::useTouchHaptics) {
                 // Skip the click if exit feedback (double click) is about to fire on the
@@ -17603,6 +20496,11 @@ namespace tsl {
                 // Immediately hide overlay
                 ult::glass::s_wantCapture.store(false, std::memory_order_release);
                 ult::isHidden.store(true);
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                // A notification stays on screen through it (both off for a moment: a blink)
+                uhBackendSetPromptVisible(notification && notification->isActive());
+                uhBackendSetVisible(false);
+            #endif
                 this->m_shouldHide = true;
                 return;
             }
@@ -17949,6 +20847,9 @@ namespace tsl {
                     !ult::glass::unavailable()) {
                     ult::glass::ensureRunning();
                     ult::glass::markUsed(nowNs);
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    uhBackendKeepOutOfCaptures(true);   // (first: its pictures wait for the overlay to be out of them)
+                #endif
                     ult::glass::setWantCapture(true);
                     if (ult::glass::s_needExclude.load(std::memory_order_acquire)) {
                         if (screenshotStacksAdded.exchange(false, std::memory_order_acq_rel))
@@ -18081,6 +20982,9 @@ namespace tsl {
                                      ult::glass::s_running.load(std::memory_order_acquire) &&
                                      (ult::glass::inUse(loopNowNs) || (loopStalled && s_prevGlassOn));
                 s_prevGlassOn = glassOn;
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                uhBackendKeepOutOfCaptures((ult::useFrostedGlass || gfx::Renderer::s_glassPrewarm) && !ult::limitedMemory);   // (on: moves at once; off: once hidden)
+            #endif
                 ult::glass::setWantCapture(glassOn && !ult::isHidden.load(std::memory_order_acquire));
                 if (gfx::Renderer::s_moveLayerX >= 0 && (!glassOn || !ult::glass::hasFrame() ||
                                                          loopNowNs - gfx::Renderer::s_moveNs > 250'000'000ULL))
@@ -18124,6 +21028,26 @@ namespace tsl {
                 // it waits up to 1 s. Applies to every way of opening, but only right after opening:
                 // turning glass on later never blanks the overlay.
                 bool holdForGlass = false;
+            #ifdef __SWITCH2__
+                // Switch 2: as below, with one picture to wait for (~35 ms). Without it by then the
+                // plain background shows, and the glass comes in once it is there.
+                if (ult::useFrostedGlass && !ult::limitedMemory && ult::correctFrameSize && !gfx::Renderer::s_glassPanelOnly &&
+                    ult::glass::s_drewLastSession.load(std::memory_order_acquire) &&
+                #if IS_STATUS_MONITOR_DIRECTIVE
+                    FullMode && !deactivateOriginalFooter &&   // a menu, not a monitoring mode
+                #endif
+                    !ult::glassFallback.load(std::memory_order_acquire) &&
+                    !ult::glass::s_failed.load(std::memory_order_acquire) &&
+                    !ult::isHidden.load(std::memory_order_acquire)) {
+                    static bool s_wasHeld = false;
+                    ult::glass::ensureRunning();
+                    const u64 nowNs = ult::nowNs();
+                    holdForGlass = ult::glass::holdForStill(nowNs);
+                    if (holdForGlass) ult::glass::markUsed(nowNs);
+                    else if (s_wasHeld) gfx::Renderer::s_glassAfterHold = ult::glass::hasFrame();   // (at full strength at once)
+                    s_wasHeld = holdForGlass;
+                }
+            #else
                 {
                     static u32 glassHoldSession = ~0u;
                     static u64 glassHoldStartNs = 0;
@@ -18149,6 +21073,7 @@ namespace tsl {
                         if (holdForGlass) ult::glass::markUsed(nowNs);
                     }
                 }
+            #endif
 
                 // Tells the glass worker the layer is fully transparent right now (its
                 // first capture may then skip the screenshot-stack exclusion). Not while
@@ -18210,8 +21135,34 @@ namespace tsl {
                         leventSignal(&renderingStopEvent);
                     }
                     #endif
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    // On the whole screen, for an overlay whose window is inside such a frame
+                    if (promptOnly) renderer.composeScreenFrame(false);
+                    const gfx::Renderer::ScreenFrameScope onScreen(renderer);
+                #endif
+                #if TSL_HIDPI
+                    // A windowed 1080p frame (ult::windowedLayerPixelPerfect: Status Monitor's Mini,
+                    // UltraGB's windowed mode) is shown one framebuffer pixel per screen pixel, where
+                    // every other frame is shown at 1.5x. Notifications are laid out in 720p units,
+                    // so there they are drawn through the HiDPI scaling (Renderer::s_hidpi: logical
+                    // units at 1.5x) on a frame of 2/3 the size: the size they have everywhere else.
+                    const bool notifScaled = ult::windowedLayerPixelPerfect && !gfx::Renderer::s_hidpi;
+                    const u16 notifFbW = cfg::FramebufferWidth, notifFbH = cfg::FramebufferHeight;
+                    if (notifScaled) {
+                        cfg::FramebufferWidth  = static_cast<u16>(notifFbW * 2u / 3u);
+                        cfg::FramebufferHeight = static_cast<u16>(notifFbH * 2u / 3u);
+                        gfx::Renderer::s_hidpi = true;
+                    }
+                #endif
                     notification->update();
                     notification->draw(&renderer, promptOnly);
+                #if TSL_HIDPI
+                    if (notifScaled) {
+                        gfx::Renderer::s_hidpi = false;
+                        cfg::FramebufferWidth  = notifFbW;
+                        cfg::FramebufferHeight = notifFbH;
+                    }
+                #endif
 
                     // Only set flag if it's not already set
                     notificationCacheNeedsClearing.exchange(true, std::memory_order_acq_rel);
@@ -18229,6 +21180,12 @@ namespace tsl {
                 }
             }
         
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // Hidden, a notification on screen: on Switch 1 the layer is always up, here the host
+            // thread shows frames only when told (the overlay open, or this).
+            if (promptOnly)
+                uhBackendSetPromptVisible(notification && notification->isActive());
+        #endif
             renderer.endFrame();
         }
         
@@ -18772,7 +21729,8 @@ namespace tsl {
                                          (touchPos.x >= nextPageLeftEdge && touchPos.x < nextPageRightEdge && touchPos.y > footerY) &&
                                          (initialTouchPos.x >= nextPageLeftEdge && initialTouchPos.x < nextPageRightEdge && initialTouchPos.y > footerY);
             const bool menuTouched = (touchPos.x > ult::layerEdge+11U && touchPos.x <= menuRightEdge && touchPos.y > 10U && touchPos.y <= 83U) &&
-                                     (initialTouchPos.x > ult::layerEdge+11U && initialTouchPos.x <= menuRightEdge && initialTouchPos.y > 10U && initialTouchPos.y <= 83U);
+                                     (initialTouchPos.x > ult::layerEdge+11U && initialTouchPos.x <= menuRightEdge && initialTouchPos.y > 10U && initialTouchPos.y <= 83U) &&
+                                     currentGui && currentGui->logoActive();   // a page whose logo is no button ignores the tap
 
             bool shouldTriggerRumble = false;
             auto checkTouched = [&](bool touched, std::atomic<bool>& state) {
@@ -19181,14 +22139,85 @@ namespace tsl {
         
         static auto currentUnderscanPixels = std::make_pair(0, 0);
 
+        // Whether a file is listed in its folder. Unlike stat (fs opens the file for its size),
+        // this holds while another process has it open to write it, which locks it.
+        static bool isListed(const std::string& dir, const std::string& name) {
+            DIR* d = opendir(dir.c_str());
+            if (!d) return false;
+            bool found = false;
+            while (const struct dirent* e = readdir(d)) {
+                if (name == e->d_name) { found = true; break; }
+            }
+            closedir(d);
+            return found;
+        }
+
+        // A JSON true, or the string "true"
+        static bool isJsonTrue(const cJSON* o) {
+            return cJSON_IsTrue(o) || (cJSON_IsString(o) && o->valuestring && strcmp(o->valuestring, ult::TRUE_STR.c_str()) == 0);
+        }
+
+        // The system tick in a .notify file's name ("<app>-<tick>.notify", as pushNotificationJson
+        // writes it): when it was written, shared by every process and unaffected by clock changes
+        static bool notifyTick(const char* fname, u64& tick) {
+            const char* dash = strrchr(fname, '-');
+            if (!dash || dash[1] < '0' || dash[1] > '9') return false;
+            char* end;
+            tick = strtoull(dash + 1, &end, 10);
+            return strcmp(end, ".notify") == 0;
+        }
+
+        // How far the SD card's file times are from time()'s clock: FAT keeps no time zone, so a
+        // file's time can come back a zone (a multiple of 15 minutes) off. Measured once, the first
+        // time it's needed: a probe file is written and its time compared with time(), rounded to
+        // 15 minutes (the write takes a moment). 0 when the probe can't be written.
+        static time_t fsTimeOffset() {
+            static time_t s_offset = 0;
+            static bool s_measured = false;
+            if (s_measured) return s_offset;
+            s_measured = true;
+            const std::string probe = ult::FLAGS_PATH + ".fs_clock";
+            if (FILE* f = fopen(probe.c_str(), "w")) {
+                fclose(f);
+                struct stat st;
+                const time_t now = time(nullptr);
+                if (stat(probe.c_str(), &st) == 0) {
+                    const time_t d = st.st_mtime - now;
+                    s_offset = (d >= 0 ? d + 450 : d - 450) / 900 * 900;
+                }
+                remove(probe.c_str());
+            }
+            return s_offset;
+        }
+
         // Notifications are live unless "live": false (or 0): one written longer than its grace
         // (3 s, or "live": <ms>) before the poller started, as one that waited while no libultrahand
         // overlay ran, is dropped unseen. One written while it runs always shows, however long it
         // queues. Its time is the system tick in its name ("<app>-<tick>.notify", as
         // pushNotificationJson writes it): shared by every process, unaffected by clock changes; a
-        // tick past now is from before this boot. Without one, the file's time (seconds).
-        [[gnu::noinline]] static bool notificationIsStale(const cJSON* liveObj, const char* fname, u64 watchTick,
-                                                          time_t watchTime, bool haveTime, time_t mtimeSec) {
+        // tick past now is from before this boot. Without one, the file's time on time()'s clock
+        // (seconds; see fsTimeOffset).
+        // One with "update" (live, or a live one's final text) is timed by its last write, not
+        // its name: its writer rewrites it, so it carries on from one overlay to the next. Live,
+        // it is dropped only when unchanged for 2 minutes (its writer gone).
+        [[gnu::noinline]] static bool notificationIsStale(const cJSON* liveObj, const cJSON* updateObj, const char* fname,
+                                                          u64 watchTick, time_t watchTime, bool haveTime, time_t mtimeSec) {
+            if (updateObj) {
+                if (u64 tick; notifyTick(fname, tick) && tick > armGetSystemTick()) return true;   // before this boot
+                if (!haveTime || mtimeSec >= watchTime) return false;
+                u64 windowMs = 120000;
+                if (!isJsonTrue(updateObj)) {
+                    windowMs = 3000;
+                    if (cJSON_IsNumber(liveObj)) {
+                        if (liveObj->valuedouble <= 0) return false;
+                        windowMs = static_cast<u64>(std::clamp(liveObj->valuedouble, 500.0, 60000.0));
+                    } else if (cJSON_IsFalse(liveObj) ||
+                               (cJSON_IsString(liveObj) && liveObj->valuestring && strcmp(liveObj->valuestring, ult::FALSE_STR.c_str()) == 0)) {
+                        return false;
+                    }
+                }
+                return static_cast<u64>(watchTime - mtimeSec) * 1000ULL > windowMs + 2999;   // FAT times: 2 s steps, 1 s slack
+            }
             u64 graceMs = 3000;
             if (cJSON_IsNumber(liveObj)) {
                 if (liveObj->valuedouble <= 0) return false;
@@ -19198,16 +22227,685 @@ namespace tsl {
                 return false;
             }
 
-            const char* dash = strrchr(fname, '-');
-            if (dash && dash[1] >= '0' && dash[1] <= '9') {
-                char* end;
-                const u64 tick = strtoull(dash + 1, &end, 10);
-                if (strcmp(end, ".notify") == 0)
-                    return tick > armGetSystemTick() ||
-                           (tick < watchTick && armTicksToNs(watchTick - tick) > graceMs * 1'000'000ULL);
-            }
+            if (u64 tick; notifyTick(fname, tick))
+                return tick > armGetSystemTick() ||
+                       (tick < watchTick && armTicksToNs(watchTick - tick) > graceMs * 1'000'000ULL);
             return haveTime && mtimeSec < watchTime &&
                    static_cast<u64>(watchTime - mtimeSec) * 1000ULL > graceMs + 999;   // seconds: 1 s slack
+        }
+
+        // Fires a launch: the overlay closes and the next one (set just before) loads.
+        [[gnu::noinline]] static void fireLaunchFrom(SharedThreadData* shData) {
+            pendingExitPackage.store(true, std::memory_order_release);
+            ult::launchingOverlay.store(true, std::memory_order_release);
+            tsl::Overlay::get()->close();
+            eventFire(&shData->comboEvent);
+            launchComboHasTriggered.store(true, std::memory_order_release);
+        }
+
+        // Wakes sys-tune, if it runs: the system changes the game's volume right after a HOME or
+        // Capture press, and sys-tune then watches it closely. Connects and closes at once: never
+        // waits on sys-tune (fails at once when the port isn't there or is full).
+        static void wakeSysTune() {
+            Handle port = INVALID_HANDLE;
+            if (R_SUCCEEDED(svcConnectToNamedPort(&port, "tunehome")))
+                svcCloseHandle(port);
+        }
+
+        // The HOME press's time, for sysmodules to compare with their own title-change time
+        // (sys-tune: HOME pressed while a game was loading). Shared by both pollers.
+        static void writeHomeEventFlag() {
+            FILE* f = fopen("/config/ultrahand/flags/HOME_EVENT.flag", "w");
+            if (f) {
+                char tick[17];   // (snprintf + fputs: no FILE printf engine)
+                snprintf(tick, sizeof(tick), "%016llX", (unsigned long long)svcGetSystemTick());
+                fputs(tick, f);
+                fclose(f);
+            }
+        }
+
+        // An overlay to launch: Ultrahand's "open" request (a package's command) or an overlay's
+        // own launch combo held now. Shared by both pollers (Switch 1's and the VI2 backend's).
+        // 1: launching (the poller returns); 2: skipped (the poller starts its next pass at
+        // once); 0: nothing.
+        [[gnu::noinline]] static int pollLaunchRequests(SharedThreadData* shData, u64 nowNs, u64 startNs) {
+            constexpr u64 FAST_SWAP_THRESHOLD_NS = 150'000'000ULL;
+        #if IS_LAUNCHER_DIRECTIVE
+                    if (ult::overlayLaunchRequested.load(std::memory_order_acquire) && !ult::runningInterpreter.load(std::memory_order_acquire) && ult::settingsInitialized.load(std::memory_order_acquire) && (nowNs - startNs) >= FAST_SWAP_THRESHOLD_NS) {
+                        std::string requestedPath, requestedArgs;
+                        
+                        // Get the request data safely
+                        {
+                            std::lock_guard<std::mutex> lock(ult::overlayLaunchMutex);
+                            requestedPath = ult::requestedOverlayPath;
+                            requestedArgs = ult::requestedOverlayArgs;
+                            ult::overlayLaunchRequested.store(false, std::memory_order_release);
+                        }
+                        
+                        if (!requestedPath.empty()) {
+
+                            const std::string overlayFileName = ult::getNameFromPath(requestedPath);
+                            
+                            // Set overlay state for ovlmenu.ovl
+        
+                            // OPTIMIZED: Batch INI file writes
+                            {
+                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, ult::IN_OVERLAY_STR, ult::TRUE_STR);
+                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, "to_packages", ult::TRUE_STR);
+                            }
+        
+                            // Reset navigation state variables (these control slide navigation)
+                            ult::allowSlide.store(false, std::memory_order_release);
+                            ult::unlockedSlide.store(false, std::memory_order_release);
+
+                            // Launch the overlay using the same mechanism as key combos
+                            tsl::setNextOverlay(requestedPath, requestedArgs+" --direct");
+                            fireLaunchFrom(shData);
+                            return 1;
+                        }
+                    }
+                    else
+        #endif
+                    if (shData->keysDown != 0 && ult::useLaunchCombos) {
+                        if (shData->keysHeld != tsl::cfg::launchCombo) {
+                            // Lookup both path and optional mode launch args
+                            const auto comboInfo = tsl::hlp::getEntryForKeyCombo(shData->keysHeld);
+                            const std::string& overlayPath = comboInfo.path;
+                            
+                    
+                    #if IS_LAUNCHER_DIRECTIVE
+                            if (!overlayPath.empty() && (shData->keysHeld) && !ult::runningInterpreter.load(std::memory_order_acquire) && ult::settingsInitialized.load(std::memory_order_acquire) && (nowNs - startNs) >= FAST_SWAP_THRESHOLD_NS) {
+                    #else
+                            if (!overlayPath.empty() && (shData->keysHeld) && (nowNs - startNs) >= FAST_SWAP_THRESHOLD_NS) {
+                    #endif
+
+                                const std::string& modeArg = comboInfo.launchArg;
+                                const std::string overlayFileName = ult::getNameFromPath(overlayPath);
+                    
+                                // Overlay file must actually exist before any support checks,
+                                // otherwise usingLNY2() (which returns false when fopen fails)
+                                // would misreport a missing overlay as AMS-incompatible.
+                                if (!ult::isFile(overlayPath)) {
+                                    if (tsl::notification) {
+                                        tsl::notification->showNow(ult::NOTIFY_HEADER+ult::OVERLAY_DOES_NOT_EXIST, 22);
+                                    }
+                                    return 2;
+                                }
+                    
+                                // Check support before doing anything (Switch 1: LNY2 on HOS 21+, Switch 2: ULTR2)
+                                if (requiresLNY2 && !overlaySupported(overlayPath)) {
+                                    // Skip launch if not supported
+                                    const auto forceSupportStatus = forceSupportAllowed ? ult::parseValueFromIniSection(
+                                        ult::OVERLAYS_INI_FILEPATH, overlayFileName, "force_support") : std::string();
+                                    if (forceSupportStatus != ult::TRUE_STR) {
+                                        if (tsl::notification) {
+                                        #ifdef ULTRAHAND_OUNCE_BACKEND
+                                            tsl::notification->showNow(ult::NOTIFY_HEADER+ult::SWITCH2_INCOMPATIBLE, 22);
+                                        #else
+                                            tsl::notification->showNow(ult::NOTIFY_HEADER+ult::INCOMPATIBLE_WARNING, 22);
+                                        #endif
+                                        }
+                                        return 2;
+                                    }
+                                }
+
+                                // hideHidden check
+                                if (hideHidden) {
+                                    const auto hideStatus = ult::parseValueFromIniSection(
+                                        ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::HIDE_STR);
+                                    if (hideStatus == ult::TRUE_STR) {
+                                        shData->keysDownPending |= shData->keysDown;
+                                        return 2;
+                                    }
+                                }
+        
+                                #if IS_STATUS_MONITOR_DIRECTIVE
+                                isRendering = false;
+                                leventSignal(&renderingStopEvent);
+                                #endif
+
+                                // A launch-combo-driven overlay switch is about to happen (every
+                                // branch below ends in fireLaunch()). This always abandons any
+                                // pending Ultrahand "open" return context — only a plain back-out
+                                // (B) from a directly-opened overlay restores it; a combo switch
+                                // is treated like a normal, unrelated overlay launch.
+                                //
+                                // The original "open" launch (see the overlayLaunchRequested
+                                // consumption block above) also wrote IN_OVERLAY_STR/to_packages
+                                // into the config INI so a *plain* return would land on the
+                                // Packages tab as a fallback. Those two are a separate, older
+                                // mechanism from our own flag file, but they represent the same
+                                // "still expecting to come back to something" state, so they must
+                                // be disarmed together — otherwise a combo diversion to an
+                                // unrelated overlay leaves them stale, and whenever ovlmenu.ovl
+                                // next boots for any reason at all it force-lands on the Packages
+                                // tab. Any of case 1 / case 2 / the self-return branch below that
+                                // legitimately wants ovlmenu.ovl as its target re-sets these to
+                                // TRUE itself, later in this same block, so clearing here first is
+                                // safe and doesn't fight a genuine combo-return-to-ovlmenu.
+                                if (ult::isFile(ult::OPEN_RETURN_CONTEXT_FILEPATH))
+                                    ult::deleteFileOrDirectory(ult::OPEN_RETURN_CONTEXT_FILEPATH);
+                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
+                                    ult::ULTRAHAND_PROJECT_NAME, ult::IN_OVERLAY_STR, ult::FALSE_STR);
+                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
+                                    ult::ULTRAHAND_PROJECT_NAME, "to_packages", ult::FALSE_STR);
+                    
+                                // Exited (waiting on a notification): the same combo launches it again
+                                const bool comboReturns = !exitWaitingOnNotification.load(std::memory_order_acquire);
+                    #if !IS_LAUNCHER_DIRECTIVE
+                                if (comboReturns && lastOverlayFilename == overlayFileName && lastOverlayMode == modeArg) {
+                                    // Opt-in: return to the overlay's OWN main menu instead of
+                                    // ovlmenu. Relaunch this same overlay with no mode arg (so it
+                                    // boots its default/menu Gui) and --lastSelectedItem <label>
+                                    // so the cursor lands on the row for the mode we were just in.
+                                    // The label is mapped from modeArg via this overlay's
+                                    // mode_args/mode_labels lists in overlays.ini.
+                                    if (comboReturnToSelfMenu.load(std::memory_order_acquire)) {
+                                        std::string selfLabel;
+                                        {
+                                            const std::string argsList = ult::parseValueFromIniSection(
+                                                ult::OVERLAYS_INI_FILEPATH, overlayFileName, "mode_args");
+                                            const std::string labelsList = ult::parseValueFromIniSection(
+                                                ult::OVERLAYS_INI_FILEPATH, overlayFileName, "mode_labels");
+                                            const auto args   = ult::splitIniList(argsList);
+                                            const auto labels = ult::splitIniList(labelsList);
+                                            for (size_t i = 0; i < args.size() && i < labels.size(); ++i) {
+                                                if (args[i] == modeArg) { selfLabel = labels[i]; break; }
+                                            }
+                                        }
+                                        // Relaunch ourselves exactly like a fresh (non-ovlmenu) combo
+                                        // launch: no IN_OVERLAY write here (the normal launch path only
+                                        // sets that for ovlmenu.ovl), so no stale flag is left behind.
+                                        std::string selfArgs = "--direct";
+                                        if (!selfLabel.empty()) {
+                                            // Quote multi-word labels (e.g. "FPS Counter") so the arg
+                                            // parser treats them as one token, matching how the in-mode
+                                            // handleInput exits emit --lastSelectedItem.
+                                            if (selfLabel.find(' ') != std::string::npos)
+                                                selfArgs += " --lastSelectedItem '" + selfLabel + "'";
+                                            else
+                                                selfArgs += " --lastSelectedItem " + selfLabel;
+                                        }
+                                        tsl::setNextOverlay(overlayPath, selfArgs);
+                                        fireLaunchFrom(shData);
+                                        return 1;
+                                    }
+                                    ult::setIniFileValue(
+                                        ult::ULTRAHAND_CONFIG_INI_PATH,
+                                        ult::ULTRAHAND_PROJECT_NAME,
+                                        ult::IN_OVERLAY_STR,
+                                        ult::TRUE_STR
+                                    );
+                                    // If this overlay is hidden, always route the returning
+                                    // ovlmenu to the hidden page — hidden overlays are never
+                                    // visible on the normal page so the hidden page is always
+                                    // the correct destination regardless of launch origin.
+                                    {
+                                        const auto hideStatus = ult::parseValueFromIniSection(
+                                            ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::HIDE_STR);
+                                        if (hideStatus == ult::TRUE_STR) {
+                                            ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
+                                                ult::ULTRAHAND_PROJECT_NAME,
+                                                ult::IN_HIDDEN_OVERLAY_STR, ult::TRUE_STR);
+                                        }
+                                    }
+                                    tsl::setNextOverlay(returnOverlayPath,
+                                        "--direct --comboReturn --comboReturnFrom " + overlayFileName);
+                                    fireLaunchFrom(shData);
+                                    return 1;
+                                }
+                    #else
+                                // Case 1 — overlay/mode match (quick-launch, status-monitor, etc.)
+                                if (comboReturns && lastOverlayFilename == overlayFileName && lastOverlayMode == modeArg) {
+                                    ult::setIniFileValue(
+                                        ult::ULTRAHAND_CONFIG_INI_PATH,
+                                        ult::ULTRAHAND_PROJECT_NAME,
+                                        ult::IN_OVERLAY_STR,
+                                        ult::TRUE_STR
+                                    );
+                                    // If this overlay is hidden, route the returning ovlmenu to
+                                    // the hidden page — set only here (combo-return path), never
+                                    // on fresh launch, so a plain exit never leaves the flag dirty.
+                                    {
+                                        const auto hideStatus = ult::parseValueFromIniSection(
+                                            ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::HIDE_STR);
+                                        if (hideStatus == ult::TRUE_STR) {
+                                            ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
+                                                ult::ULTRAHAND_PROJECT_NAME,
+                                                ult::IN_HIDDEN_OVERLAY_STR, ult::TRUE_STR);
+                                        }
+                                    }
+                                    // Build return args. When this overlay was launched in
+                                    // --package mode (e.g. "ovlmenu.ovl --package My Pkg"),
+                                    // the new ovlmenu process must also know which package to
+                                    // return to — append --comboReturnPackage so main() sets
+                                    // to_packages=true and comboReturnPackageName correctly.
+                                    std::string case1Args = "--direct --comboReturn --comboReturnFrom " + overlayFileName;
+                                    {
+                                        static const std::string pkgPfx1 = "--package ";
+                                        if (modeArg.rfind(pkgPfx1, 0) == 0) {
+                                            case1Args += " --comboReturnPackage " + modeArg.substr(pkgPfx1.size());
+                                        }
+                                    }
+                                    tsl::setNextOverlay(returnOverlayPath, case1Args);
+                                    fireLaunchFrom(shData);
+                                    return 1;
+                                }
+                                // Case 2 — UI-navigated package match.
+                                // Do NOT guard on lastOverlayFilename == overlayFileName: it is
+                                // cleared to "" during the overlays-page build so that check
+                                // always fails inside IS_LAUNCHER.
+                                {
+                                    static const std::string pkgPrefix = "--package ";
+                                    if (comboReturns && !modeArg.empty() && modeArg.rfind(pkgPrefix, 0) == 0) {
+                                        const std::string comboPackagePath = modeArg.substr(pkgPrefix.size());
+                                        // lastOpenPackagePath always ends with '/' (e.g. "sdmc:/…/FolderName/").
+                                        // getNameFromPath returns "" for trailing-slash paths, so strip it first.
+                                        const std::string strippedPkg = (!lastOpenPackagePath.empty() && lastOpenPackagePath.back() == '/')
+                                            ? lastOpenPackagePath.substr(0, lastOpenPackagePath.size() - 1)
+                                            : lastOpenPackagePath;
+                                        if (!strippedPkg.empty() &&
+                                            ult::getNameFromPath(strippedPkg) == comboPackagePath) {
+
+                                            ult::setIniFileValue(
+                                                ult::ULTRAHAND_CONFIG_INI_PATH,
+                                                ult::ULTRAHAND_PROJECT_NAME,
+                                                ult::IN_OVERLAY_STR,
+                                                ult::TRUE_STR
+                                            );
+                                            // If the package was on the hidden page, preserve that
+                                            // so the new ovlmenu boots into hidden-packages mode.
+                                            if (ult::inHiddenMode.load(std::memory_order_acquire)) {
+                                                ult::setIniFileValue(
+                                                    ult::ULTRAHAND_CONFIG_INI_PATH,
+                                                    ult::ULTRAHAND_PROJECT_NAME,
+                                                    ult::IN_HIDDEN_PACKAGE_STR,
+                                                    ult::TRUE_STR
+                                                );
+                                            }
+                                            // Pass the folder name via argv; main() writes
+                                            // to_packages=true and sets comboReturnPackageName.
+                                            tsl::setNextOverlay(returnOverlayPath,
+                                                "--direct --comboReturn --comboReturnPackage " + comboPackagePath);
+                                            fireLaunchFrom(shData);
+                                            return 1;
+                                        }
+                                    }
+                                }
+                    #endif
+                                
+                                // Compose launch args
+                                std::string finalArgs;
+                                if (!modeArg.empty()) {
+                                    finalArgs = modeArg;
+                                } else {
+                                    // Only check overlay-specific launch args for non-ovlmenu entries
+                                    if (overlayFileName.compare("ovlmenu.ovl") != 0) {
+                                        // OPTIMIZED: Single INI read for both values
+                                        const std::string useArgs = ult::parseValueFromIniSection(ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::USE_LAUNCH_ARGS_STR);
+                                        const std::string launchArgs = ult::parseValueFromIniSection(ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::LAUNCH_ARGS_STR);
+                                        
+                                        if (useArgs == ult::TRUE_STR) {
+                                            finalArgs = launchArgs;
+                                            ult::removeQuotes(finalArgs);
+                                        }
+                                    }
+                                }
+                                if (finalArgs.empty()) {
+                                    finalArgs = "--direct";
+                                } else {
+                                    finalArgs += " --direct";
+                                }
+        
+                                if (overlayFileName.compare("ovlmenu.ovl") == 0) {
+                                    finalArgs += " --comboReturn";
+                                    ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, ult::IN_OVERLAY_STR, ult::TRUE_STR);
+                                }
+
+                                tsl::setNextOverlay(overlayPath, finalArgs);
+                                fireLaunchFrom(shData);
+                                return 1;
+                            }
+                        }
+                    }
+            return 0;
+        }
+
+        // Shows the notification files waiting in NOTIFICATIONS_PATH (every 300 ms; both
+        // backgroundEventPoller variants). notifWatchTick / notifWatchTime: when the poller
+        // started (notifications written before that waited unseen: notificationIsStale).
+        // Shown live ones ("update") are read again every 100 ms on Switch 2, so a progress
+        // report's new text shows up to 0.2 s sooner (one small file read each, only while shown);
+        // elsewhere with the scan, as always.
+        static void pollNotificationFiles(u64 nowTick, u64& lastNotifCheck, u64 notifWatchTick, time_t notifWatchTime) {
+            const bool scanDue = armTicksToNs(nowTick - lastNotifCheck) >= 300'000'000ULL;
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            static u64 lastLiveCheck = 0;
+            const bool liveDue = armTicksToNs(nowTick - lastLiveCheck) >= 100'000'000ULL;
+        #else
+            const bool liveDue = scanDue;
+        #endif
+            if (scanDue || liveDue) {
+                std::lock_guard<std::mutex> jsonLock(notificationJsonMutex);
+                if (!powerOffPending.load(std::memory_order_acquire)) {
+                    if (scanDue) lastNotifCheck = nowTick;
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    if (liveDue) lastLiveCheck = nowTick;
+                #endif
+
+                    // Shown notifications whose file may change ("update"): their file read
+                    // again (only these: a progress report or two, a few hundred bytes)
+                    if (liveDue && ult::useNotifications && notification) {
+                        static std::string updFiles[NotificationPrompt::MAX_VISIBLE];
+                        const int updCount = notification->updatableFiles(updFiles, NotificationPrompt::MAX_VISIBLE);
+                        for (int i = 0; i < updCount; ++i) {
+                            const std::string updPath = ult::NOTIFICATIONS_PATH + updFiles[i];
+                            std::unique_ptr<ult::json_t, ult::JsonDeleter> uj(ult::readJsonFromFile(updPath), ult::JsonDeleter());
+                            if (!uj) {
+                                // Gone: done with. Unreadable (being written: its writer has it open,
+                                // so fs won't open it, nor stat it): the next time.
+                                if (!isListed(ult::NOTIFICATIONS_PATH, updFiles[i]))
+                                    notification->applyUpdate(updFiles[i], nullptr, nullptr);
+                                continue;
+                            }
+                            const cJSON* uc      = reinterpret_cast<const cJSON*>(uj.get());
+                            const cJSON* uText   = cJSON_GetObjectItemCaseSensitive(uc, "text");
+                            const cJSON* uTitle  = cJSON_GetObjectItemCaseSensitive(uc, "title");
+                            const cJSON* uLive   = cJSON_GetObjectItemCaseSensitive(uc, "update");
+                            const cJSON* uSilent = cJSON_GetObjectItemCaseSensitive(uc, "silent");
+                            if (!cJSON_IsString(uText) || !uText->valuestring || !uText->valuestring[0])
+                                continue;
+                            const std::string newText  = uText->valuestring;
+                            const std::string newTitle = (cJSON_IsString(uTitle) && uTitle->valuestring) ? uTitle->valuestring : "";
+                            // "update" false or gone: its last text, and its time starts
+                            const bool live   = isJsonTrue(uLive);
+                            const bool silent = isJsonTrue(uSilent);
+                            notification->applyUpdate(updFiles[i], &newText, &newTitle, live, !live && !silent);
+                        }
+                    }
+
+                    DIR* dir = scanDue ? opendir(ult::NOTIFICATIONS_PATH.c_str()) : nullptr;
+                    if (dir) {
+
+                        if (ult::useNotifications) {
+                            static u32 seenGeneration = UINT32_MAX;
+                            const u32 curGen = notificationGeneration.load(std::memory_order_acquire);
+                            const bool firstPoll = (seenGeneration != curGen);
+                            if (firstPoll) seenGeneration = curGen;
+                            const std::string& notifPath = ult::NOTIFICATIONS_PATH;
+
+                            if (!firstPoll && notification && notification->activeCount() >= maxNotifications) {
+                                closedir(dir);
+                            } else {
+
+                                // ── Single-pass: stat + JSON read + top-N insertion ─────────────
+                                // No candidates vector — filenames never heap-copied unless they
+                                // beat the current worst slot. Safe on small heap threads.
+                                struct NotifData {
+                                    std::string fname, text, title;
+                                    struct timespec mtime;
+                                    int priority, fontSize;
+                                    int duration = 0;
+                                    bool showTime;
+                                    bool silent = false;   // "silent": no sound
+                                    bool update = false;   // "update": shown again when its file changes
+                                    bool scroll = false;   // "scroll": a line too wide scrolls, not wraps
+                                    u32  liveTimeoutMs = 0; // "live_timeout": see NotifEntry
+                                    std::string alignment;
+                                    std::string splitTypeStr; // "char"/"word" explicit, empty = auto
+                                    char timestamp[10] = {}; 
+                                };
+                                static NotifData topSlots[NotificationPrompt::MAX_VISIBLE];
+                                static int topCount = 0;
+                                topCount = 0;
+
+                                const int activeNow   = notification ? notification->activeCount() : 0;
+                                const int slotsWanted = firstPoll
+                                    ? (maxNotifications - activeNow)
+                                    : 1;
+
+                                auto isBetter = [](const NotifData& a, const NotifData& b) noexcept {
+                                    if (a.priority != b.priority) return a.priority > b.priority;
+                                    if (a.mtime.tv_sec  != b.mtime.tv_sec)  return a.mtime.tv_sec  < b.mtime.tv_sec;
+                                    return a.mtime.tv_nsec < b.mtime.tv_nsec;
+                                };
+
+                                static std::string fullPath;
+                                struct dirent* entry;
+
+                                while ((entry = readdir(dir)) != nullptr) {
+                                    if (entry->d_type != DT_REG) continue;
+
+                                    const char*  fname = entry->d_name;
+                                    const size_t len   = strlen(fname);
+
+                                    if (len <= 7 || strcmp(fname + len - 7, ".notify") != 0)
+                                        continue;
+
+                                    if (notification && notification->hasActiveFile(fname))
+                                        continue;
+
+                                    // ── Flag check: suppress & delete if {APP_NAME}.flag exists ──────
+                                    {
+                                        const char* dash = strchr(fname, '-');
+                                        if (dash) {
+                                            static std::string flagPath;
+                                            flagPath  = ult::NOTIFICATIONS_FLAGS_PATH;
+                                            flagPath.append(fname, dash - fname);  // extract APP_NAME
+                                            flagPath += ".flag";
+
+                                            if (ult::isFile(flagPath)) {
+                                                fullPath  = notifPath;
+                                                fullPath += fname;
+                                                remove(fullPath.c_str());
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    // ── End flag check ────────────────────────────────────────────────
+
+                                    fullPath  = notifPath;
+                                    fullPath += fname;
+
+                                    struct stat fileStat;
+                                    struct timespec mtime = {0, 0};
+                                    const bool haveTime = stat(fullPath.c_str(), &fileStat) == 0;
+                                    if (haveTime) mtime = fileStat.st_mtim;
+                                    // When it was written: the file's time on time()'s clock (fsTimeOffset)
+                                    const time_t fileTime = haveTime ? mtime.tv_sec - fsTimeOffset() : 0;
+
+                                    std::unique_ptr<ult::json_t, ult::JsonDeleter> r(
+                                        ult::readJsonFromFile(fullPath), ult::JsonDeleter());
+                                    if (!r) continue;
+
+                                    cJSON* cr = reinterpret_cast<cJSON*>(r.get());
+
+                                    const cJSON* textObj = cJSON_GetObjectItemCaseSensitive(cr, "text");
+                                    if (!cJSON_IsString(textObj) || !textObj->valuestring || !textObj->valuestring[0])
+                                        continue;
+
+                                    // Waited unseen past its grace (live, the default): dropped
+                                    if (notificationIsStale(cJSON_GetObjectItemCaseSensitive(cr, "live"),
+                                                            cJSON_GetObjectItemCaseSensitive(cr, "update"), fname,
+                                                            notifWatchTick, notifWatchTime, haveTime, fileTime)) {
+                                        remove(fullPath.c_str());
+                                        continue;
+                                    }
+
+                                    const cJSON* priorityObj = cJSON_GetObjectItemCaseSensitive(cr, "priority");
+
+                                    NotifData nd;
+                                    nd.priority = cJSON_IsNumber(priorityObj) ? (int)priorityObj->valuedouble : 20;
+                                    nd.mtime    = mtime;
+
+                                    // Prune before copying strings — skip heap allocs for non-qualifiers.
+                                    if (topCount == slotsWanted) {
+                                        if (!isBetter(nd, topSlots[topCount - 1])) continue;
+                                    }
+
+                                    const cJSON* titleObj    = cJSON_GetObjectItemCaseSensitive(cr, "title");
+                                    const cJSON* fontSizeObj = cJSON_GetObjectItemCaseSensitive(cr, "font_size");
+                                    const cJSON* durationObj = cJSON_GetObjectItemCaseSensitive(cr, "duration");
+                                    const cJSON* showTimeObj = cJSON_GetObjectItemCaseSensitive(cr, "show_time");
+                                    const cJSON* alignmentObj = cJSON_GetObjectItemCaseSensitive(cr, "alignment");
+                                    const cJSON* splitTypeObj = cJSON_GetObjectItemCaseSensitive(cr, "split_type");
+                                    const cJSON* silentObj    = cJSON_GetObjectItemCaseSensitive(cr, "silent");
+                                    const cJSON* updateObj    = cJSON_GetObjectItemCaseSensitive(cr, "update");
+                                    const cJSON* scrollObj    = cJSON_GetObjectItemCaseSensitive(cr, "scroll");
+                                    const cJSON* liveTimeoutObj = cJSON_GetObjectItemCaseSensitive(cr, "live_timeout");
+
+                                    // Shown time: when the file was written (like a phone's post time), so one
+                                    // that waited keeps its own time: its time on time()'s clock, in the local
+                                    // zone (formatTimestamp, as the widget). Without one, or ahead of the
+                                    // clock, show() stamps now.
+                                    if (haveTime && fileTime <= time(nullptr))
+                                        ult::formatTimestamp(fileTime, nd.timestamp, sizeof(nd.timestamp));
+                                    nd.showTime = !(cJSON_IsString(showTimeObj) && showTimeObj->valuestring && strcmp(showTimeObj->valuestring, ult::FALSE_STR.c_str()) == 0);
+                                    // "silent": "true" (or true): shown without the notification sound
+                                    nd.silent   = cJSON_IsTrue(silentObj) ||
+                                                  (cJSON_IsString(silentObj) && silentObj->valuestring && strcmp(silentObj->valuestring, ult::TRUE_STR.c_str()) == 0);
+                                    nd.update   = cJSON_IsTrue(updateObj) ||
+                                                  (cJSON_IsString(updateObj) && updateObj->valuestring && strcmp(updateObj->valuestring, ult::TRUE_STR.c_str()) == 0);
+                                    nd.liveTimeoutMs = cJSON_IsNumber(liveTimeoutObj) && liveTimeoutObj->valuedouble > 0
+                                                     ? static_cast<u32>(std::clamp(liveTimeoutObj->valuedouble, 1000.0, 600000.0)) : 0;
+                                    nd.scroll   = cJSON_IsTrue(scrollObj) ||
+                                                  (cJSON_IsString(scrollObj) && scrollObj->valuestring && strcmp(scrollObj->valuestring, ult::TRUE_STR.c_str()) == 0);
+                                    nd.fname    = fname;
+                                    nd.text     = textObj->valuestring;
+                                    nd.title    = (cJSON_IsString(titleObj) && titleObj->valuestring) ? titleObj->valuestring : "";
+                                    nd.fontSize = cJSON_IsNumber(fontSizeObj) ? std::clamp((int)fontSizeObj->valuedouble, 8, 48)
+                                                                              : (nd.title.empty() ? 26 : 24);
+                                    nd.duration = cJSON_IsNumber(durationObj)
+                                        ? ((int)durationObj->valuedouble == 0 ? -1 : std::clamp((int)durationObj->valuedouble, 500, 30000))
+                                        : 0;
+
+                                    const bool alignmentExplicit = cJSON_IsString(alignmentObj) && alignmentObj->valuestring && alignmentObj->valuestring[0];
+                                    nd.alignment = alignmentExplicit ? alignmentObj->valuestring
+                                                                     : (nd.title.empty() ? "" : ult::LEFT_STR);
+                                    // Pass the explicit split_type through; unset = auto
+                                    nd.splitTypeStr = (cJSON_IsString(splitTypeObj) && splitTypeObj->valuestring)
+                                                      ? splitTypeObj->valuestring : "";
+
+                                    int pos = topCount;
+                                    while (pos > 0 && isBetter(nd, topSlots[pos - 1])) --pos;
+
+                                    if (pos < slotsWanted) {
+                                        if (topCount < slotsWanted) ++topCount;
+                                        for (int i = topCount - 1; i > pos; --i)
+                                            topSlots[i] = std::move(topSlots[i - 1]);
+                                        topSlots[pos] = std::move(nd);
+                                    }
+                                }
+                                closedir(dir);
+
+                                // ── Dispatch ────────────────────────────────────────────────────
+                                if (notification) {
+                                    for (int i = 0; i < topCount; ++i) {
+                                        if (notification->activeCount() >= maxNotifications) break;
+                                        const NotifData& nd = topSlots[i];
+                                        // Resume: stagger expiry so earlier slots fade first.
+                                        // Slot 0 of N loses (N-1) seconds, slot 1 loses (N-2), …, last loses 0.
+                                        const int baseDuration = nd.duration > 0 ? nd.duration : 4000;
+                                        const u32 duration = nd.duration == -1 ? 0u
+                                            : (firstPoll && topCount > 1)
+                                                ? static_cast<u32>(std::max(500, baseDuration - (topCount - 1 - i) * 200))
+                                                : static_cast<u32>(baseDuration);
+                                        notification->show(nd.text, nd.fontSize, nd.priority,
+                                                           nd.fname, nd.title, duration,
+                                                           false, firstPoll, nd.showTime,
+                                                           nd.alignment,
+                                                           nd.splitTypeStr,
+                                                           nd.timestamp,
+                                                           nd.silent,
+                                                           nd.update,
+                                                           nd.scroll,
+                                                           0,
+                                                           nd.liveTimeoutMs);
+                                    }
+                                }
+
+                            } // end dispatch branch
+
+                        } else {
+                            // Notifications disabled: delete all .notify files.
+                            struct dirent* entry;
+                            static std::string fullPath;
+
+                            while ((entry = readdir(dir)) != nullptr) {
+                                if (entry->d_type != DT_REG) continue;
+
+                                const char*  fname = entry->d_name;
+                                const size_t len   = strlen(fname);
+
+                                if (len > 7 && strcmp(fname + len - 7, ".notify") == 0) {
+                                    fullPath.clear();
+                                    fullPath = ult::NOTIFICATIONS_PATH;
+                                    fullPath.append(fname, len);
+                                    remove(fullPath.c_str());
+                                }
+                            }
+                            closedir(dir);
+                        }
+                    }
+                }
+            }
+        }
+
+        // The MINUS button alone (both backgroundEventPoller variants): a press dismisses the
+        // topmost notification, a 3 s hold toggles notifications (notifications_hotkey).
+        // Consumed from shData's keys when it acts.
+        static void handleMinusKey(SharedThreadData* shData, u64 nowTick, bool& minusHoldArmed, u64& minusHoldStartTick) {
+            // KEY_MINUS: dismiss topmost notification, consume key
+            // Fires whether overlay is open or hidden.
+            // Skipped if MINUS is (part of) a launch combo, or if
+            // other buttons are also held (which means it's mid-combo).
+            if ((shData->keysDown & KEY_MINUS)
+                && !(shData->keysHeld & ~KEY_MINUS & ALL_KEYS_MASK)
+                && tsl::cfg::launchCombo  != KEY_MINUS
+                && tsl::cfg::launchCombo2 != KEY_MINUS
+                && notification && notification->isActive()) {
+                notification->dismissFront();
+                shData->keysDown &= ~KEY_MINUS;
+                shData->keysHeld &= ~KEY_MINUS;
+            }
+
+            // KEY_MINUS: hold 3s to toggle notifications
+            if (ult::useNotificationsHotkey && tsl::cfg::launchCombo  != KEY_MINUS
+                                            && tsl::cfg::launchCombo2 != KEY_MINUS) {
+                const bool minusAlone = (shData->keysHeld & KEY_MINUS)
+                                     && !(shData->keysHeld & ~KEY_MINUS & ALL_KEYS_MASK);
+                if (minusAlone) {
+                    if (!minusHoldArmed) {
+                        minusHoldArmed     = true;
+                        minusHoldStartTick = nowTick;
+                    } else if (armTicksToNs(nowTick - minusHoldStartTick) >= 3'000'000'000ULL) {
+                        minusHoldArmed = false;
+                        ult::useNotifications = !ult::useNotifications;
+                        ult::setIniFileValue(
+                            ult::ULTRAHAND_CONFIG_INI_PATH,
+                            ult::ULTRAHAND_PROJECT_NAME,
+                            "notifications",
+                            ult::useNotifications ? ult::TRUE_STR : ult::FALSE_STR
+                        );
+                        if (ult::useNotifications) {
+                            if (!ult::isFile(ult::NOTIFICATIONS_FLAG_FILEPATH)) {
+                                if (FILE* f = std::fopen(ult::NOTIFICATIONS_FLAG_FILEPATH.c_str(), "w"))
+                                    std::fclose(f);
+                            }
+                            if (notification)
+                                notification->show(ult::NOTIFY_HEADER + ult::API_NOTIFICATIONS_ENABLED, 22, 0);
+                        } else {
+                            ult::deleteFileOrDirectory(ult::NOTIFICATIONS_FLAG_FILEPATH);
+                            if (notification)
+                                notification->show(ult::NOTIFY_HEADER + ult::API_NOTIFICATIONS_DISABLED, 22, 0);
+                        }
+                        shData->keysDown &= ~KEY_MINUS;
+                        shData->keysHeld &= ~KEY_MINUS;
+                    }
+                } else {
+                    minusHoldArmed = false;
+                }
+            }
         }
 
         /**
@@ -19216,12 +22914,188 @@ namespace tsl {
          * @param args Used to pass in a pointer to a \ref SharedThreadData struct
          */
         static void backgroundEventPoller(void *args) {
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            {
+            SharedThreadData *shData = static_cast<SharedThreadData*>(args);
+            ult::launchingOverlay.store(false, std::memory_order_release);
+            // Switch 1's foreground fix (the title-ID one-shot, the launch window, the re-assert
+            // burst) is the VI2 backend's here: while the overlay holds input it takes the game's
+            // again every 250 ms, and all of it when the application changes (kInputClaimMs). So
+            // a --foregroundFix 1 from the previous overlay has nothing to do.
+            ult::resetForegroundCheck.store(false, std::memory_order_release);
+            if (ult::useSoundEffects) {
+            #if VI_LOGGING
+                if (!ult::Audio::initialize())
+                    uhBackendLog("[ultrahand] audio: could not start audout\n");
+                else if (!ult::Audio::allSoundsExist())
+                    uhBackendLog("[ultrahand] audio: files missing in /config/ultrahand/sounds\n");
+                else
+                    uhBackendLog("[ultrahand] audio: ready\n");
+            #else
+                (void)ult::Audio::initialize();
+            #endif
+            }
+            soundStartupDone.store(true, std::memory_order_release);
+            tsl::hlp::loadEntryKeyCombos();   // the overlays' and packages' launch combos (overlays.ini, packages.ini)
+            u64 prevButtons = 0;
+            const u64 startNs = ult::nowNs();   // (launch combos wait 150 ms after the start, as on Switch 1)
+            // Notifications, as the Switch 1 poller: their files, and the MINUS button. On the
+            // lock screen with On Lock Screen off they wait in their folder, and the watch starts
+            // again as it is passed: those that waited past their grace there ("live") are dropped.
+            u64 notifWatchTick = armGetSystemTick();
+            time_t notifWatchTime = time(nullptr);
+            bool notifPaused = false;
+            u64 lastNotifCheck = 0;
+            u64 minusHoldStartTick = 0;
+            bool minusHoldArmed = false;
+            while (shData->running.load(std::memory_order_acquire)) {
+                const u64 nowTick = armGetSystemTick();
+                UltrahandBackendInput bi{};
+                uhBackendGetInput(&bi);
+                const u64 held = bi.buttons;
+                const u64 down = held & ~prevButtons;
+                prevButtons = held;
+                {
+                    std::lock_guard<std::mutex> lock(shData->dataMutex);
+                    shData->keysDown = down;
+                    shData->keysHeld = held;
+                    shData->joyStickPosLeft  = { bi.lstick_x, bi.lstick_y };
+                    shData->joyStickPosRight = { bi.rstick_x, bi.rstick_y };
+                    shData->touchState       = { 0 };
+                    if (bi.touch_count) {
+                        shData->touchState.count = 1;
+                        shData->touchState.touches[0].x = bi.touch_x;
+                        shData->touchState.touches[0].y = bi.touch_y;
+                    }
+                    touchReadNs.store(ult::nowNs(), std::memory_order_relaxed);
+                }
+                // Swipe-to-open, as the Switch 1 poller: a touch that begins at the screen's
+                // edge (16 px, moved inward by swipe_offset) and is more than 84 px further in
+                // within 150 ms opens the overlay (left edge, or right edge when right-aligned).
+                // The backend recorded where and when the touch began.
+                if (bi.touch_count && ult::useSwipeToOpen &&
+                    armTicksToNs(armGetSystemTick() - bi.touch_start_tick) <= 150'000'000ULL) {
+                    static u64 s_swipedTouch = 0;   // (one open per touch)
+                    constexpr s32 kRightBound = 16, kLeftBound = 1280 - 16;
+                    const s32 off = ult::swipeOffset;
+                    const s32 x0 = bi.touch_start_x, x = bi.touch_x;
+                    const bool fromLeft  = ult::layerEdge == 0 && x0 <= kRightBound + off && x > kRightBound + 84 + off;
+                    const bool fromRight = ult::layerEdge > 0  && x0 >= kLeftBound - off  && x < kLeftBound - 84 - off;
+                    if ((fromLeft || fromRight) && s_swipedTouch != bi.touch_start_tick) {
+                        s_swipedTouch = bi.touch_start_tick;
+                        markFeedbackSource(true);
+                        if (!shData->overlayOpen)
+                            reopenRequested.store(true, std::memory_order_release);
+                        eventFire(&shData->comboEvent);
+                        mainComboHasTriggered.store(true, std::memory_order_release);
+                    }
+                }
+                // As the Switch 1 poller: a touch that began while the overlay was closed
+                // is not taken as input until it is lifted.
+                if (bi.touch_count) {
+                    if (!shData->overlayOpen)
+                        ult::internalTouchReleased.store(false, std::memory_order_release);
+                } else {
+                    ult::internalTouchReleased.store(true, std::memory_order_release);
+                }
+                if (uhBackendLockScreenUp()) {
+                    notifPaused = true;
+                } else {
+                    if (notifPaused) {
+                        notifPaused = false;
+                        notifWatchTick = armGetSystemTick();
+                        notifWatchTime = time(nullptr);
+                    }
+                    pollNotificationFiles(nowTick, lastNotifCheck, notifWatchTick, notifWatchTime);
+                }
+                // MINUS (dismiss / hold to toggle notifications) before the keys reach the overlay,
+                // which then does not see a MINUS that acted here
+                {
+                    std::lock_guard<std::mutex> lock(shData->dataMutex);
+                    handleMinusKey(shData, nowTick, minusHoldArmed, minusHoldStartTick);
+                    shData->keysDownPending |= shData->keysDown;
+                }
+                // HOME or power hides the overlay, as the Switch 1 poller does on their events.
+                // In a game session that keeps the overlay shown (disableHiding: UltraGB's player),
+                // HOME instead asks the player to give its input back (homeButtonPressedInGame),
+                // and power tells it the console is going to sleep (powerButtonPressedInGame),
+                // as on Switch 1.
+                // HOME's time for sys-tune, as the Switch 1 poller writes it (shown or not)
+                if (bi.home_pressed)
+                    writeHomeEventFlag();
+                if (bi.hide_pressed) {
+                    // Status Monitor's modes are not hidden by HOME, power or the lock screen, as
+                    // the Switch 1 poller leaves them: hidden, the next combo would open the menu
+                    // in place of closing the mode. The backend keeps them off the screen meanwhile.
+                    if (shData->overlayOpen && !disableHiding
+                    #if IS_STATUS_MONITOR_DIRECTIVE
+                        && !isValidOverlayMode()
+                    #endif
+                        ) {
+                        tsl::Overlay::get()->hide();
+                        shData->overlayOpen = false;
+                    } else if (bi.home_pressed && disableHiding) {
+                        homeButtonPressedInGame.store(true, std::memory_order_release);
+                        if (shData->overlayOpen)
+                            uhBackendOverlayStays();   // (it stays shown: the backend reroutes behind it at once)
+                    } else if (bi.power_pressed && disableHiding) {
+                        powerButtonPressedInGame.store(true, std::memory_order_release);   // (as on Switch 1)
+                    }
+                }
+                // The open combo, as the Switch 1 poller: shown, it hides (unless the overlay
+                // keeps it for itself: disableHiding, its handleInput gets the combo); hidden, it opens.
+                if (bi.toggle_requested) {
+                    markFeedbackSource(false);
+                #if IS_LAUNCHER_DIRECTIVE
+                    // Store the default combo on first use (same as the Switch 1 poller)
+                    if (ult::updateMenuCombos) {
+                        ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, ult::KEY_COMBO_STR, ult::ULTRAHAND_COMBO_STR);
+                        ult::setIniFileValue(ult::TESLA_CONFIG_INI_PATH, ult::TESLA_STR, ult::KEY_COMBO_STR, ult::ULTRAHAND_COMBO_STR);
+                        ult::updateMenuCombos = false;
+                    }
+                #endif
+                    if (shData->overlayOpen) {
+                    #if IS_STATUS_MONITOR_DIRECTIVE
+                        // Status Monitor's modes (Mini, Micro, Full, ...) are not hidden by the combo: their
+                        // handleInput acts on it (as the Switch 1 poller leaves them). A C hold has no
+                        // buttons of its own, so it is passed to handleInput as the combo.
+                        if (isValidOverlayMode() && !disableHiding) {
+                            if (bi.toggle_from_chat) {
+                                std::lock_guard<std::mutex> lock(shData->dataMutex);
+                                shData->keysDownPending |= tsl::cfg::launchCombo;
+                            }
+                        } else
+                    #endif
+                        if (!disableHiding) {
+                            tsl::Overlay::get()->hide();
+                            shData->overlayOpen = false;
+                        } else if (bi.toggle_from_chat) {
+                            // The overlay handles the combo itself (disableHiding). A C hold has no
+                            // buttons of its own, so pass the combo through to handleInput.
+                            std::lock_guard<std::mutex> lock(shData->dataMutex);
+                            shData->keysDownPending |= tsl::cfg::launchCombo;
+                        }
+                    } else {
+                        reopenRequested.store(true, std::memory_order_release);
+                        eventFire(&shData->comboEvent);
+                        mainComboHasTriggered.store(true, std::memory_order_release);
+                    }
+                } else if (pollLaunchRequests(shData, ult::nowNs(), startNs) == 1) {
+                    return;   // an overlay's launch combo, or a package's "open": launching it
+                }
+                // As the Switch 1 poller (20 ms): the stop event ends the wait at once on exit.
+                waitSingle(waiterForUEvent(&eventPollerStopEvent), 16'000'000ULL);
+            }
+            return;
+            }
+        #endif
             requiresLNY2 = amsVersionAtLeast(1,10,0);     // Detect if using HOS 21+
 
             // Initialize the audio service
             if (ult::useSoundEffects) {
                 ult::Audio::initialize();
             }
+            soundStartupDone.store(true, std::memory_order_release);
 
             tsl::hlp::loadEntryKeyCombos();
             ult::launchingOverlay.store(false, std::memory_order_release);
@@ -19232,13 +23106,6 @@ namespace tsl {
             const u64 notifWatchTick = armGetSystemTick();
             const time_t notifWatchTime = time(nullptr);
 
-            const auto fireLaunch = [&]() __attribute__((noinline)) {
-                pendingExitPackage.store(true, std::memory_order_release);
-                ult::launchingOverlay.store(true, std::memory_order_release);
-                tsl::Overlay::get()->close();
-                eventFire(&shData->comboEvent);
-                launchComboHasTriggered.store(true, std::memory_order_release);
-            };
             
             // To prevent focus glitchout, close the overlay immediately when the home button gets pressed
             Event homeButtonPressEvent = {};
@@ -19268,6 +23135,14 @@ namespace tsl {
             // opens and closes it per call again, as in 2.5.4.)
             
         
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // Switch 2: the overlay loader is a kaiHEN plugin, and HEN and every plugin are one
+            // program to HID, so they share the supported pad IDs and styles (the last program to
+            // set them wins). Keep HEN's set (every player and handheld, standard and system
+            // state): fewer would hide controllers from HEN's R check at a game's launch. Only
+            // Player 1 and handheld are read below, as on Switch 1.
+            padConfigureInput(8, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
+        #else
             // Allow only Player 1 and handheld mode
             HidNpadIdType id_list[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
             
@@ -19276,6 +23151,7 @@ namespace tsl {
             
             // Configure input for up to 2 supported controllers (P1 + Handheld)
             padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
+        #endif
             
             // Initialize separate pad states for both controllers
             auto pad_p1_ptr = std::make_unique<PadState>();
@@ -19318,7 +23194,6 @@ namespace tsl {
             constexpr int SWIPE_RIGHT_BOUND = 16;  // 16 + 80
             constexpr int SWIPE_LEFT_BOUND = (1280 - 16);
             constexpr u64 TOUCH_THRESHOLD_NS = 150'000'000ULL; // 150ms in nanoseconds
-            constexpr u64 FAST_SWAP_THRESHOLD_NS = 150'000'000ULL;
         
             // Global underscan monitoring - run at most once every 300ms
             auto lastUnderscanPixels = std::make_pair(0, 0);
@@ -19541,218 +23416,9 @@ namespace tsl {
                         }
                     }
 
-                    // Process notification files every 300ms (the lock only when it is due)
-                    if (armTicksToNs(nowTick - lastNotifCheck) >= 300'000'000ULL) {
-                        std::lock_guard<std::mutex> jsonLock(notificationJsonMutex);
-                        if (!powerOffPending.load(std::memory_order_acquire)) {
-                            lastNotifCheck = nowTick;
-
-                            DIR* dir = opendir(ult::NOTIFICATIONS_PATH.c_str());
-                            if (dir) {
-
-                                if (ult::useNotifications) {
-                                    static u32 seenGeneration = UINT32_MAX;
-                                    const u32 curGen = notificationGeneration.load(std::memory_order_acquire);
-                                    const bool firstPoll = (seenGeneration != curGen);
-                                    if (firstPoll) seenGeneration = curGen;
-                                    const std::string& notifPath = ult::NOTIFICATIONS_PATH;
-
-                                    if (!firstPoll && notification && notification->activeCount() >= maxNotifications) {
-                                        closedir(dir);
-                                    } else {
-
-                                        // ── Single-pass: stat + JSON read + top-N insertion ─────────────
-                                        // No candidates vector — filenames never heap-copied unless they
-                                        // beat the current worst slot. Safe on small heap threads.
-                                        struct NotifData {
-                                            std::string fname, text, title;
-                                            struct timespec mtime;
-                                            int priority, fontSize;
-                                            int duration = 0;
-                                            bool showTime;
-                                            bool silent = false;   // "silent": no sound
-                                            std::string alignment;
-                                            std::string splitTypeStr; // "char"/"word" explicit, empty = auto
-                                            char timestamp[10] = {}; 
-                                        };
-                                        static NotifData topSlots[NotificationPrompt::MAX_VISIBLE];
-                                        static int topCount = 0;
-                                        topCount = 0;
-
-                                        const int activeNow   = notification ? notification->activeCount() : 0;
-                                        const int slotsWanted = firstPoll
-                                            ? (maxNotifications - activeNow)
-                                            : 1;
-
-                                        auto isBetter = [](const NotifData& a, const NotifData& b) noexcept {
-                                            if (a.priority != b.priority) return a.priority > b.priority;
-                                            if (a.mtime.tv_sec  != b.mtime.tv_sec)  return a.mtime.tv_sec  < b.mtime.tv_sec;
-                                            return a.mtime.tv_nsec < b.mtime.tv_nsec;
-                                        };
-
-                                        static std::string fullPath;
-                                        struct dirent* entry;
-
-                                        while ((entry = readdir(dir)) != nullptr) {
-                                            if (entry->d_type != DT_REG) continue;
-
-                                            const char*  fname = entry->d_name;
-                                            const size_t len   = strlen(fname);
-
-                                            if (len <= 7 || strcmp(fname + len - 7, ".notify") != 0)
-                                                continue;
-
-                                            if (notification && notification->hasActiveFile(fname))
-                                                continue;
-                                            
-                                            // ── Flag check: suppress & delete if {APP_NAME}.flag exists ──────
-                                            {
-                                                const char* dash = strchr(fname, '-');
-                                                if (dash) {
-                                                    static std::string flagPath;
-                                                    flagPath  = ult::NOTIFICATIONS_FLAGS_PATH;
-                                                    flagPath.append(fname, dash - fname);  // extract APP_NAME
-                                                    flagPath += ".flag";
-                                            
-                                                    if (ult::isFile(flagPath)) {
-                                                        fullPath  = notifPath;
-                                                        fullPath += fname;
-                                                        remove(fullPath.c_str());
-                                                        continue;
-                                                    }
-                                                }
-                                            }
-                                            // ── End flag check ────────────────────────────────────────────────
-                                            
-                                            fullPath  = notifPath;
-                                            fullPath += fname;
-                                            
-                                            struct stat fileStat;
-                                            struct timespec mtime = {0, 0};
-                                            const bool haveTime = stat(fullPath.c_str(), &fileStat) == 0;
-                                            if (haveTime) mtime = fileStat.st_mtim;
-
-                                            std::unique_ptr<ult::json_t, ult::JsonDeleter> r(
-                                                ult::readJsonFromFile(fullPath), ult::JsonDeleter());
-                                            if (!r) continue;
-
-                                            cJSON* cr = reinterpret_cast<cJSON*>(r.get());
-
-                                            const cJSON* textObj = cJSON_GetObjectItemCaseSensitive(cr, "text");
-                                            if (!cJSON_IsString(textObj) || !textObj->valuestring || !textObj->valuestring[0])
-                                                continue;
-
-                                            // Waited unseen past its grace (live, the default): dropped
-                                            if (notificationIsStale(cJSON_GetObjectItemCaseSensitive(cr, "live"), fname,
-                                                                    notifWatchTick, notifWatchTime, haveTime, mtime.tv_sec)) {
-                                                remove(fullPath.c_str());
-                                                continue;
-                                            }
-
-                                            const cJSON* priorityObj = cJSON_GetObjectItemCaseSensitive(cr, "priority");
-
-                                            NotifData nd;
-                                            nd.priority = cJSON_IsNumber(priorityObj) ? (int)priorityObj->valuedouble : 20;
-                                            nd.mtime    = mtime;
-
-                                            // Prune before copying strings — skip heap allocs for non-qualifiers.
-                                            if (topCount == slotsWanted) {
-                                                if (!isBetter(nd, topSlots[topCount - 1])) continue;
-                                            }
-
-                                            const cJSON* titleObj    = cJSON_GetObjectItemCaseSensitive(cr, "title");
-                                            const cJSON* fontSizeObj = cJSON_GetObjectItemCaseSensitive(cr, "font_size");
-                                            const cJSON* durationObj = cJSON_GetObjectItemCaseSensitive(cr, "duration");
-                                            const cJSON* showTimeObj = cJSON_GetObjectItemCaseSensitive(cr, "show_time");
-                                            const cJSON* alignmentObj = cJSON_GetObjectItemCaseSensitive(cr, "alignment");
-                                            const cJSON* splitTypeObj = cJSON_GetObjectItemCaseSensitive(cr, "split_type");
-                                            const cJSON* silentObj    = cJSON_GetObjectItemCaseSensitive(cr, "silent");
-
-                                            // Shown time: when the file was written (like a phone's post time), so
-                                            // one that waited while the overlay was closed keeps its own time. Both
-                                            // are POSIX UTC (libnx fsdev), formatted the same way. Without a time, or
-                                            // with one ahead of the clock, show() stamps the current time.
-                                            if (haveTime && mtime.tv_sec <= time(nullptr))
-                                                ult::formatTimestamp(mtime.tv_sec, nd.timestamp, sizeof(nd.timestamp));
-                                            nd.showTime = !(cJSON_IsString(showTimeObj) && showTimeObj->valuestring && strcmp(showTimeObj->valuestring, ult::FALSE_STR.c_str()) == 0);
-                                            // "silent": "true" (or true): shown without the notification sound
-                                            nd.silent   = cJSON_IsTrue(silentObj) ||
-                                                          (cJSON_IsString(silentObj) && silentObj->valuestring && strcmp(silentObj->valuestring, ult::TRUE_STR.c_str()) == 0);
-                                            nd.fname    = fname;
-                                            nd.text     = textObj->valuestring;
-                                            nd.title    = (cJSON_IsString(titleObj) && titleObj->valuestring) ? titleObj->valuestring : "";
-                                            nd.fontSize = cJSON_IsNumber(fontSizeObj) ? std::clamp((int)fontSizeObj->valuedouble, 8, 48)
-                                                                                      : (nd.title.empty() ? 26 : 24);
-                                            nd.duration = cJSON_IsNumber(durationObj)
-                                                ? ((int)durationObj->valuedouble == 0 ? -1 : std::clamp((int)durationObj->valuedouble, 500, 30000))
-                                                : 0;
-
-                                            const bool alignmentExplicit = cJSON_IsString(alignmentObj) && alignmentObj->valuestring && alignmentObj->valuestring[0];
-                                            nd.alignment = alignmentExplicit ? alignmentObj->valuestring
-                                                                             : (nd.title.empty() ? "" : ult::LEFT_STR);
-                                            // Pass the explicit split_type through; unset = auto
-                                            nd.splitTypeStr = (cJSON_IsString(splitTypeObj) && splitTypeObj->valuestring)
-                                                              ? splitTypeObj->valuestring : "";
-
-                                            int pos = topCount;
-                                            while (pos > 0 && isBetter(nd, topSlots[pos - 1])) --pos;
-
-                                            if (pos < slotsWanted) {
-                                                if (topCount < slotsWanted) ++topCount;
-                                                for (int i = topCount - 1; i > pos; --i)
-                                                    topSlots[i] = std::move(topSlots[i - 1]);
-                                                topSlots[pos] = std::move(nd);
-                                            }
-                                        }
-                                        closedir(dir);
-
-                                        // ── Dispatch ────────────────────────────────────────────────────
-                                        if (notification) {
-                                            for (int i = 0; i < topCount; ++i) {
-                                                if (notification->activeCount() >= maxNotifications) break;
-                                                const NotifData& nd = topSlots[i];
-                                                // Resume: stagger expiry so earlier slots fade first.
-                                                // Slot 0 of N loses (N-1) seconds, slot 1 loses (N-2), …, last loses 0.
-                                                const int baseDuration = nd.duration > 0 ? nd.duration : 4000;
-                                                const u32 duration = nd.duration == -1 ? 0u
-                                                    : (firstPoll && topCount > 1)
-                                                        ? static_cast<u32>(std::max(500, baseDuration - (topCount - 1 - i) * 200))
-                                                        : static_cast<u32>(baseDuration);
-                                                notification->show(nd.text, nd.fontSize, nd.priority,
-                                                                   nd.fname, nd.title, duration,
-                                                                   false, firstPoll, nd.showTime,
-                                                                   nd.alignment,
-                                                                   nd.splitTypeStr,
-                                                                   nd.timestamp,
-                                                                   nd.silent);
-                                            }
-                                        }
-
-                                    } // end dispatch branch
-
-                                } else {
-                                    // Notifications disabled: delete all .notify files.
-                                    struct dirent* entry;
-                                    static std::string fullPath;
-
-                                    while ((entry = readdir(dir)) != nullptr) {
-                                        if (entry->d_type != DT_REG) continue;
-
-                                        const char*  fname = entry->d_name;
-                                        const size_t len   = strlen(fname);
-
-                                        if (len > 7 && strcmp(fname + len - 7, ".notify") == 0) {
-                                            fullPath.clear();
-                                            fullPath = ult::NOTIFICATIONS_PATH;
-                                            fullPath.append(fname, len);
-                                            remove(fullPath.c_str());
-                                        }
-                                    }
-                                    closedir(dir);
-                                }
-                            }
-                        }
-                    }
+                    // Process notification files every 300ms, live ones' every 100 ms on Switch 2
+                    // (the lock only when one is due)
+                    pollNotificationFiles(nowTick, lastNotifCheck, notifWatchTick, notifWatchTime);
                     
                     // Combine inputs from both controllers
                     const u64 kDown_p1 = padGetButtonsDown(&pad_p1);
@@ -19851,57 +23517,7 @@ namespace tsl {
                     }
                     #endif
                     
-                    // KEY_MINUS: dismiss topmost notification, consume key
-                    // Fires whether overlay is open or hidden.
-                    // Skipped if MINUS is (part of) a launch combo, or if
-                    // other buttons are also held (which means it's mid-combo).
-                    if ((shData->keysDown & KEY_MINUS)
-                        && !(shData->keysHeld & ~KEY_MINUS & ALL_KEYS_MASK)
-                        && tsl::cfg::launchCombo  != KEY_MINUS
-                        && tsl::cfg::launchCombo2 != KEY_MINUS
-                        && notification && notification->isActive()) {
-                        notification->dismissFront();
-                        shData->keysDown &= ~KEY_MINUS;
-                        shData->keysHeld &= ~KEY_MINUS;
-                    }
-
-                    // KEY_MINUS: hold 3s to toggle notifications
-                    if (ult::useNotificationsHotkey && tsl::cfg::launchCombo  != KEY_MINUS
-                                                    && tsl::cfg::launchCombo2 != KEY_MINUS) {
-                        const bool minusAlone = (shData->keysHeld & KEY_MINUS)
-                                             && !(shData->keysHeld & ~KEY_MINUS & ALL_KEYS_MASK);
-                        if (minusAlone) {
-                            if (!minusHoldArmed) {
-                                minusHoldArmed     = true;
-                                minusHoldStartTick = nowTick;
-                            } else if (armTicksToNs(nowTick - minusHoldStartTick) >= 3'000'000'000ULL) {
-                                minusHoldArmed = false;
-                                ult::useNotifications = !ult::useNotifications;
-                                ult::setIniFileValue(
-                                    ult::ULTRAHAND_CONFIG_INI_PATH,
-                                    ult::ULTRAHAND_PROJECT_NAME,
-                                    "notifications",
-                                    ult::useNotifications ? ult::TRUE_STR : ult::FALSE_STR
-                                );
-                                if (ult::useNotifications) {
-                                    if (!ult::isFile(ult::NOTIFICATIONS_FLAG_FILEPATH)) {
-                                        if (FILE* f = std::fopen(ult::NOTIFICATIONS_FLAG_FILEPATH.c_str(), "w"))
-                                            std::fclose(f);
-                                    }
-                                    if (notification)
-                                        notification->show(ult::NOTIFY_HEADER + ult::API_NOTIFICATIONS_ENABLED, 22, 0);
-                                } else {
-                                    ult::deleteFileOrDirectory(ult::NOTIFICATIONS_FLAG_FILEPATH);
-                                    if (notification)
-                                        notification->show(ult::NOTIFY_HEADER + ult::API_NOTIFICATIONS_DISABLED, 22, 0);
-                                }
-                                shData->keysDown &= ~KEY_MINUS;
-                                shData->keysHeld &= ~KEY_MINUS;
-                            }
-                        } else {
-                            minusHoldArmed = false;
-                        }
-                    }
+                    handleMinusKey(shData, nowTick, minusHoldArmed, minusHoldStartTick);
 
                     // Check main launch combo first (highest priority)
                     if ((((shData->keysHeld & tsl::cfg::launchCombo) == tsl::cfg::launchCombo) && shData->keysDown & tsl::cfg::launchCombo)) {
@@ -19947,298 +23563,11 @@ namespace tsl {
                         mainComboHasTriggered.store(true, std::memory_order_release);
                         ult::updateMenuCombos = false;
                     }
-                    else if (ult::overlayLaunchRequested.load(std::memory_order_acquire) && !ult::runningInterpreter.load(std::memory_order_acquire) && ult::settingsInitialized.load(std::memory_order_acquire) && (nowNs - startNs) >= FAST_SWAP_THRESHOLD_NS) {
-                        std::string requestedPath, requestedArgs;
-                        
-                        // Get the request data safely
-                        {
-                            std::lock_guard<std::mutex> lock(ult::overlayLaunchMutex);
-                            requestedPath = ult::requestedOverlayPath;
-                            requestedArgs = ult::requestedOverlayArgs;
-                            ult::overlayLaunchRequested.store(false, std::memory_order_release);
-                        }
-                        
-                        if (!requestedPath.empty()) {
-
-                            const std::string overlayFileName = ult::getNameFromPath(requestedPath);
-                            
-                            // Set overlay state for ovlmenu.ovl
-        
-                            // OPTIMIZED: Batch INI file writes
-                            {
-                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, ult::IN_OVERLAY_STR, ult::TRUE_STR);
-                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, "to_packages", ult::TRUE_STR);
-                            }
-        
-                            // Reset navigation state variables (these control slide navigation)
-                            ult::allowSlide.store(false, std::memory_order_release);
-                            ult::unlockedSlide.store(false, std::memory_order_release);
-
-                            // Launch the overlay using the same mechanism as key combos
-                            tsl::setNextOverlay(requestedPath, requestedArgs+" --direct");
-                            fireLaunch();
-                            return;
-                        }
-                    }
                 #endif
-                    // Check overlay key combos (only when overlay is not open, keys are pressed, and not conflicting with main combos)
-                    else if (shData->keysDown != 0 && ult::useLaunchCombos) {
-                        if (shData->keysHeld != tsl::cfg::launchCombo) {
-                            // Lookup both path and optional mode launch args
-                            const auto comboInfo = tsl::hlp::getEntryForKeyCombo(shData->keysHeld);
-                            const std::string& overlayPath = comboInfo.path;
-                            
-                    
-                    #if IS_LAUNCHER_DIRECTIVE
-                            if (!overlayPath.empty() && (shData->keysHeld) && !ult::runningInterpreter.load(std::memory_order_acquire) && ult::settingsInitialized.load(std::memory_order_acquire) && (armTicksToNs(nowTick) - startNs) >= FAST_SWAP_THRESHOLD_NS) {
-                    #else
-                            if (!overlayPath.empty() && (shData->keysHeld) && (nowNs - startNs) >= FAST_SWAP_THRESHOLD_NS) {
-                    #endif
-
-                                const std::string& modeArg = comboInfo.launchArg;
-                                const std::string overlayFileName = ult::getNameFromPath(overlayPath);
-                    
-                                // Overlay file must actually exist before any support checks,
-                                // otherwise usingLNY2() (which returns false when fopen fails)
-                                // would misreport a missing overlay as AMS-incompatible.
-                                if (!ult::isFile(overlayPath)) {
-                                    if (tsl::notification) {
-                                        tsl::notification->showNow(ult::NOTIFY_HEADER+ult::OVERLAY_DOES_NOT_EXIST, 22);
-                                    }
-                                    continue;
-                                }
-                    
-                                // Check HOS21 support before doing anything
-                                if (requiresLNY2 && !usingLNY2(overlayPath)) {
-                                    // Skip launch if not supported
-                                    const auto forceSupportStatus = ult::parseValueFromIniSection(
-                                        ult::OVERLAYS_INI_FILEPATH, overlayFileName, "force_support");
-                                    if (forceSupportStatus != ult::TRUE_STR) {
-                                        if (tsl::notification) {
-                                            tsl::notification->showNow(ult::NOTIFY_HEADER+ult::INCOMPATIBLE_WARNING, 22);
-                                        }
-                                        continue;
-                                    }
-                                }
-
-                                // hideHidden check
-                                if (hideHidden) {
-                                    const auto hideStatus = ult::parseValueFromIniSection(
-                                        ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::HIDE_STR);
-                                    if (hideStatus == ult::TRUE_STR) {
-                                        shData->keysDownPending |= shData->keysDown;
-                                        continue;
-                                    }
-                                }
-        
-                                #if IS_STATUS_MONITOR_DIRECTIVE
-                                isRendering = false;
-                                leventSignal(&renderingStopEvent);
-                                #endif
-
-                                // A launch-combo-driven overlay switch is about to happen (every
-                                // branch below ends in fireLaunch()). This always abandons any
-                                // pending Ultrahand "open" return context — only a plain back-out
-                                // (B) from a directly-opened overlay restores it; a combo switch
-                                // is treated like a normal, unrelated overlay launch.
-                                //
-                                // The original "open" launch (see the overlayLaunchRequested
-                                // consumption block above) also wrote IN_OVERLAY_STR/to_packages
-                                // into the config INI so a *plain* return would land on the
-                                // Packages tab as a fallback. Those two are a separate, older
-                                // mechanism from our own flag file, but they represent the same
-                                // "still expecting to come back to something" state, so they must
-                                // be disarmed together — otherwise a combo diversion to an
-                                // unrelated overlay leaves them stale, and whenever ovlmenu.ovl
-                                // next boots for any reason at all it force-lands on the Packages
-                                // tab. Any of case 1 / case 2 / the self-return branch below that
-                                // legitimately wants ovlmenu.ovl as its target re-sets these to
-                                // TRUE itself, later in this same block, so clearing here first is
-                                // safe and doesn't fight a genuine combo-return-to-ovlmenu.
-                                if (ult::isFile(ult::OPEN_RETURN_CONTEXT_FILEPATH))
-                                    ult::deleteFileOrDirectory(ult::OPEN_RETURN_CONTEXT_FILEPATH);
-                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
-                                    ult::ULTRAHAND_PROJECT_NAME, ult::IN_OVERLAY_STR, ult::FALSE_STR);
-                                ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
-                                    ult::ULTRAHAND_PROJECT_NAME, "to_packages", ult::FALSE_STR);
-                    
-                                // Exited (waiting on a notification): the same combo launches it again
-                                const bool comboReturns = !exitWaitingOnNotification.load(std::memory_order_acquire);
-                    #if !IS_LAUNCHER_DIRECTIVE
-                                if (comboReturns && lastOverlayFilename == overlayFileName && lastOverlayMode == modeArg) {
-                                    // Opt-in: return to the overlay's OWN main menu instead of
-                                    // ovlmenu. Relaunch this same overlay with no mode arg (so it
-                                    // boots its default/menu Gui) and --lastSelectedItem <label>
-                                    // so the cursor lands on the row for the mode we were just in.
-                                    // The label is mapped from modeArg via this overlay's
-                                    // mode_args/mode_labels lists in overlays.ini.
-                                    if (comboReturnToSelfMenu.load(std::memory_order_acquire)) {
-                                        std::string selfLabel;
-                                        {
-                                            const std::string argsList = ult::parseValueFromIniSection(
-                                                ult::OVERLAYS_INI_FILEPATH, overlayFileName, "mode_args");
-                                            const std::string labelsList = ult::parseValueFromIniSection(
-                                                ult::OVERLAYS_INI_FILEPATH, overlayFileName, "mode_labels");
-                                            const auto args   = ult::splitIniList(argsList);
-                                            const auto labels = ult::splitIniList(labelsList);
-                                            for (size_t i = 0; i < args.size() && i < labels.size(); ++i) {
-                                                if (args[i] == modeArg) { selfLabel = labels[i]; break; }
-                                            }
-                                        }
-                                        // Relaunch ourselves exactly like a fresh (non-ovlmenu) combo
-                                        // launch: no IN_OVERLAY write here (the normal launch path only
-                                        // sets that for ovlmenu.ovl), so no stale flag is left behind.
-                                        std::string selfArgs = "--direct";
-                                        if (!selfLabel.empty()) {
-                                            // Quote multi-word labels (e.g. "FPS Counter") so the arg
-                                            // parser treats them as one token, matching how the in-mode
-                                            // handleInput exits emit --lastSelectedItem.
-                                            if (selfLabel.find(' ') != std::string::npos)
-                                                selfArgs += " --lastSelectedItem '" + selfLabel + "'";
-                                            else
-                                                selfArgs += " --lastSelectedItem " + selfLabel;
-                                        }
-                                        tsl::setNextOverlay(overlayPath, selfArgs);
-                                        fireLaunch();
-                                        return;
-                                    }
-                                    ult::setIniFileValue(
-                                        ult::ULTRAHAND_CONFIG_INI_PATH,
-                                        ult::ULTRAHAND_PROJECT_NAME,
-                                        ult::IN_OVERLAY_STR,
-                                        ult::TRUE_STR
-                                    );
-                                    // If this overlay is hidden, always route the returning
-                                    // ovlmenu to the hidden page — hidden overlays are never
-                                    // visible on the normal page so the hidden page is always
-                                    // the correct destination regardless of launch origin.
-                                    {
-                                        const auto hideStatus = ult::parseValueFromIniSection(
-                                            ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::HIDE_STR);
-                                        if (hideStatus == ult::TRUE_STR) {
-                                            ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
-                                                ult::ULTRAHAND_PROJECT_NAME,
-                                                ult::IN_HIDDEN_OVERLAY_STR, ult::TRUE_STR);
-                                        }
-                                    }
-                                    tsl::setNextOverlay(returnOverlayPath,
-                                        "--direct --comboReturn --comboReturnFrom " + overlayFileName);
-                                    fireLaunch();
-                                    return;
-                                }
-                    #else
-                                // Case 1 — overlay/mode match (quick-launch, status-monitor, etc.)
-                                if (comboReturns && lastOverlayFilename == overlayFileName && lastOverlayMode == modeArg) {
-                                    ult::setIniFileValue(
-                                        ult::ULTRAHAND_CONFIG_INI_PATH,
-                                        ult::ULTRAHAND_PROJECT_NAME,
-                                        ult::IN_OVERLAY_STR,
-                                        ult::TRUE_STR
-                                    );
-                                    // If this overlay is hidden, route the returning ovlmenu to
-                                    // the hidden page — set only here (combo-return path), never
-                                    // on fresh launch, so a plain exit never leaves the flag dirty.
-                                    {
-                                        const auto hideStatus = ult::parseValueFromIniSection(
-                                            ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::HIDE_STR);
-                                        if (hideStatus == ult::TRUE_STR) {
-                                            ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH,
-                                                ult::ULTRAHAND_PROJECT_NAME,
-                                                ult::IN_HIDDEN_OVERLAY_STR, ult::TRUE_STR);
-                                        }
-                                    }
-                                    // Build return args. When this overlay was launched in
-                                    // --package mode (e.g. "ovlmenu.ovl --package My Pkg"),
-                                    // the new ovlmenu process must also know which package to
-                                    // return to — append --comboReturnPackage so main() sets
-                                    // to_packages=true and comboReturnPackageName correctly.
-                                    std::string case1Args = "--direct --comboReturn --comboReturnFrom " + overlayFileName;
-                                    {
-                                        static const std::string pkgPfx1 = "--package ";
-                                        if (modeArg.rfind(pkgPfx1, 0) == 0) {
-                                            case1Args += " --comboReturnPackage " + modeArg.substr(pkgPfx1.size());
-                                        }
-                                    }
-                                    tsl::setNextOverlay(returnOverlayPath, case1Args);
-                                    fireLaunch();
-                                    return;
-                                }
-                                // Case 2 — UI-navigated package match.
-                                // Do NOT guard on lastOverlayFilename == overlayFileName: it is
-                                // cleared to "" during the overlays-page build so that check
-                                // always fails inside IS_LAUNCHER.
-                                {
-                                    static const std::string pkgPrefix = "--package ";
-                                    if (comboReturns && !modeArg.empty() && modeArg.rfind(pkgPrefix, 0) == 0) {
-                                        const std::string comboPackagePath = modeArg.substr(pkgPrefix.size());
-                                        // lastOpenPackagePath always ends with '/' (e.g. "sdmc:/…/FolderName/").
-                                        // getNameFromPath returns "" for trailing-slash paths, so strip it first.
-                                        const std::string strippedPkg = (!lastOpenPackagePath.empty() && lastOpenPackagePath.back() == '/')
-                                            ? lastOpenPackagePath.substr(0, lastOpenPackagePath.size() - 1)
-                                            : lastOpenPackagePath;
-                                        if (!strippedPkg.empty() &&
-                                            ult::getNameFromPath(strippedPkg) == comboPackagePath) {
-
-                                            ult::setIniFileValue(
-                                                ult::ULTRAHAND_CONFIG_INI_PATH,
-                                                ult::ULTRAHAND_PROJECT_NAME,
-                                                ult::IN_OVERLAY_STR,
-                                                ult::TRUE_STR
-                                            );
-                                            // If the package was on the hidden page, preserve that
-                                            // so the new ovlmenu boots into hidden-packages mode.
-                                            if (ult::inHiddenMode.load(std::memory_order_acquire)) {
-                                                ult::setIniFileValue(
-                                                    ult::ULTRAHAND_CONFIG_INI_PATH,
-                                                    ult::ULTRAHAND_PROJECT_NAME,
-                                                    ult::IN_HIDDEN_PACKAGE_STR,
-                                                    ult::TRUE_STR
-                                                );
-                                            }
-                                            // Pass the folder name via argv; main() writes
-                                            // to_packages=true and sets comboReturnPackageName.
-                                            tsl::setNextOverlay(returnOverlayPath,
-                                                "--direct --comboReturn --comboReturnPackage " + comboPackagePath);
-                                            fireLaunch();
-                                            return;
-                                        }
-                                    }
-                                }
-                    #endif
-                                
-                                // Compose launch args
-                                std::string finalArgs;
-                                if (!modeArg.empty()) {
-                                    finalArgs = modeArg;
-                                } else {
-                                    // Only check overlay-specific launch args for non-ovlmenu entries
-                                    if (overlayFileName.compare("ovlmenu.ovl") != 0) {
-                                        // OPTIMIZED: Single INI read for both values
-                                        const std::string useArgs = ult::parseValueFromIniSection(ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::USE_LAUNCH_ARGS_STR);
-                                        const std::string launchArgs = ult::parseValueFromIniSection(ult::OVERLAYS_INI_FILEPATH, overlayFileName, ult::LAUNCH_ARGS_STR);
-                                        
-                                        if (useArgs == ult::TRUE_STR) {
-                                            finalArgs = launchArgs;
-                                            ult::removeQuotes(finalArgs);
-                                        }
-                                    }
-                                }
-                                if (finalArgs.empty()) {
-                                    finalArgs = "--direct";
-                                } else {
-                                    finalArgs += " --direct";
-                                }
-        
-                                if (overlayFileName.compare("ovlmenu.ovl") == 0) {
-                                    finalArgs += " --comboReturn";
-                                    ult::setIniFileValue(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME, ult::IN_OVERLAY_STR, ult::TRUE_STR);
-                                }
-
-                                tsl::setNextOverlay(overlayPath, finalArgs);
-                                fireLaunch();
-                                return;
-                            }
-                        }
+                    else {
+                        const int launch = pollLaunchRequests(shData, nowNs, startNs);
+                        if (launch == 1) return;
+                        if (launch == 2) continue;
                     }
                 //#endif
                     
@@ -20267,6 +23596,10 @@ namespace tsl {
                             // GUI to release foreground (if held) so HID returns to the
                             // background title.  Consumed by process_home_foreground_release().
                             homeButtonPressedInGame.store(true, std::memory_order_release);
+                        } else if (idx == WaiterObject_PowerButton && disableHiding) {
+                            // Game session: the player GUI may pause the game before sleep
+                            // (UltraGB: process_power_pause()).
+                            powerButtonPressedInGame.store(true, std::memory_order_release);
                         }
                     }
         #endif
@@ -20279,26 +23612,8 @@ namespace tsl {
                         #else
                             ult::glass::screenChanged(shData->overlayOpen);   // (still open here: it stays up)
                         #endif
-                            ult::wallpaperAdjustSpread.store(false, std::memory_order_release);   // a game may come to the front
-                            {
-                                // Write current tick so sysmodules can compare against their
-                                // own tid-change tick to detect HOME pressed during loading.
-                                FILE* f = fopen("/config/ultrahand/flags/HOME_EVENT.flag", "w");
-                                if (f) {
-                                    char tick[17];   // (snprintf + fputs: no FILE printf engine)
-                                    snprintf(tick, sizeof(tick), "%016llX", (unsigned long long)svcGetSystemTick());
-                                    fputs(tick, f);
-                                    fclose(f);
-                                }
-                            }
-                            {
-                                // Wake sys-tune (if running): the system changes the game's volume
-                                // right after a HOME press. Connect and close at once: it never waits
-                                // on sys-tune (fails at once when the port isn't there or is full).
-                                Handle port = INVALID_HANDLE;
-                                if (R_SUCCEEDED(svcConnectToNamedPort(&port, "tunehome")))
-                                    svcCloseHandle(port);
-                            }
+                            writeHomeEventFlag();
+                            wakeSysTune();
                             // If the overlay stays open across this HOME transition
                             // (disableHiding game sessions), am will re-arm the newly
                             // focused applet's input (qlaunch on game→HOME, the game on
@@ -20345,6 +23660,7 @@ namespace tsl {
 
 
                         case WaiterObject_CaptureButton:
+                            wakeSysTune();   // (a screenshot: the system fades the game's volume down and back up)
                             if (screenshotsAreDisabled) {
                                 eventClear(&captureButtonPressEvent);
                                 break;
@@ -20409,6 +23725,9 @@ namespace tsl {
         // Best-effort: if PSC init fails, just exits — the sleep gate becomes a
         // no-op and the overlay behaves as it did before this mechanism existed.
         static void backgroundSleepPoller(void* /*args*/) {
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            return;
+        #endif
             constexpr PscPmModuleId kModuleId = (PscPmModuleId)0x5453;
 
             if (R_FAILED(pscmInitialize()))
@@ -20504,6 +23823,15 @@ namespace tsl {
         // Dedicated thread for haptic feedback. Calls the blocking standalone
         // rumble functions directly — no timer state machine needed.
         static void backgroundHapticsPoller(void* /*args*/) {
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // HID belongs to the backend's host thread (vi2_backend.cpp), opened before
+            // Ultrahand starts but retried if that failed: rumble only once it is open.
+            while (!uhBackendHidReady()) {
+                if (feedbackPollerStop.load(std::memory_order_acquire))
+                    return;
+                svcSleepThread(50'000'000ULL);
+            }
+        #endif
             // Initialize haptics once on thread start — equivalent to the call that
             // lived in backgroundEventPoller before haptics moved to their own thread.
             // Ensures cachedHandheldStyle/cachedPlayer1Style are valid before the
@@ -20596,13 +23924,17 @@ namespace tsl {
         // Dedicated thread for audio playback. Sleeps until signalled; audio calls
         // may block freely without affecting haptic timing.
         static void backgroundSoundPoller(void* /*args*/) {
-            while (!feedbackPollerStop.load(std::memory_order_acquire)) {
+            while (true) {
 
                 leventWait(&soundEvent, UINT64_MAX);
                 leventClear(&soundEvent);
 
-                if (feedbackPollerStop.load(std::memory_order_acquire)) break;
-                if (ult::launchingOverlay.load(std::memory_order_acquire))  break;
+                // Read before the sounds, acted on after them (as the haptics thread does). The
+                // close sound is asked for right before one of these is set. With every thread on
+                // one core this thread had played it by then; on another core it may only now be
+                // waking up, and leaving here at once dropped it.
+                const bool stopping  = feedbackPollerStop.load(std::memory_order_acquire);
+                const bool launching = ult::launchingOverlay.load(std::memory_order_acquire);
 
                 if (!ult::useSoundEffects || disableSound.load(std::memory_order_acquire)) {
                     triggerNavigationSound.store(false, std::memory_order_release);
@@ -20616,8 +23948,14 @@ namespace tsl {
                     triggerNotificationSound.store(false, std::memory_order_release);
                     triggerMainSettingsSound.store(false, std::memory_order_release);
                     triggerHoldSound.store(false, std::memory_order_release);
+                    if (stopping || launching) break;
                     continue;
                 }
+
+                // An overlay's first sound (the close sound of the one before, on the way back to
+                // the menu) can come before the input thread has started audio: wait for that
+                for (int i = 0; i < 400 && !soundStartupDone.load(std::memory_order_acquire); ++i)
+                    svcSleepThread(5'000'000ULL);
 
                 if (reloadIfDockedChangedNow.exchange(false, std::memory_order_acq_rel))
                     ult::Audio::reloadIfDockedChanged();
@@ -20665,6 +24003,9 @@ namespace tsl {
 
                 if (pendingCount == 1) ult::Audio::playSound(pending[0]);
                 else if (pendingCount > 1) ult::Audio::playSounds(pending, static_cast<uint32_t>(pendingCount));
+
+                // Only once every pending sound has been handed over (Audio::exit lets it play out)
+                if (stopping || launching) break;
             }
         }
     }
@@ -20731,6 +24072,14 @@ namespace tsl {
 
     
     __attribute__((noinline)) inline void setNextOverlay(const std::string& ovlPath, std::string origArgs) {
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // Switch 2: refuse anything that is not a Switch 2 build (the loader falls back to the menu)
+        if (!usingULTR2(ovlPath)) {
+            if (tsl::notification)
+                tsl::notification->showNow(ult::NOTIFY_HEADER+ult::SWITCH2_INCOMPATIBLE, 22);
+            return;
+        }
+    #endif
         std::lock_guard lk(setNextOverlayMutex);
         char buffer[1024];
         char* p       = buffer;
@@ -20785,6 +24134,11 @@ namespace tsl {
             memcpy(p, " --skipCombo", 12); p += 12;
         }
     
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // Switch 2 tracks no title in the poller (see backgroundEventPoller): the title passed
+        // on is the one running now
+        ult::lastTitleID = ult::getTitleIdAsString();
+    #endif
         if ((p + 17) < bufferEnd) {
             memcpy(p, " --foregroundFix ", 17); p += 17;
             if (p < bufferEnd) {
@@ -20805,7 +24159,11 @@ namespace tsl {
         if (p >= bufferEnd) p = bufferEnd;
         *p = '\0';
     
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        uhBackendSetNextOverlay(ovlPath.c_str(), buffer);
+    #else
         envSetNextLoad(ovlPath.c_str(), buffer);
+    #endif
     }
     
     
@@ -21086,22 +24444,28 @@ namespace tsl {
         eventCreate(&shData.comboEvent, false);
         ueventCreate(&eventPollerStopEvent, false); // before the input thread starts; stays set once signalled (exit only)
 
+        // (Switch 2: on the system's cores, never the game's; see plugin_cores.h)
         Thread backgroundHapticsThread;
-        threadCreate(&backgroundHapticsThread, impl::backgroundHapticsPoller, nullptr, nullptr, 0x1000, 0x2c, -2);
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // (more stack: on Switch 2 the haptics setup also formats a log line)
+        pluginThreadCreate(&backgroundHapticsThread, impl::backgroundHapticsPoller, nullptr, nullptr, 0x2000, 0x2c);
+    #else
+        pluginThreadCreate(&backgroundHapticsThread, impl::backgroundHapticsPoller, nullptr, nullptr, 0x1000, 0x2c);
+    #endif
         threadStart(&backgroundHapticsThread);
 
         Thread backgroundSoundThread;
-        threadCreate(&backgroundSoundThread, impl::backgroundSoundPoller, nullptr, nullptr, 0x1000, 0x2c, -2);
+        pluginThreadCreate(&backgroundSoundThread, impl::backgroundSoundPoller, nullptr, nullptr, 0x1000, 0x2c);
         threadStart(&backgroundSoundThread);
 
         Thread backgroundEventThread;
-        threadCreate(&backgroundEventThread, impl::backgroundEventPoller, &shData, nullptr, 0x2000, 0x2c, -2);
+        pluginThreadCreate(&backgroundEventThread, impl::backgroundEventPoller, &shData, nullptr, 0x2000, 0x2c);
         threadStart(&backgroundEventThread);
 
         // PSC sleep/wake detection — dedicated thread, zero CPU between transitions
         ueventCreate(&sleepStopEvent, true); // auto-clear; used to wake poller on shutdown
         Thread backgroundSleepThread;
-        threadCreate(&backgroundSleepThread, impl::backgroundSleepPoller, nullptr, nullptr, 0x1000, 0x2c, -2);
+        pluginThreadCreate(&backgroundSleepThread, impl::backgroundSleepPoller, nullptr, nullptr, 0x1000, 0x2c);
         threadStart(&backgroundSleepThread);
         STARTUP_MARK("  pre-GUI: threads");
         
@@ -21231,9 +24595,18 @@ namespace tsl {
                     exitLaunching(); break;
                 }
                 
-                // Wait for events only if no active notification
+                // Wait for events only if no active notification. With one active on the first
+                // pass, look without waiting: the overlay opens only if the open event is set (a
+                // launch that should show it). A relaunch to stay hidden, e.g. the return to
+                // ovlmenu after an exit waited on a notification, can start with the next
+                // notification already up, and must keep it hidden.
+                bool openPending = false;
                 if (!(notification && notification->isActive())) {
                     svcWaitSynchronization(&index, handles, 2, UINT64_MAX);
+                } else if (firstLoop) {
+                    s32 pending = -1;
+                    if (R_SUCCEEDED(svcWaitSynchronization(&pending, handles, 2, 0)))
+                        openPending = (pending == 0);
                 }
             #if USING_LIVE_LOGGING_DIRECTIVE
                 if (firstWait) { firstWait = false; STARTUP_MARK("wait for open event"); }
@@ -21241,7 +24614,7 @@ namespace tsl {
                 eventClear(&notificationEvent);
                 eventClear(&shData.comboEvent);
                 
-                if ((notification && notification->isActive() && !firstLoop) || index == 1) {
+                if ((notification && notification->isActive() && !(firstLoop && openPending)) || index == 1) {
                     comboBreakout = false;
                     
                     while (shData.running.load(std::memory_order_acquire)) {
@@ -21305,6 +24678,11 @@ namespace tsl {
                         const bool fromTouch = feedbackFromTouch();
                     #if IS_LAUNCHER_DIRECTIVE
                         // ovlmenu: its first page, fresh, shown in place (no relaunch, no blink)
+                      #ifdef ULTRAHAND_OUNCE_BACKEND
+                        // Building the page takes longer than a notification stays with no new frame:
+                        // the screen went empty, then the notification and the menu came back
+                        uhBackendHoldPrompt(3000);
+                      #endif
                         if (overlay->reopenFresh()) {
                             // No sound, but show()'s click (Button / Touch Haptics, as the combo or
                             // swipe that asked for it), as any open
@@ -21322,6 +24700,9 @@ namespace tsl {
                             launchComboHasTriggered.store(true, std::memory_order_release); // for isolating sound effect
                             // Opens without a sound; its click follows Touch Haptics after a swipe
                             tsl::setNextOverlay(returnOverlayPath, fromTouch ? "--silentLaunch --touchLaunch" : "--silentLaunch");
+                        #ifdef ULTRAHAND_OUNCE_BACKEND
+                            uhBackendSetVisible(false);
+                        #endif
                             hlp::requestForeground(false);
                             break;
                         }
@@ -21344,6 +24725,9 @@ namespace tsl {
                                 tsl::setNextOverlay(returnOverlayPath);
                             }
                             
+                        #ifdef ULTRAHAND_OUNCE_BACKEND
+                            uhBackendSetVisible(false);
+                        #endif
                             hlp::requestForeground(false);
                             break;
                         }
@@ -21498,9 +24882,14 @@ namespace tsl {
                 }
     
                 if (shData.running.load(std::memory_order_acquire)) {
-                    if (!(notification && notification->isActive()))
+                    const bool notifUp = notification && notification->isActive();
+                    if (!notifUp)
                         overlay->clearScreen();
                     overlay->resetFlags();
+                #ifdef ULTRAHAND_OUNCE_BACKEND
+                    uhBackendSetPromptVisible(notifUp);   // (it stays on screen, see hide)
+                    uhBackendSetVisible(false);   // (the fade-out is over)
+                #endif
                     hlp::requestForeground(false);
                     shData.overlayOpen.store(false, std::memory_order_release);
                     // Events from while it was open (a swipe on the screen) are dropped; an open
@@ -21541,6 +24930,9 @@ namespace tsl {
             threadClose(&backgroundSleepThread);
             
             // Cleanup overlay resources
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            uhBackendSetVisible(false);
+        #endif
             hlp::requestForeground(false);
             overlay->exitScreen();
             overlay->exitServices();
@@ -21595,6 +24987,67 @@ namespace tsl::cfg {
 extern "C" void __libnx_init_time(void);
 
 extern "C" {
+#ifdef ULTRAHAND_OUNCE_BACKEND
+    void uhOunceInitServices(void) {
+        {
+            const Result plRc = plInitialize(PlServiceType_User);   // font data
+        #if VI_LOGGING
+            if (R_FAILED(plRc)) {
+                char line[64];
+                std::snprintf(line, sizeof(line), "[ultrahand] plInitialize failed rc=0x%08x\n", plRc);
+                uhBackendLog(line);
+            }
+        #else
+            (void)plRc;
+        #endif
+        }
+        (void)setsysInitialize();
+        (void)spsmInitialize();
+        if (R_SUCCEEDED(timeInitialize())) {
+            ult::readTimeZone();
+            timeExit();
+        }
+        #if USING_WIDGET_DIRECTIVE
+        ult::powerInit();
+        const Result tsRc = tsInitialize();   // the widget's temperatures
+    #if VI_LOGGING
+        if (R_FAILED(tsRc))
+            uhBackendLog("[ultrahand] tsInitialize failed\n");
+    #else
+        (void)tsRc;
+    #endif
+        #endif
+        (void)fsdevMountSdmc();
+        eventCreate(&tsl::notificationEvent, false);
+        tsl::notification = new tsl::NotificationPrompt();
+    }
+
+    void uhOunceExitServices(void) {
+        delete tsl::notification;
+        tsl::notification = nullptr;
+        eventClose(&tsl::notificationEvent);
+        ult::Audio::exit();
+        #if USING_WIDGET_DIRECTIVE
+        tsExit();
+        ult::powerExit();
+        #endif
+        spsmExit();
+        setsysExit();
+        plExit();
+        tsl::gfx::FontManager::cleanup();
+    }
+
+    // The overlay's main(), renamed below: the VI2 backend owns the process's main()
+    // (vi2_backend.cpp) and calls this one between its own start and stop.
+    int uhOunceOverlayMain(int argc, char* argv[]);
+
+    int ultrahandOunceMain(int argc, char* argv[]) {
+        uhOunceInitServices();
+        const int rc = uhOunceOverlayMain(argc, argv);
+        uhOunceExitServices();
+        return rc;
+    }
+#else
     
     u32 __nx_applet_type = AppletType_None;
     u32 __nx_fs_num_sessions = 1;
@@ -21677,7 +25130,14 @@ extern "C" {
         tsl::gfx::FontManager::cleanup();
     }
 
+#endif
 }
+#ifdef ULTRAHAND_OUNCE_BACKEND
+
+// An overlay's main() as on Switch 1, unchanged: it becomes uhOunceOverlayMain (declared
+// extern "C" above, which its definition keeps), run by ultrahandOunceMain.
+#define main uhOunceOverlayMain
+#endif
 
 //#pragma GCC diagnostic pop
 #endif
