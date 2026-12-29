@@ -87,7 +87,7 @@ An enhanced fork of [**libtesla**](https://github.com/WerWolv/libtesla) (origina
 - **Debug**: thread-safe timestamped logging via `USING_LOGGING_DIRECTIVE`
 
 ### Compatibility & Integration
-- Full drop-in replacement for libtesla. Existing Tesla overlays work without modification on Switch 1; Switch 2 needs a build of its own
+- Drop-in replacement for libtesla: the same `tsl::` API, so an existing Tesla overlay's code builds with it. libtesla itself has no Switch 2 version, so moving to libultrahand is how a Tesla overlay gets there
 - All overlays act as combo launchers for any overlay registered in Ultrahand's `overlays.ini`
 - Launch Recall: combo re-entry returns to the exact overlay/package previously launched
 - Ultrahand signature (`ULTR`, or `ULTR2` for Switch 2) embedded at link time to enable first-class Ultrahand integration

@@ -13,7 +13,7 @@ small JSON file. Nothing has to be linked: libultrahand is not needed on the wri
 Direct calls (`tsl::notification->...`) only show inside the calling overlay, and end when it
 closes. `.notify` files are shown by any libultrahand overlay, and a live one carries on
 from one overlay to the next. All existing calls and keys work as before: the new
-parameters have defaults, and the new keys are ignored by an older Ultrahand.
+parameters have defaults, and the new keys are ignored by an older Ultrahand (before 2.7.0).
 
 ## 1. Posting a notification
 
@@ -52,12 +52,12 @@ dismisses it), Ultrahand deletes its file.
 | `alignment` | `"left"`, `"center"`, `"right"` | center, or left with a title | Text alignment. |
 | `split_type` | `"word"` or `"char"` | auto | Where long lines wrap. |
 | `live` | bool or ms | true (3000 ms) | A live notification written more than this long before Ultrahand started is dropped unseen. `false` always shows it. |
-| `update` | bool | false | **New.** The notification follows its file while shown (live progress). See section 4. |
-| `scroll` | bool | false | **New.** A line too wide for the notification scrolls sideways instead of wrapping. See section 5. |
-| `live_timeout` | number (ms) | none | **New.** For a live (`update`) one: taken down (and its file deleted) when its text hasn't changed for this long, so a writer that stopped without finishing (a cancelled transfer) doesn't leave it up. 1000 to 600000. |
+| `update` | bool | false | **New in 2.7.0.** The notification follows its file while shown (live progress). See section 4. |
+| `scroll` | bool | false | **New in 2.7.0.** A line too wide for the notification scrolls sideways instead of wrapping. See section 5. |
+| `live_timeout` | number (ms) | none | **New in 2.7.0.** For a live (`update`) one: taken down (and its file deleted) when its text hasn't changed for this long, so a writer that stopped without finishing (a cancelled transfer) doesn't leave it up. 1000 to 600000. |
 
 Booleans may also be written as the strings `"true"` / `"false"`. Unknown keys are ignored, so
-an older Ultrahand simply shows a notification with `update` or `scroll` as a normal, static one.
+an Ultrahand before 2.7.0 simply shows a notification with `update` or `scroll` as a normal, static one.
 
 ## 3. Icon and mute flag
 
@@ -72,7 +72,7 @@ Use this for anything that changes while it is on screen: a transfer, a download
 
 1. Post the notification as in section 1, with `"update": true`. Keep its path.
 2. To change it, rewrite **the same file** with new JSON. Ultrahand re-reads every shown live
-   notification each poll (300 ms) and swaps in the new `text` and `title`, in place: no fade,
+   notification every 300 ms (every 100 ms on Switch 2) and swaps in the new `text` and `title`, in place: no fade,
    no sound. Only those two keys change after posting.
 3. While live, it does not time out. The user can still dismiss it.
 4. It stays up when the user switches overlays: the next overlay picks it up from its file.
@@ -82,7 +82,7 @@ Use this for anything that changes while it is on screen: a transfer, a download
    summary, say). From then on it times out after its `duration` (as first posted) like any notification,
    with the notification sound unless that last write has `"silent": true`. Ultrahand
    deletes the file when it's gone.
-6. To take it down at once instead (cancelled), delete the file. It fades out at the next poll.
+6. To take it down at once instead (cancelled), delete the file. It fades out the next time Ultrahand looks.
 7. If the file is gone when you go to rewrite it, the user dismissed it. Stop updating it,
    and don't recreate it. (Post a separate notification for the result if you still want one.)
 
@@ -95,8 +95,8 @@ Rewriting in place on Horizon:
 - A file opened this way cannot be written past its current end. Set its length first with
   `ftruncate(fileno(f), length)`, then `fwrite` the new JSON from the start.
 - Use `setvbuf(f, nullptr, _IONBF, 0)` so the write goes out in one piece.
-- Write no more than about 3 times a second. Ultrahand only looks every 300 ms, so faster
-  writes are wasted SD work (sys-haze writes once a second).
+- Write no more than about 3 times a second. Faster ones are wasted SD work: on Switch 1
+  Ultrahand only looks every 300 ms (sys-haze writes twice a second).
 
 ```c
 // Rewrites a shown notification in place; false when it is gone (dismissed)
@@ -175,7 +175,7 @@ title: sys-haze
 text:  Gamedump (Part 00).nsp            <- scrolls if too long
        Receiving · 42% · 244.1 MB/s
        1.673 GB / 3.912 GB · 0:10 left   (no size known: 5.214 GB · 1:02 elapsed)
-keys:  "update":true, "scroll":true, "silent":true
+keys:  "update":true, "scroll":true, "silent":true, "live_timeout":15000
 ```
 
 When the transfer finishes it rewrites the same file with the summary and `"update": false`
