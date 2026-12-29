@@ -876,7 +876,8 @@ namespace ult {
     enum class OverlayHeapSize : u64 {
         Size_4MB = 0x400000,
         Size_6MB = 0x600000,
-        Size_8MB = 0x800000
+        Size_8MB = 0x800000,
+        Size_10MB = 0xA00000
     };
     
     // Static cache

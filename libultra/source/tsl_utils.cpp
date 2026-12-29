@@ -2521,14 +2521,18 @@ namespace ult {
     
    
 
-    // Helper function to get version-appropriate default heap size
+    // nx-ovlloader's default heap size (Switch 1), only for when the real one can't be read
     static OverlayHeapSize getDefaultHeapSize() {
-        if (hosversionAtLeast(21, 0, 0)) {
+        if (hosversionAtLeast(23, 0, 0)) {
+            return OverlayHeapSize::Size_10MB; // HOS 23.0.0+
+        } else if (hosversionAtLeast(21, 0, 0)) {
             return OverlayHeapSize::Size_4MB;  // HOS 21.0.0+
         } else if (hosversionAtLeast(20, 0, 0)) {
             return OverlayHeapSize::Size_6MB;  // HOS 20.0.0+
+        } else if (hosversionAtLeast(19, 0, 0)) {
+            return OverlayHeapSize::Size_10MB; // HOS 19.0.0+
         } else {
-            return OverlayHeapSize::Size_8MB;  // Older versions
+            return OverlayHeapSize::Size_6MB;  // Older versions
         }
     }
     
@@ -2579,6 +2583,22 @@ namespace ult {
         #endif
             return heapSizeCache.cachedSize;
         }
+    #else
+        // The heap nx-ovlloader has: it begins at the heap region and ends with the part the
+        // overlay was given. (heap_size.bin may be missing, or ask for more than there was.)
+        {
+            u64 heapRegion = 0;
+            if (envHasHeapOverride() &&
+                R_SUCCEEDED(svcGetInfo(&heapRegion, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0))) {
+                const u64 end = reinterpret_cast<u64>(envGetHeapOverrideAddr()) + envGetHeapOverrideSize();
+                const u64 size = end > heapRegion ? end - heapRegion : 0;
+                if (size >= static_cast<u64>(OverlayHeapSize::Size_4MB) && size % 0x200000 == 0) {
+                    heapSizeCache.cachedSize  = static_cast<OverlayHeapSize>(size);
+                    heapSizeCache.initialized = true;
+                    return heapSizeCache.cachedSize;
+                }
+            }
+        }
     #endif
         
         // Slow path: read from file (only happens once)
@@ -2593,8 +2613,8 @@ namespace ult {
         u64 size;
         if (fread(&size, sizeof(size), 1, f) == 1) {
             constexpr u64 twoMB = 0x200000;
-            // Only accept multiples of 2MB, excluding 2MB itself
-            if (size != twoMB && size % twoMB == 0) {
+            // Only accept multiples of 2MB, excluding 0 and 2MB itself
+            if (size != 0 && size != twoMB && size % twoMB == 0) {
                 heapSizeCache.cachedSize = static_cast<OverlayHeapSize>(size);
                 fclose(f);
                 heapSizeCache.initialized = true;
