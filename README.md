@@ -252,7 +252,7 @@ On Switch 2, Ultrahand and nx-ovlloader only launch overlays that end in `ULTR2`
 
 The same overlay source builds for Switch 2, where kaiHEN's nx-ovlloader loads it; Switch 1 builds are unaffected. Your `main()`, GUIs and `tsl::loop` stay as they are: on Switch 2 libtesla draws through its VI2 backend (`libtesla/source/vi2_*.cpp`) instead of vi. It needs [ounce-devkit](https://github.com/ouncebrew/ounce-devkit)'s libounce installed in devkitPro.
 
-Three lines in a standard overlay Makefile (as in `example/Makefile`):
+Three lines in a standard overlay Makefile:
 
 ```makefile
 # At the top, in place of: include $(DEVKITPRO)/libnx/switch_rules
@@ -284,20 +284,32 @@ Optional Switch 2 flags:
 ```makefile
 ifeq ($(SWITCH2),1)
 CFLAGS += -DULTRAHAND_NO_CURL=1             # downloads nothing: build without curl/mbedtls
-CFLAGS += -DULTRAHAND_OUNCE_MIN_HEAP_MB=10  # features as with at least this heap (see below)
+CFLAGS += -DULTRAHAND_OUNCE_MIN_HEAP_MB=10  # lowest heap size getCurrentHeapSize() reports
+CFLAGS += -DULTRAHAND_NO_HIDPI=1            # draw at 448x720 (overlays that write the framebuffer)
+CFLAGS += -DULTRAHAND_NO_HIDPI_WALLPAPER=1  # load wallpapers at 448x720 (overlays that draw their own)
 endif
 ```
 
-Differences on Switch 2:
-- **Memory.** `heap_size.bin` there is nx-ovlloader's whole heap (32-64 MB, 48 MB by default; Ultrahand's Overlay Memory slider sets it), which the loader, the overlay file and the display buffers share. `ult::getCurrentHeapSize()` reports what is free once the display buffers are taken (about 28 MB at 48 MB), rounded down to 2 MB; `ULTRAHAND_OUNCE_MIN_HEAP_MB` raises that floor for an overlay that knows it fits.
-- **Frosted glass** reads what is on the screen through the system's own capture (`libultra/source/ounce_capture.cpp`), at a finer grid than on Switch 1. Its settings are the same; `glass_darkness` defaults to 3 (5 on Switch 1).
-- **The lock screen:** overlays stay off it unless `on_lock_screen` is `true`. It then shows black behind the overlay: the system layer it is drawn on cannot be shown alongside the overlay's.
-- **System modules are kaiHEN plugins** (`/kaihen/plugins/<name>/<name>.nso`), named by folder name. Ultrahand's package commands take that name on Switch 2: `module start|stop|force-stop|restart|force-restart <name>`, and `module_exists` / `module_is_active <name>` (as commands and in `;visibility_condition=` / `;toggle_state_condition=`). They work through HEN (`libultra/include/module_funcs.hpp`); `stop` asks the plugin to close (kaiHEN's exit request, in place of `toolbox.json`'s shutdown command) and ends it after 5 seconds. `ipc_exists` and `ipc-exec` reach only the services plugins publish through HEN: no name is ever looked up in sm, since a lookup sm holds stops HEN for every program. `nx-ovlloader` (Ultrahand's own process) is never stopped.
-- **Display settings** (`[ultrahand]` in `config.ini`, all optional): `ounce_handheld_square` (default `1`; only used if the display refuses the normal 1920x1080 handheld image), `ounce_alpha_gamma` (default `2.1`; `1` = off), `ounce_chat_hold_ms` (default `500`, 200-3000; `0` = off: holding the C button that long opens or closes the overlay, as the open combo; a shorter press is left to the system), `ounce_hid_probe` (default `0`; `1` logs changes in HID shared memory to find inputs libounce does not know, a diagnostic), `ounce_resolution`, `ounce_rotation` and `ounce_touch_space` (default `auto`). Builds made with `make ounce VI_LOGGING=1` log to `/kaihen/vi2.log`; others write nothing.
-- **HiDPI** (`hidpi` in `[ultrahand]` of `config.ini`, default on). Overlays with the default 448×720 layout are drawn at 672×1080 (1.5×): layouts, widths and touch stay in 448×720 units, and each drawing call maps to the larger frame (text from glyphs rasterised at 1.5× the size, 1-px lines 2 px wide, bitmaps resampled once and cached, the wallpaper widened). It applies when an overlay starts, with at least 10 MB free then. An overlay that writes the framebuffer itself (`getCurrentFramebuffer()`) can check `tsl::gfx::Renderer::hidpi()` and write the physical size (`physWidth()` × `physHeight()`), or opt out with `CFLAGS += -DULTRAHAND_NO_HIDPI=1`. For an image made at the drawing resolution, `Renderer::physLength(len)` gives its size and `drawBitmapRGBA4444Native(x, y, w, h, data)` draws it 1:1 (`drawBitmapNative` for RGBA8888; `tsl::gfx::resampleRGBA8888` fits an image to that size when it is loaded) (sys-tune's album art does).
-- **1080p wallpapers with HiDPI.** A wallpaper may be 448×720 or 672×1080; the size is read from the file (the `.rgba` size, the PNG header, the `.uaw` header), so nothing needs naming differently. A 672×1080 `.uaw` is made with `extra/make_uaw.py --size 672x1080`. With HiDPI on, a 672×1080 wallpaper is drawn pixel for pixel (a 448×720 one is still upscaled). With HiDPI off, and in overlays without it, a 672×1080 still is scaled to 448×720 as it is loaded; a 672×1080 `.uaw` is not played there (no wallpaper). An overlay's own `wallpaper.rgba` / `wallpaper.uaw` (UI override folder) may be either size too. The 672×1080 picture takes 1.4 MB instead of 630 KB; an animated one's decoder back buffer (another 1.4 MB) is only used with 4 MB to spare, otherwise frames are decoded on the render thread. An overlay that draws the wallpaper itself at 448×720 builds with `CFLAGS += -DULTRAHAND_NO_HIDPI_WALLPAPER=1`: it always gets a still at 448×720 (UltraGB does).
-- **RGBA8888 drawing.** The UI is drawn in RGBA8888 instead of RGBA4444 when the memory allows (a full 1920×1080 frame fits the default 48 MB), with nothing to change in the overlay: edges, blends, fades and gradients get 256 levels instead of 16. Otherwise it stays RGBA4444. For your own 8-bit colours: `renderer->withColor8888(tsl::px8::pack(r, g, b, a), [&](tsl::Color c) { renderer->drawRoundedRect(x, y, w, h, 12, c); })` (any drawing function, text too) and `renderer->drawGradientRect8888(x, y, w, h, radius, top, bottom)`; both draw the nearest 4-bit colours on an RGBA4444 frame. `renderer->canvas8888()` says which one is in use and `renderer->getCanvas8888()` gives the pixels. An overlay that calls `getCurrentFramebuffer()` keeps RGBA4444, and so does `full_color_glass = false` in `config.ini`.
-- **A movable window on a whole-screen frame.** For an overlay that draws a small window it moves with `setLayerPos` (UltraGB's Free, Free 3x and windowed players): set `tsl::gfx::Renderer::s_wantScreenFrame = true` before `tsl::loop` and the window, drawn as before in its own frame size, is placed in a frame as large as the screen. Notifications then stay in the screen's corner at their full size. It is used when it fits with `s_screenKeepFree` bytes left (8 MB by default; add what the overlay loads later), else the window's own frame is shown. It has the window's format: RGBA4444, or RGBA8888 for an overlay that either never calls `getCurrentFramebuffer()` or sets `Renderer::s_rawFrameBoth = true` and writes to `getCanvas8888()` whenever that isn't null (UltraGB's players); `Renderer::s_canvas8KeepFree` sets how much memory the RGBA8888 frame must leave free.
+#### What's different
+
+| | Switch 1 | Switch 2 |
+|---|---|---|
+| **Resolution** | 448×720 | 672×1080 (HiDPI), same 448×720 layout units |
+| **UI color** | RGBA4444 | RGBA8888 when memory allows, else RGBA4444 |
+| **Wallpapers** | 448×720 | 448×720 or 672×1080 |
+| **Overlay memory** | The overlay's own heap | 32–64 MB (default 48), shared with the loader and display buffers |
+| **System modules** | Title IDs | kaiHEN plugins, by folder name (`/kaihen/plugins/<name>/`) |
+
+- **HiDPI** needs no changes: text, shapes and images are scaled for you. It applies when at least 10 MB is free as the overlay starts, and `hidpi = false` in `config.ini` turns it off.
+- **Images at full resolution:** size them with `Renderer::physLength(len)` and draw them with `drawBitmapRGBA4444Native` or `drawBitmapNative` (RGBA8888).
+- **8-bit colors:** use `renderer->withColor8888(...)` and `renderer->drawGradientRect8888(...)`. Both fall back to the nearest 4-bit colors.
+- **Writing the framebuffer yourself:** `getCurrentFramebuffer()` keeps the overlay in RGBA4444. With HiDPI on, write `physWidth()` × `physHeight()` pixels, or build with `ULTRAHAND_NO_HIDPI`.
+- **Memory:** `ult::getCurrentHeapSize()` returns what is free after the display buffers, about 28 MB at the default 48 MB.
+- **Lock screen:** overlays stay hidden there unless `on_lock_screen = true` in `config.ini`.
+- **Plugins:** `ult::module` (`module_funcs.hpp`) starts, stops and restarts them. `ipc_exists` and `ipc-exec` only reach services that plugins publish through kaiHEN.
+- **Debugging:** `make ounce VI_LOGGING=1` logs to `/kaihen/vi2.log`. The display settings for `config.ini` are listed at the top of `vi2_backend.cpp`.
+
+Movable windows and other advanced options are documented in `tesla.hpp`.
 
 ---
 
