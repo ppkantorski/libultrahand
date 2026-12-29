@@ -8861,7 +8861,7 @@ namespace tsl {
                 const Color* currentColor = &defaultColor;
                 
                 if (draw && s_textBorder)
-                    s_borderAll = (highlightColor && takesBorder(defaultColor)) || isDivider(*text);
+                    s_borderAll = highlightColor && takesBorder(defaultColor);
                 
                 // Main processing loop
                 if (isAsciiOnly && !specialSymbols) {
@@ -9731,16 +9731,10 @@ namespace tsl {
             static constexpr u32 kTextBorderAlpha = 13;
             // Luma-weighted, 4-bit channels: 2R + 5G + B < 48 = darker than ~40 %
             static bool takesBorder(const Color& c) { return 2u * c.r + 5u * c.g + c.b >= 48u; }
-            // The string being drawn has a border as a whole, its darker parts too: the dividers
-            // between brighter text (text_separator_color is a dark grey) had none.
+            // The string being drawn has a border as a whole, its darker parts too
             static inline bool s_borderAll = false;
-            // A divider drawn by itself (with the spaces around it) counts as part of such a string
-            [[gnu::noinline]] static bool isDivider(const std::string& t) {
-                const size_t from = t.find_first_not_of(' ');
-                if (from == std::string::npos) return false;
-                return t.find_last_not_of(' ') + 1 - from == ult::DIVIDER_SYMBOL.size() &&
-                       t.compare(from, ult::DIVIDER_SYMBOL.size(), ult::DIVIDER_SYMBOL) == 0;
-            }
+            // ult::DIVIDER_SYMBOL's character: never has a border
+            static constexpr u32 kDividerChar = 0xE031;
             static const TextBorderBmp* textBorder(const FontManager::Glyph* g) {
                 if (g->border) return g->border.get();
                 if (!g->codepoint || !g->currFont || !g->glyphBmp) return nullptr;
@@ -9802,8 +9796,8 @@ namespace tsl {
                         return;
                     }
                 // (Dark text gets no border: a black ring around dark letters only makes them
-                // look bolder. Except in a string that has one: see s_borderAll.)
-                if (s_textBorder && (s_borderAll || takesBorder(color))) [[unlikely]]
+                // look bolder. Except in a string that has one: see s_borderAll. Dividers never do.)
+                if (s_textBorder && (s_borderAll || takesBorder(color)) && glyph->codepoint != kDividerChar) [[unlikely]]
                     if (const TextBorderBmp* tb = textBorder(glyph)) {
                         renderPackedBorder(tb->bmp, tb->w, tb->h,
                                            static_cast<s32>(x) + tb->x, static_cast<s32>(y) + tb->y,

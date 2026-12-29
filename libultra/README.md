@@ -81,6 +81,7 @@ File and folder operations.
 - `mirrorFiles`: mirrors a source folder's deletion structure onto a target path
 - `createFlagFiles`: creates `.txt` flag files from wildcard-matched names
 - `dotCleanDirectory`: removes macOS `._` files recursively
+- `isProtectedPath`: the console's own files (installed games, saves, emuMMC, boot files), which none of these touch
 - Stopping an operation: `abortFileOp`, with progress in `copyPercentage`
 
 ---
