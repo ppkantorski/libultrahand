@@ -634,7 +634,7 @@ namespace ult::anim {
         #ifdef ULTRAHAND_OUNCE_BACKEND
             // A 672x1080 clip's back buffer is another 1.4 MB: only with room to spare (it is a
             // speed-up; frame() decodes without it). 4 MB stays free for the frame's caches.
-            if (kW != 448 && ounceFreeHeapBytes() < bytes + (4u << 20)) return false;
+            if (kW != 448 && getFreeHeapSize() < bytes + (4u << 20)) return false;
         #endif
             s_back = static_cast<u8*>(aligned_alloc(64, (bytes + 63) & ~size_t(63)));
             if (!s_back) return false;
@@ -863,7 +863,7 @@ namespace ult::anim {
         char line[128];
         std::snprintf(line, sizeof(line), "[ultrahand] animated wallpaper: no room for its %s (%llu KiB, %llu KiB free)\n",
                       what, static_cast<unsigned long long>(bytes / 1024),
-                      static_cast<unsigned long long>(ounceFreeHeapBytes() / 1024));
+                      static_cast<unsigned long long>(getFreeHeapSize() / 1024));
         uhBackendLog(line);
     }
 #else
@@ -904,7 +904,7 @@ namespace ult::anim {
         memcpy(&s_first, hdr + 20, 4);
 
         // 448x720, or 672x1080 when the frame is (HiDPI; without it such a clip isn't played)
-        const bool sizeOk = (w == 448 && h == 720) || (wallpaperHiDPI && w == kHiWallW && h == kHiWallH);
+        const bool sizeOk = (w == 448 && h == 720) || (wallpaperHiDPI && w == kHiDPIWallpaperWidth && h == kHiDPIWallpaperHeight);
         if (sizeOk) setSize(w, h);
         if (!sizeOk || !num || !den || !s_frames || s_maxRec < kKeyBytes || s_maxRec > (1u << 20)) {
             closeAll();

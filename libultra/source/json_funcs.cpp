@@ -348,12 +348,12 @@ namespace ult {
     // ── LiveNotification ──────────────────────────────────────────────────────────────
 
     LiveNotification::LiveNotification(std::string appID, std::string title, size_t fontSize,
-                                       u32 finalDurationMs, bool scroll)
+                                       u32 durationMs, bool scroll)
         : appID_(std::move(appID)), title_(std::move(title)), fontSize_(fontSize),
-          durationMs_(finalDurationMs), scroll_(scroll) {}
+          durationMs_(durationMs), scroll_(scroll) {}
 
     LiveNotification::~LiveNotification() {
-        if (!finished_) cancel();
+        if (!finished_) dismiss();
     }
 
     std::string LiveNotification::makeJson(const std::string& text, bool live, bool silent) const {
@@ -455,7 +455,7 @@ namespace ult {
         return post(json);
     }
 
-    void LiveNotification::cancel() {
+    void LiveNotification::dismiss() {
         if (!path_.empty() && !gone_) remove(path_.c_str());
         gone_ = true;
         finished_ = true;

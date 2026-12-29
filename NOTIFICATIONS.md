@@ -140,8 +140,8 @@ Without `scroll`, long lines wrap onto the next line as before.
 **Direct, in your overlay** (libtesla). Ends when your overlay closes. Thread-safe.
 
 ```cpp
-const u32 id = tsl::notification->showLive("Downloading · 0%", "MyOverlay");
-// showLive(text, title = {}, fontSize = 26, finalDurationMs = 4000, silent = true, scroll = true)
+const u32 id = tsl::notification->showLive("Downloading · 0%", 26, "MyOverlay");
+// showLive(msg, fontSize = 26, title = {}, durationMs = 4000, scroll = true, silent = true)
 tsl::notification->updateLive(id, "Downloading · 42%");     // in place; no time-out while live
 if (!tsl::notification->isLiveShown(id)) { /* the user dismissed it */ }
 tsl::notification->finishLive(id, "Download complete");      // last text, then it times out (with the sound)
@@ -156,10 +156,10 @@ the `.notify` file for you, following section 4 (tick name, tmp + rename, in-pla
 busy retry). It carries on across overlays.
 
 ```cpp
-ult::LiveNotification n("MyApp", "MyApp");   // (appID, title = {}, fontSize = 26, finalDurationMs = 4000, scroll = true)
+ult::LiveNotification n("MyApp", "MyApp");   // (appID, title = {}, fontSize = 26, durationMs = 4000, scroll = true)
 n.update("Downloading · 0%");                // the first call posts it
 if (!n.update("Downloading · 42%")) { /* dismissed: stop */ }
-n.finish("Download complete");               // or n.cancel();
+n.finish("Download complete");               // or n.dismiss();
 ```
 
 Call `update` at most about 3 times a second (an unchanged text is not written again).

@@ -44,13 +44,12 @@ namespace ult::module {
     // another type keep their defaults; a file that is not one JSON object, or is over 1 KiB,
     // gives every default. Whether kaiHEN starts it at boot and on a HEN reload is
     // flags/manual.flag in the plugin's folder (there: not started), so a plugin update that
-    // replaces toolbox.json keeps the user's choice; toolbox.json's old "auto_start" is ignored.
+    // replaces toolbox.json keeps the user's choice.
     //
-    // Older layouts are still found: a loose /kaihen/plugins/<name>.nso (kaiHEN moves it into
-    // its folder at boot) and /kaihen/plugins/.offload/<name>.nso (auto start off). Anything
-    // that changes a plugin moves its file into the folder first (moveIntoFolder).
+    // A loose /kaihen/plugins/<name>.nso is found too (kaiHEN moves it into its folder at boot).
+    // Anything that changes a plugin moves its file into the folder first (moveIntoFolder).
 
-    // The plugin's file is on the SD card (its folder, or an older layout), running or not
+    // The plugin's file is on the SD card (its folder, or a loose one), running or not
     bool exists(const std::string& name);
 
     // kaiHEN starts it at boot: its folder has no flags/manual.flag (false for a plugin that
@@ -78,7 +77,7 @@ namespace ult::module {
     bool setAutoStart(const std::string& name, bool autoStart);
 
     // Moves a loose /kaihen/plugins/<name>.nso into its folder (replacing the one there, as
-    // kaiHEN does), or an old /kaihen/plugins/.offload/<name>.nso (then with auto start off).
+    // kaiHEN does).
     // True when the plugin's file is in its folder afterwards.
     bool moveIntoFolder(const std::string& name);
 

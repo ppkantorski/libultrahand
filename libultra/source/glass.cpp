@@ -8231,7 +8231,7 @@ namespace ult::glass {
                 const size_t ringCap   = ult::furtherExpandedMemory ? (1024u << 10) : ult::expandedMemory ? (768u << 10) : (512u << 10);
                 // (a HiDPI frame's wallpaper may be 672x1080: sized for, so it takes turns with the
                 // glass here too instead of a heap allocation of its own beside an idle block)
-                const size_t wallPx    = ult::wallpaperHiDPI ? size_t(ult::kHiWallW) * ult::kHiWallH : size_t(448) * 720;
+                const size_t wallPx    = ult::wallpaperHiDPI ? size_t(ult::kHiDPIWallpaperWidth) * ult::kHiDPIWallpaperHeight : size_t(448) * 720;
                 const size_t wallBytes = alignUp(wallPx * (ult::fullColorWallpaper ? 3 : 2)) + alignUp(ringCap);
                 const size_t size = (glassBytes > wallBytes ? glassBytes : wallBytes) + kPoolAlign;
                 s_pool = static_cast<u8*>(malloc(size));

@@ -624,6 +624,23 @@ namespace tsl {
         }
     }
 
+    /// An 8-bit color (0-255 a channel), as Color is a 4-bit one. Pass it to drawRect, drawRoundedRect,
+    /// drawCircle, drawString and drawGradientRect, or to any other drawing function with
+    /// Renderer::withFullColor. Where the frame is RGBA4444, the nearest Color is drawn.
+    struct FullColor {
+        union {
+            struct {
+                u8 r, g, b, a;
+            } PACKED;
+            u32 rgba;
+        };
+
+        constexpr inline FullColor() : rgba(0) {}
+        constexpr inline explicit FullColor(u32 raw) : rgba(raw) {}
+        constexpr inline explicit FullColor(const Color& c) : rgba(px8::expand(c.rgba)) {}
+        constexpr inline FullColor(u8 r, u8 g, u8 b, u8 a = 255) : rgba(px8::pack(r, g, b, a)) {}
+    };
+
     // A colour with its 8-bit value when it has one (c8 != 0: the colour wheel's): opaque
     struct Ink {
         Color c;
@@ -698,8 +715,7 @@ namespace tsl {
     }
 
     // -- Switch 2 theme colours ----------------------------------------------
-    // Every colour that used to be a hard-coded RGBA4444 literal in the Switch 2
-    // rendering paths now lives in the theme. Stored in the theme INI as RGBA8888
+    // The colours of the Switch 2 rendering paths, from the theme. Stored in the theme INI as RGBA8888
     // (RRGGBB) and converted back to RGBA4444 by RGB888() in initializeThemeVars,
     // so the on-screen result is identical to the former literals. Declared here
     // (before makeSwitch2Wheel) so the wheel makers can use them as default args.
@@ -1771,8 +1787,8 @@ namespace tsl {
     // Renderer
     
     // HiDPI drawing (Switch 2): compiled in where the VI2 backend is and the overlay does not opt
-    // out (ULTRAHAND_NO_HIDPI: it writes the framebuffer itself). See Renderer::s_hidpi.
-    #if defined(ULTRAHAND_OUNCE_BACKEND) && !defined(ULTRAHAND_NO_HIDPI)
+    // out (NO_HIDPI_DIRECTIVE: it writes the framebuffer itself). See Renderer::s_hidpi.
+    #if defined(ULTRAHAND_OUNCE_BACKEND) && !defined(NO_HIDPI_DIRECTIVE)
         #define TSL_HIDPI 1
     #else
         #define TSL_HIDPI 0
@@ -1792,9 +1808,14 @@ namespace tsl {
         // Forward declarations
         class Renderer;
 
-        // RGBA8888 (straight alpha) resized to dw x dh: an area average where it shrinks, bilinear
-        // where it grows. dst: dw * dh * 4 bytes. (Slow: for when an image is loaded.)
-        void resampleRGBA8888(const u8* src, u32 sw, u32 sh, u8* dst, u32 dw, u32 dh);
+        /**
+         * @brief Resizes an RGBA8888 image (averaged where it shrinks, bilinear where it grows). Slow:
+         * for when an image is loaded, such as to Renderer::toPixels' size for drawBitmapNative.
+         *
+         * @param src Image, sw x sh
+         * @param dst Result, dw x dh (dw * dh * 4 bytes)
+         */
+        void resizeBitmap(const u8* src, u32 sw, u32 sh, u8* dst, u32 dw, u32 dh);
 
         inline static std::shared_mutex s_translationCacheMutex;
 
@@ -2456,22 +2477,24 @@ namespace tsl {
             // element, overlay and Switch 1 lays out in them). The framebuffer itself is
             // s_physW x s_physH: the same, or 1.5x that (672x1080) with HiDPI on, decided once at
             // the first init() (the "hidpi" setting, enough free memory, and an overlay not built
-            // with ULTRAHAND_NO_HIDPI, for overlays that write the framebuffer themselves).
+            // with NO_HIDPI_DIRECTIVE, for overlays that write the framebuffer themselves).
             // Clipping, bounds and the block-linear addressing (offsetWidthVar) use the physical
-            // size. Phase 1: the size only; drawing still uses logical coordinates as pixels, so
-            // with HiDPI on the UI shows at 2/3 its size, in the top-left (a pipeline test).
+            // size.
             // (u16 as cfg::FramebufferWidth/Height: in comparisons they promote to int the same
             //  way, so the lines that switched to them clip negative coordinates as before)
             static inline u16  s_physW = 448, s_physH = 720;
             static inline bool s_hidpi = false;
-            static bool hidpi() { return s_hidpi; }
-            static u32 physWidth()  { return s_physW; }
-            static u32 physHeight() { return s_physH; }
-            // The pixels a logical length is drawn with: round(1.5 len) with HiDPI, else len.
-            // For images made at the drawing resolution (drawBitmapRGBA4444Native).
-            static u32 physLength(u32 len) { return s_hidpi ? (len * 3u + 1u) / 2u : len; }
+
+            /// Whether the overlay is drawn at 1.5x (Switch 2's HiDPI; never on Switch 1)
+            static bool isHiDPI() { return s_hidpi; }
+            /// The framebuffer's real size (672x1080 with HiDPI, where the layout stays 448x720)
+            static u32 getPixelWidth()  { return s_physW; }
+            static u32 getPixelHeight() { return s_physH; }
+            /// The pixels a layout length is drawn with: 1.5x with HiDPI, else the same. For images
+            /// made at the drawing resolution (drawBitmapNative, drawBitmapRGBA4444Native).
+            static u32 toPixels(u32 len) { return s_hidpi ? (len * 3u + 1u) / 2u : len; }
         #if TSL_HIDPI
-            // Phase 2/3: each public drawing call takes logical coordinates and, with HiDPI on,
+            // Each public drawing call takes logical coordinates and, with HiDPI on,
             // maps them to physical pixels once at its entry (scaleNow), then runs as before on
             // the physical numbers. PhysGuard marks that: drawing calls made from inside (one
             // primitive using another) are already physical and are not mapped again.
@@ -2738,9 +2761,9 @@ namespace tsl {
             // The same options as s_fcCutTop/Bot for a HiDPI frame: the corners' coverage at its
             // physical size (s_fcClipY0/Y1 and s_fcWallRowOff stay logical: scaled 1.5x here).
             // Without them a HiDPI frame's wallpaper region has square corners.
-            static inline const u8* s_ounceCutTop = nullptr;
-            static inline const u8* s_ounceCutBot = nullptr;
-            static inline u8 s_ounceCutTopN = 0, s_ounceCutBotN = 0;
+            static inline const u8* s_fcHiDPICutTop = nullptr;
+            static inline const u8* s_fcHiDPICutBot = nullptr;
+            static inline u8 s_fcHiDPICutTopN = 0, s_fcHiDPICutBotN = 0;
             // The wallpaper with the colour sliders' values applied while they are in live preview
             // (8-bit, the wallpaper's size): made again when a value or the picture changes
             static inline u8*    s_ounceAdj8 = nullptr;
@@ -3043,7 +3066,7 @@ namespace tsl {
             // by updateFade; kNoFade: not fading)
             static constexpr u8 kNoFade = 0xFFu;
             static inline u8 s_fade4 = kNoFade, s_fade8 = 255u;
-            // A colour given at 8 bits (withColor8888): what s_ink4 is drawn as meanwhile
+            // A colour given at 8 bits (withFullColor): what s_ink4 is drawn as meanwhile
             static inline bool s_inkOn = false;
             static inline u16  s_ink4 = 0;
             static inline u32  s_ink8 = 0;
@@ -3207,34 +3230,72 @@ namespace tsl {
                 }
             }
 
-            // ---- For overlays ----
-            // Whether this overlay's frame is RGBA8888 (Switch 2 with enough memory). Always false on
-            // Switch 1. An overlay needs nothing for it: every drawing function uses it by itself.
-            static inline bool canvas8888() { return g_canvas8; }
+            // Full color for overlays (both consoles)
 
-            // Draws with an RGBA8888 colour (R in the low byte: px8::pack(r, g, b, a)). fn gets the
-            // colour to hand to any drawing function, text included:
-            //     renderer->withColor8888(tsl::px8::pack(30, 144, 255, 128), [&](tsl::Color c) {
-            //         renderer->drawRoundedRect(x, y, w, h, 12, c);
-            //     });
-            // On an RGBA4444 frame it is the nearest 4-bit colour. While the overlay fades, its
-            // alpha is limited like any other (no a() needed).
+            /**
+             * @brief Whether the overlay's framebuffer is RGBA8888 (Switch 2 with enough memory; never on
+             * Switch 1). Every drawing function handles both by itself.
+             */
+            static inline bool hasFullColorFramebuffer() { return g_canvas8; }
+
+            /**
+             * @brief Draws with an 8-bit color, with any drawing function. It fades with the overlay by
+             * itself (no a() needed).
+             *
+             *     renderer->withFullColor(tsl::FullColor(30, 144, 255, 128), [&](tsl::Color c) {
+             *         renderer->drawEmptyRect(x, y, w, h, c);
+             *     });
+             *
+             * @param color 8-bit color
+             * @param fn Called once with the color to hand to the drawing functions
+             */
             template<typename Fn>
-            void withColor8888(const u32 rgba, Fn&& fn) {
+            void withFullColor(const FullColor& color, Fn&& fn) {
+                const u32 rgba = color.rgba;
                 const bool on = s_inkOn; const u16 c4 = s_ink4; const u32 c8 = s_ink8;
                 s_ink4 = px8::nearest4(rgba); s_ink8 = rgba; s_inkOn = g_canvas8;
                 fn(g_canvas8 ? Color(s_ink4) : a(Color(s_ink4)));
                 s_inkOn = on; s_ink4 = c4; s_ink8 = c8;
             }
 
-            // A rounded rectangle (radius 0: square) with a vertical gradient between two RGBA8888
-            // colours, alpha included.
-            void drawGradientRect8888(s32 x, s32 y, s32 w, s32 h, s32 radius, const u32 top, const u32 bottom) {
+            // The usual drawing functions, with an 8-bit color
+            template<typename C> std::enable_if_t<std::is_same_v<C, FullColor>>
+            drawRect(s32 x, s32 y, s32 w, s32 h, const C& color) {
+                withFullColor(color, [&](const Color& c) { drawRect(x, y, w, h, c); });
+            }
+            template<typename C> std::enable_if_t<std::is_same_v<C, FullColor>>
+            drawRoundedRect(s32 x, s32 y, s32 w, s32 h, s32 radius, const C& color) {
+                withFullColor(color, [&](const Color& c) { drawRoundedRect(x, y, w, h, radius, c); });
+            }
+            template<typename C> std::enable_if_t<std::is_same_v<C, FullColor>>
+            drawCircle(s32 centerX, s32 centerY, u16 radius, bool filled, const C& color) {
+                withFullColor(color, [&](const Color& c) { drawCircle(centerX, centerY, radius, filled, c); });
+            }
+            template<typename C> std::enable_if_t<std::is_same_v<C, FullColor>, std::pair<s32, s32>>
+            drawString(const std::string& text, bool monospace, s32 x, s32 y, u32 fontSize, const C& color,
+                       ssize_t maxWidth = 0) {
+                std::pair<s32, s32> size{};
+                withFullColor(color, [&](const Color& c) { size = drawString(text, monospace, x, y, fontSize, c, maxWidth); });
+                return size;
+            }
+
+            /**
+             * @brief Draws a rounded rect filled with a vertical gradient
+             *
+             * @param x X pos
+             * @param y Y pos
+             * @param w Width
+             * @param h Height
+             * @param radius Corner radius (0: square corners)
+             * @param top 8-bit color of the top row
+             * @param bottom 8-bit color of the bottom row
+             */
+            void drawGradientRect(s32 x, s32 y, s32 w, s32 h, s32 radius, const FullColor& top, const FullColor& bottom) {
             #if TSL_HIDPI
                 if (scaleNow()) [[unlikely]] {
                     PhysGuard g;
                     hspan(x, w); vspan(y, h);
-                    drawGradientRect8888(x, y, w, h, hth(radius), top, bottom);
+                    drawGradientRect(x, y, w, h, hth(radius), top, bottom);
                     return;
                 }
             #endif
@@ -3244,8 +3305,8 @@ namespace tsl {
                     const u32 t = h > 1 ? static_cast<u32>(row - y) * 256u / static_cast<u32>(h - 1) : 0u;
                     u32 c = 0;
                     for (u32 k = 0; k < 32u; k += 8u)
-                        c |= (((top >> k & 255u) * (256u - t) + (bottom >> k & 255u) * t + 128u) >> 8) << k;
-                    withColor8888(c, [&](const Color& cc) { processRoundedRectChunk(this, x, y, w, h, radius, cc, row, row + 1); });
+                        c |= (((top.rgba >> k & 255u) * (256u - t) + (bottom.rgba >> k & 255u) * t + 128u) >> 8) << k;
+                    withFullColor(FullColor(c), [&](const Color& cc) { processRoundedRectChunk(this, x, y, w, h, radius, cc, row, row + 1); });
                 }
             }
 
@@ -5672,7 +5733,7 @@ namespace tsl {
                     if ((freeSlot && s_hBytes + bytes <= kHidpiCacheMax) || !lru) break;
                     hidpiDrop(*lru);
                 }
-                if (s_hBytes + bytes > kHidpiCacheMax || ult::ounceFreeHeapBytes() < bytes + kHidpiKeepFree) return nullptr;
+                if (s_hBytes + bytes > kHidpiCacheMax || ult::getFreeHeapSize() < bytes + kHidpiKeepFree) return nullptr;
                 u8* const data = static_cast<u8*>(std::malloc(bytes));
                 if (!data) return nullptr;
                 hidpiResample(src, w, h, W, H, is4444, data);
@@ -5772,7 +5833,7 @@ namespace tsl {
 
             /**
              * @brief An RGBA4444 image (drawBitmapRGBA4444's byte layout) made at the drawing
-             * resolution: dw x dh pixels with HiDPI (see physLength), drawn 1:1 with its top-left
+             * resolution: dw x dh pixels with HiDPI (see toPixels), drawn 1:1 with its top-left
              * at the logical (x, y). Without HiDPI the same as drawBitmapRGBA4444(x, y, dw, dh).
              */
             inline void drawBitmapRGBA4444Native(s32 x, s32 y, u32 dw, u32 dh, const u8* data,
@@ -5806,7 +5867,7 @@ namespace tsl {
 
             /**
              * @brief drawBitmapRGBA4444Native for an RGBA8888 image: dw x dh pixels at the drawing
-             * resolution (see physLength), drawn 1:1 with its top-left at the logical (x, y).
+             * resolution (see toPixels), drawn 1:1 with its top-left at the logical (x, y).
              */
             inline void drawBitmapNative(s32 x, s32 y, s32 dw, s32 dh, const u8* rgba) {
                 if (!rgba) return;
@@ -6007,7 +6068,7 @@ namespace tsl {
                     const size_t n = ult::wallpaperData.size();
                     u32 ww = 0, wh = 0;
                     if (n == size_t(448) * 720 * 3)                                              { ww = 448; wh = 720; }
-                    else if (s_hidpi && n == size_t(ult::kHiWallW) * ult::kHiWallH * 3)          { ww = ult::kHiWallW; wh = ult::kHiWallH; }
+                    else if (s_hidpi && n == size_t(ult::kHiDPIWallpaperWidth) * ult::kHiDPIWallpaperHeight * 3)          { ww = ult::kHiDPIWallpaperWidth; wh = ult::kHiDPIWallpaperHeight; }
                     const u32 pw = s_physW, ph = s_physH;
                     if (ww && ((ww == pw && wh == ph) || (ww * 3u == pw * 2u && wh * 3u == ph * 2u))) {
                         const u32 op8 = static_cast<u32>(255.0f * Renderer::s_opacity + 0.5f);
@@ -6035,7 +6096,7 @@ namespace tsl {
                                 if (s_ounceAdj8Bytes != n && s_ounceAdj8NoRoom != n) {
                                     ounceFreeAdj8();
                                     constexpr u64 kKeepFree = 2ull * 1024u * 1024u;
-                                    if (ult::ounceFreeHeapBytes() >= n + kKeepFree) {
+                                    if (ult::getFreeHeapSize() >= n + kKeepFree) {
                                         s_ounceAdj8 = static_cast<u8*>(std::aligned_alloc(0x40, (n + 0x3Fu) & ~size_t(0x3F)));
                                         if (s_ounceAdj8) s_ounceAdj8Bytes = n;
                                     }
@@ -6080,8 +6141,8 @@ namespace tsl {
                         rg.clip_y1 = static_cast<u16>(std::min<s32>(phys(s_fcClipY1), ph));
                         rg.row_off = static_cast<s16>(phys(s_fcWallRowOff));
                         if (s_hidpi) {
-                            rg.cut_top = s_ounceCutTop; rg.cut_top_n = s_ounceCutTop ? s_ounceCutTopN : 0;
-                            rg.cut_bot = s_ounceCutBot; rg.cut_bot_n = s_ounceCutBot ? s_ounceCutBotN : 0;
+                            rg.cut_top = s_fcHiDPICutTop; rg.cut_top_n = s_fcHiDPICutTop ? s_fcHiDPICutTopN : 0;
+                            rg.cut_bot = s_fcHiDPICutBot; rg.cut_bot_n = s_fcHiDPICutBot ? s_fcHiDPICutBotN : 0;
                         } else {
                             rg.cut_top = s_fcCutTop; rg.cut_top_n = s_fcCutTop ? s_fcCutTopN : 0;
                             rg.cut_bot = s_fcCutBot; rg.cut_bot_n = s_fcCutBot ? s_fcCutBotN : 0;
@@ -6134,7 +6195,7 @@ namespace tsl {
                 // RGBA4444 layout only: 448x720, or 672x1080 on a HiDPI frame (drawn 1:1)
                 const size_t wallBytes = ult::wallpaperData.size();
             #if TSL_HIDPI
-                const bool wallNative = s_hidpi && wallBytes == size_t(ult::kHiWallW) * ult::kHiWallH * 2u;
+                const bool wallNative = s_hidpi && wallBytes == size_t(ult::kHiDPIWallpaperWidth) * ult::kHiDPIWallpaperHeight * 2u;
             #else
                 constexpr bool wallNative = false;
             #endif
@@ -6243,7 +6304,7 @@ namespace tsl {
                             std::free(s_adjPic);
                             s_adjPic = nullptr; s_adjPicBytes = 0; s_adjPicValid = false;
                             constexpr u64 kKeepFree = 2ull * 1024u * 1024u;
-                            if (ult::ounceFreeHeapBytes() >= wallBytes + kKeepFree) {
+                            if (ult::getFreeHeapSize() >= wallBytes + kKeepFree) {
                                 s_adjPic = static_cast<u16*>(std::aligned_alloc(0x40, (wallBytes + 0x3Fu) & ~size_t(0x3F)));
                                 if (s_adjPic) s_adjPicBytes = wallBytes;
                             }
@@ -7949,10 +8010,10 @@ namespace tsl {
                     const auto phys = [](u32 v) { return static_cast<uint16_t>(std::min<u32>(s_hidpi ? (v * 3u) >> 1 : v, s_physH)); };
                     rg.clip_y0 = phys(s_fcClipY0);
                     rg.clip_y1 = phys(s_fcClipY1);
-                    rg.cut_top = s_hidpi ? s_ounceCutTop : s_fcCutTop;
-                    rg.cut_bot = s_hidpi ? s_ounceCutBot : s_fcCutBot;
-                    rg.cut_top_n = !rg.cut_top ? 0 : s_hidpi ? s_ounceCutTopN : s_fcCutTopN;
-                    rg.cut_bot_n = !rg.cut_bot ? 0 : s_hidpi ? s_ounceCutBotN : s_fcCutBotN;
+                    rg.cut_top = s_hidpi ? s_fcHiDPICutTop : s_fcCutTop;
+                    rg.cut_bot = s_hidpi ? s_fcHiDPICutBot : s_fcCutBot;
+                    rg.cut_top_n = !rg.cut_top ? 0 : s_hidpi ? s_fcHiDPICutTopN : s_fcCutTopN;
+                    rg.cut_bot_n = !rg.cut_bot ? 0 : s_hidpi ? s_fcHiDPICutBotN : s_fcCutBotN;
                     rg.planar = s_madeHi;
                     uhBackendFrameWallpaper(s_ounceGlass, gw, gh, a8, a8, s_ounceGlassKey | (1ull << 63), &rg);
                 #if IS_STATUS_MONITOR_DIRECTIVE
@@ -10110,7 +10171,7 @@ namespace tsl {
              *
              * The frame is RGBA4444 (u16 a pixel) for an overlay that calls this: using it anywhere
              * in an overlay keeps the frame RGBA4444 on Switch 2 (RawFrameUse, noted before main).
-             * For the RGBA8888 one see getCanvas8888().
+             * For the RGBA8888 one see getFullColorFramebuffer().
              *
              * @return Framebuffer address
              */
@@ -10123,8 +10184,9 @@ namespace tsl {
             }
         #ifdef ULTRAHAND_OUNCE_BACKEND
             static inline bool s_rawFrameUse = false;
+            // (useFullColorFramebuffer sets these two)
             // Set before tsl::loop by an overlay that uses getCurrentFramebuffer() but writes RGBA8888
-            // too: the frame can then be either, so it asks getCanvas8888() for every frame's writes
+            // too: the frame can then be either, so it asks getFullColorFramebuffer() for every frame's writes
             // and takes getCurrentFramebuffer() when that is null (UltraGB's players).
             static inline bool s_rawFrameBoth = false;
             // Memory the RGBA8888 frame must leave free, in place of the usual (6 MB, or
@@ -10136,11 +10198,40 @@ namespace tsl {
         #endif
 
             /**
-             * @brief The RGBA8888 frame (R in the low byte), nullptr when the frame is RGBA4444.
-             * Pixel (x, y), in physical pixels (physLength), is at canvasOffset(x, y).
+             * @brief For an overlay that writes the framebuffer itself: asks for an RGBA8888 one. Call it
+             * before tsl::loop. Each frame, write to getFullColorFramebuffer(), or to
+             * getCurrentFramebuffer() (RGBA4444) when that is null: there wasn't enough memory, or it
+             * is a Switch 1.
+             *
+             * @param keepFree Memory to leave free, in bytes (0: the default, 6 MB)
              */
-            u32* getCanvas8888() { return g_canvas8 ? this->fb32() : nullptr; }
-            static u32 canvasOffset(u32 x, u32 y) { return blockLinearOffset(x, blockLinearYPart(y, offsetWidthVar)); }
+            static void useFullColorFramebuffer([[maybe_unused]] u64 keepFree = 0) {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                s_rawFrameBoth = true;
+                s_canvas8KeepFree = keepFree;
+            #endif
+            }
+
+            /**
+             * @brief For an overlay that moves a small window with setLayerPos: draws that window inside a
+             * framebuffer as large as the screen, so notifications stay in the screen's corner at their
+             * full size. Call it before tsl::loop. Used when there is enough memory (Switch 2 only).
+             *
+             * @param keepFree Memory to leave free, in bytes
+             */
+            static void useFullScreenFramebuffer([[maybe_unused]] u64 keepFree = 8ull * 1024 * 1024) {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                s_wantScreenFrame = true;
+                s_screenKeepFree = keepFree;
+            #endif
+            }
+
+            /**
+             * @brief The RGBA8888 framebuffer, nullptr when it is RGBA4444 (always on Switch 1). Pixel
+             * (x, y), in real pixels (getPixelWidth x getPixelHeight), is at getFramebufferOffset(x, y).
+             */
+            u32* getFullColorFramebuffer() { return g_canvas8 ? this->fb32() : nullptr; }
+            static u32 getFramebufferOffset(u32 x, u32 y) { return blockLinearOffset(x, blockLinearYPart(y, offsetWidthVar)); }
             
 
         private:
@@ -10447,7 +10538,7 @@ namespace tsl {
                 cfg::FramebufferWidth  = ult::DefaultFramebufferWidth;
                 cfg::FramebufferHeight = ult::DefaultFramebufferHeight;
 
-            #if defined(ULTRAHAND_OUNCE_BACKEND) && !defined(ULTRAHAND_NO_HIDPI)
+            #if defined(ULTRAHAND_OUNCE_BACKEND) && !defined(NO_HIDPI_DIRECTIVE)
                 if (!this->m_initialized) {
                     // The "hidpi" setting (on unless set to false), and enough free memory for the
                     // larger frame and the backend's copies of it (kHidpiMinFree: checked here,
@@ -10455,15 +10546,12 @@ namespace tsl {
                     constexpr u64 kHidpiMinFree = 10ull * 1024 * 1024;
                     const bool wanted = ult::parseValueFromIniSection(ult::ULTRAHAND_CONFIG_INI_PATH,
                                             ult::ULTRAHAND_PROJECT_NAME, "hidpi") != ult::FALSE_STR;
-                    const u64 freeNow = ult::ounceFreeHeapBytes();
+                    const u64 freeNow = ult::getFreeHeapSize();
                     s_hidpi = wanted && freeNow >= kHidpiMinFree &&
                               ult::DefaultFramebufferWidth == 448 && ult::DefaultFramebufferHeight == 720;
-                #ifndef ULTRAHAND_NO_HIDPI_WALLPAPER
                     // Wallpapers: a 672x1080 one is kept at that size on a HiDPI frame (else a
-                    // still one is scaled to 448x720). An overlay that draws the wallpaper itself
-                    // and only at 448x720 builds with ULTRAHAND_NO_HIDPI_WALLPAPER.
+                    // still one is scaled to 448x720).
                     ult::wallpaperHiDPI = s_hidpi;
-                #endif
                     s_ounceGlassHi = s_hidpi;   // (the glass at 672x1080: sized for in the shared block below)
                 #if VI_LOGGING
                     char line[128];
@@ -10474,16 +10562,15 @@ namespace tsl {
                 #endif
                 }
             #endif
-            #if defined(ULTRAHAND_OUNCE_BACKEND) && !defined(ULTRAHAND_NO_FULL_COLOR)
+            #ifdef ULTRAHAND_OUNCE_BACKEND
                 if (!this->m_initialized) {
                     // Full colour as on Switch 1 above 8 MB (the "full_color_glass" setting, on unless
                     // set to false): the wallpaper kept at 8 bits and put under the frame by the
                     // backend (see s_ounceFullColor). It costs the wallpaper's third byte per pixel
                     // (+0.3 MB for a 448x720 one, +0.7 MB for a 672x1080 one): only with the memory
-                    // HiDPI asks for. An overlay that reads the wallpaper's pixels itself, as 4-bit,
-                    // builds with ULTRAHAND_NO_FULL_COLOR.
+                    // HiDPI asks for.
                     constexpr u64 kFullColorMinFree = 10ull * 1024 * 1024;
-                    const u64 freeNow = ult::ounceFreeHeapBytes();
+                    const u64 freeNow = ult::getFreeHeapSize();
                     // (as Switch 1: only a 448x720 frame, HiDPI or not; an overlay's own layer of
                     // another size, as UltraGB's Free 3x, keeps the 4-bit wallpaper it reads itself)
                     s_ounceFullColor = ult::useGlassLayer && ult::furtherExpandedMemory && !ult::limitedMemory &&
@@ -10539,7 +10626,7 @@ namespace tsl {
                 #endif
                         need += static_cast<u64>(s_physW) * s_physH * 9u / 2u;
                     if (s_canvas8KeepFree) keep = s_canvas8KeepFree;
-                    const u64 freeNow = ult::ounceFreeHeapBytes();
+                    const u64 freeNow = ult::getFreeHeapSize();
                     const bool menus  = cfg::FramebufferWidth == 448 && cfg::FramebufferHeight == 720;
                     g_canvas8 = (!s_rawFrameUse || s_rawFrameBoth) && fullColorWanted && ult::furtherExpandedMemory && !ult::limitedMemory &&
                                 (!menus || s_ounceFullColor) && freeNow >= need + keep;
@@ -10568,7 +10655,7 @@ namespace tsl {
                     s_screenH = native ? 1080 : 720;
                     const size_t bytes = screenFrameBytes(s_screenW, s_screenH);
                     const u64 need     = bytes + static_cast<u64>(s_screenW) * s_screenH * 9u / 2u;
-                    const u64 freeNow  = ult::ounceFreeHeapBytes();
+                    const u64 freeNow  = ult::getFreeHeapSize();
                     const u64 keep     = g_canvas8 && s_canvas8KeepFree ? s_canvas8KeepFree : s_screenKeepFree;
                     if (s_physW <= s_screenW && s_physH <= s_screenH && freeNow >= need + keep)
                         s_screenFb = static_cast<u16*>(calloc(1, bytes));
@@ -11033,7 +11120,7 @@ namespace tsl {
                               "%ux%u frame; memory free %llu KiB\n",
                               d.n, armTicksToNs(d.wall / d.n) / 1e6, armTicksToNs(d.run / d.n) / 1e6,
                               armTicksToNs(d.maxWall) / 1e6, s_physW, s_physH,
-                              static_cast<unsigned long long>(ult::ounceFreeHeapBytes() / 1024));
+                              static_cast<unsigned long long>(ult::getFreeHeapSize() / 1024));
                 uhBackendLog(line);
                 d = OunceDrawStats{};
                 d.t0 = now;
@@ -13739,7 +13826,7 @@ namespace tsl {
             #if TSL_HIDPI
                 // To the nearest pixel of the frame: the part that is no even logical row is left to
                 // the drawing (Renderer::RowShift)
-                if (gfx::Renderer::hidpi())
+                if (gfx::Renderer::isHiDPI())
                     y = getY() - gfx::Renderer::evenRows(static_cast<s32>(std::lround(m_offset * 1.5f)), m_rowShift);
             #endif
                 
@@ -14635,7 +14722,7 @@ namespace tsl {
             #if TSL_HIDPI
                 // To the nearest pixel of the frame, as the items
                 s32 barShift = 0;
-                if (gfx::Renderer::hidpi()) {
+                if (gfx::Renderer::isHiDPI()) {
                     const float room = viewHeight - static_cast<float>(scrollbarHeight);
                     const float at = std::clamp(m_offset / static_cast<float>(maxScrollableHeight), 0.0f, 1.0f) * room;
                     scrollbarOffset = static_cast<u32>(gfx::Renderer::evenRows(static_cast<s32>(std::lround(at * 1.5f)), barShift));
@@ -19970,17 +20057,17 @@ namespace tsl {
         // ── Direct live notifications ──────────────────────────────────────────────
         // A live notification shown by this overlay itself, changed in place by its id:
         // no fade, no sound, the same spot, and no time-out while live (the user can still
-        // dismiss it). finishLive shows its last text, after which its time (finalDurationMs)
+        // dismiss it). finishLive shows its last text, after which its time (durationMs)
         // starts, with the sound unless sound is false. These live in this overlay only and
         // end with it; for one that carries on across overlays, or from a sysmodule or app,
         // use a .notify file with "update" (ult::LiveNotification, NOTIFICATIONS.md).
-        //   const u32 id = tsl::notification->showLive("Downloading · 0%", "MyOverlay");
+        //   const u32 id = tsl::notification->showLive("Downloading · 0%", 26, "MyOverlay");
         //   tsl::notification->updateLive(id, "Downloading · 42%");
         //   tsl::notification->finishLive(id, "Download complete");
         // Each returns false once the notification is gone (dismissed, or not shown).
         // An empty title keeps the one it has. Thread-safe.
-        u32  showLive(const std::string& text, const std::string& title = {}, size_t fontSize = 26,
-                      u32 finalDurationMs = 4000, bool silent = true, bool scroll = true);
+        u32  showLive(const std::string& msg, size_t fontSize = 26, const std::string& title = {},
+                      u32 durationMs = 4000, bool scroll = true, bool silent = true);
         bool updateLive(u32 id, const std::string& text, const std::string& title = {});
         bool finishLive(u32 id, const std::string& text, const std::string& title = {}, bool sound = true);
         bool dismissLive(u32 id);

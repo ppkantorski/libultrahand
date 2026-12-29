@@ -27,11 +27,11 @@
 #include <zlib.h>   // PNG wallpapers (convertPngToRgba)
 #endif
 #ifdef ULTRAHAND_OUNCE_BACKEND
-#include <malloc.h>   // mallinfo (getCurrentHeapSize on Switch 2)
 #include "ounce_backend.h"
+#endif
+#include <malloc.h>   // mallinfo (getFreeHeapSize)
 extern "C" char* fake_heap_start;   // libnx: the heap newlib's malloc grows in
 extern "C" char* fake_heap_end;
-#endif
 
 //#include <cstdlib>
 extern "C" { // assertion override
@@ -1551,7 +1551,7 @@ namespace ult {
     // memory for the larger picture). Every 3x3 pixels become 2x2, each the area average of
     // what it covers (weights 4, 2, 2, 1 of 9); the adjustments go in as with loadWallpaperFile.
     static void loadHidpiWallpaperScaled(const std::string& filePath) {
-        constexpr u32 SW = kHiWallW, DW = 448, DH = 720;
+        constexpr u32 SW = kHiDPIWallpaperWidth, DW = 448, DH = 720;
         constexpr size_t kIn = size_t(SW) * 4 * 3, kOut = size_t(DW) * 4 * 2;   // 3 rows in, 2 out
         // Full colour: 8-bit pre-multiplied RGB (as loadWallpaperFile), the adjustments baked in
         // after the load (bakeLoadedWallpaper)
@@ -1646,9 +1646,9 @@ namespace ult {
             // The file's size says which it is: a 672x1080 wallpaper is drawn pixel for pixel on a
             // HiDPI frame, and otherwise scaled to 448x720 as it is read (also when there is no
             // memory for the larger one). A 448x720 one is upscaled as it is drawn.
-            if (wallpaperFileBytes(WALLPAPER_PATH) == long(kHiWallW) * kHiWallH * 4) {
+            if (wallpaperFileBytes(WALLPAPER_PATH) == long(kHiDPIWallpaperWidth) * kHiDPIWallpaperHeight * 4) {
                 if (wallpaperHiDPI) {
-                    loadWallpaperFile(WALLPAPER_PATH, kHiWallW, kHiWallH);
+                    loadWallpaperFile(WALLPAPER_PATH, kHiDPIWallpaperWidth, kHiDPIWallpaperHeight);
                     if (!wallpaperData.empty()) return;
                 }
                 loadHidpiWallpaperScaled(WALLPAPER_PATH);
@@ -1697,7 +1697,7 @@ namespace ult {
     // An 8-bit wallpaper's size: 448x720, or 672x1080 (Switch 2 HiDPI, full colour)
     static inline bool fullWallSize(size_t n) {
     #ifdef ULTRAHAND_OUNCE_BACKEND
-        if (n == size_t(kHiWallW) * kHiWallH * 3) return true;
+        if (n == size_t(kHiDPIWallpaperWidth) * kHiDPIWallpaperHeight * 3) return true;
     #endif
         return n == kFullWallBytes;
     }
@@ -1748,7 +1748,7 @@ namespace ult {
         if (memcmp(t, wallpaperBaked, sizeof(t)) == 0) return;
         // (4-bit: 448x720, or 672x1080 on a HiDPI frame)
         const bool fourBit = !fullColorWallpaper && (wallpaperData.size() == size_t(448) * 720 * 2 ||
-                                                     wallpaperData.size() == size_t(kHiWallW) * kHiWallH * 2);
+                                                     wallpaperData.size() == size_t(kHiDPIWallpaperWidth) * kHiDPIWallpaperHeight * 2);
         if (!fourBit && !fullWallSize(wallpaperData.size())) { setWallpaperBaked(kNoWallAdjust); return; }   // nothing drawn
         if (!anyAdjust(wallpaperBaked)) {                 // plain picture: bake in place
             setWallpaperBaked(t);
@@ -2137,10 +2137,10 @@ namespace ult {
     bool setWallpaperFromPng(const std::string& pngPath) {
     #ifdef ULTRAHAND_OUNCE_BACKEND
         // Switch 2: a 672x1080 PNG too (shown 1:1 with HiDPI, see loadCurrentWallpaper)
-        const bool hiPng = pngHeaderOk(pngPath, kHiWallW, kHiWallH);
+        const bool hiPng = pngHeaderOk(pngPath, kHiDPIWallpaperWidth, kHiDPIWallpaperHeight);
         if (!hiPng && !pngHeaderOk(pngPath, 448, 720)) return false;   // nothing touched
         if (hiPng) {                                              // file first; the load picks the size
-            if (!convertPngToRgba(pngPath, WALLPAPER_PATH, kHiWallW, kHiWallH)) return false;
+            if (!convertPngToRgba(pngPath, WALLPAPER_PATH, kHiDPIWallpaperWidth, kHiDPIWallpaperHeight)) return false;
             reloadWallpaper();
             return true;
         }
@@ -2532,8 +2532,7 @@ namespace ult {
         }
     }
     
-#ifdef ULTRAHAND_OUNCE_BACKEND
-    u64 ounceFreeHeapBytes() {
+    u64 getFreeHeapSize() {
         // Free = the heap malloc has not taken yet (its whole size less what it took:
         // mallinfo().arena) plus what it took and holds free (fordblks).
         const struct mallinfo mi = mallinfo();
@@ -2543,7 +2542,6 @@ namespace ult {
         const u64 untouched = heapBytes > taken ? heapBytes - taken : 0;
         return untouched + static_cast<u64>(mi.fordblks);
     }
-#endif
 
     // Implementation
     OverlayHeapSize getCurrentHeapSize() {
@@ -2559,16 +2557,16 @@ namespace ult {
         // backend took before Ultrahand started. Its features follow that, rounded down
         // to 2 MB (4 MB at least), as they follow the heap size on Switch 1.
         {
-            const u64 freeBytes = ounceFreeHeapBytes();
+            const u64 freeBytes = getFreeHeapSize();
             constexpr u64 twoMB = 0x200000;
             u64 size = (freeBytes / twoMB) * twoMB;
             if (size < static_cast<u64>(OverlayHeapSize::Size_4MB))
                 size = static_cast<u64>(OverlayHeapSize::Size_4MB);
-        #ifdef ULTRAHAND_OUNCE_MIN_HEAP_MB
+        #ifdef SWITCH2_MIN_HEAP_MB
             // The overlay asks for at least this (its Makefile): its features as with that
             // heap, whatever is measured free.
-            if (size < static_cast<u64>(ULTRAHAND_OUNCE_MIN_HEAP_MB) * 0x100000)
-                size = static_cast<u64>(ULTRAHAND_OUNCE_MIN_HEAP_MB) * 0x100000;
+            if (size < static_cast<u64>(SWITCH2_MIN_HEAP_MB) * 0x100000)
+                size = static_cast<u64>(SWITCH2_MIN_HEAP_MB) * 0x100000;
         #endif
             heapSizeCache.cachedSize  = static_cast<OverlayHeapSize>(size);
             heapSizeCache.initialized = true;
@@ -2694,7 +2692,7 @@ namespace ult {
 #endif
     std::string loaderTitle = extractTitle(loaderInfo);
 
-    std::string loaderVersion() {
+    std::string getLoaderVersion() {
     #if defined(__SWITCH2__)
         // Read once found (the SD card may not be mounted yet on an early call: asked again)
         static std::string s_version;

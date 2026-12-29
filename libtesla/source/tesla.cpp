@@ -1358,7 +1358,7 @@ constexpr u32 kNotifIconMaxSide = 128;
 
 // RGBA8888 (straight) resized: an area average where it shrinks, bilinear where it grows, each
 // axis on its own; blended premultiplied, so transparent pixels don't darken the edges.
-void gfx::resampleRGBA8888(const u8* src, u32 sw, u32 sh, u8* dst, u32 dw, u32 dh) {
+void gfx::resizeBitmap(const u8* src, u32 sw, u32 sh, u8* dst, u32 dw, u32 dh) {
     if (!sw || !sh || !dw || !dh) return;
     struct Tap { u32 i; float w; };
     // The taps of output position j (of m) from n inputs; at most kMaxTaps
@@ -1480,12 +1480,12 @@ void NotificationPrompt::applyLiveText_NoLock(Slot& slot, const std::string& tex
     repackSlots_NoLock(now);
 }
 
-u32 NotificationPrompt::showLive(const std::string& text, const std::string& title, size_t fontSize,
-                                 u32 finalDurationMs, bool silent, bool scroll) {
+u32 NotificationPrompt::showLive(const std::string& msg, size_t fontSize, const std::string& title,
+                                 u32 durationMs, bool scroll, bool silent) {
     static std::atomic<u32> s_nextId{1};
     u32 id = s_nextId.fetch_add(1, std::memory_order_relaxed);
     if (id == 0) id = s_nextId.fetch_add(1, std::memory_order_relaxed);   // (0: none)
-    show(text, fontSize, 20, {}, title, finalDurationMs, false, false, true, {}, {}, {},
+    show(msg, fontSize, 20, {}, title, durationMs, false, false, true, {}, {}, {},
          silent, true, scroll, id);
     return id;
 }
@@ -1671,7 +1671,7 @@ void NotificationPrompt::update() {
                 } else if (side) {
                     boxed.reset(new (std::nothrow) u8[kDim8888]);
                     if (boxed)
-                        gfx::resampleRGBA8888(file.get(), side, side, boxed.get(), NOTIF_ICON_DIM, NOTIF_ICON_DIM);
+                        gfx::resizeBitmap(file.get(), side, side, boxed.get(), NOTIF_ICON_DIM, NOTIF_ICON_DIM);
                 }
                 if (boxed) {
                     const u8* s8 = boxed.get();
@@ -2152,7 +2152,7 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
             // frame's RGBA4444 alone.
             // (Not with HiDPI yet: the backend places it in frame pixels and matches it against
             // the 1x icon, which the 1.5x frame no longer holds; the scaled icon stays.)
-            if (slot.icon8888 && fadeAlpha >= 1.0f && !tsl::gfx::Renderer::hidpi())
+            if (slot.icon8888 && fadeAlpha >= 1.0f && !tsl::gfx::Renderer::isHiDPI())
                 uhBackendFrameImage(static_cast<int16_t>(dstX), static_cast<int16_t>(iconVertPad + baseY),
                                     static_cast<uint16_t>(NOTIF_ICON_DIM), static_cast<uint16_t>(NOTIF_ICON_DIM),
                                     slot.icon8888.get(), slot.iconHi.get(), slot.iconHiSide, slot.iconKey);
@@ -2318,7 +2318,7 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
             const u32 rgba = u32(fadedBorderColor.r) * 17u | (u32(fadedBorderColor.g) * 17u << 8) |
                              (u32(fadedBorderColor.b) * 17u << 16) | (u32(fadedBorderColor.a) * 17u << 24);
             // In frame pixels: 1.5x the layout's with HiDPI
-            const float k = tsl::gfx::Renderer::hidpi() ? 1.5f : 1.0f;
+            const float k = tsl::gfx::Renderer::isHiDPI() ? 1.5f : 1.0f;
             uhBackendFrameOutline(float(g.boxX) * k, float(boxY) * k, float(g.boxW) * k, float(boxH) * k,
                                   float(S2_RADIUS) * k, float(S2_BORDER) * k, rgba);
         }

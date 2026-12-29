@@ -738,7 +738,7 @@ namespace ult {
     // header, .uaw header). A 672x1080 one is drawn pixel for pixel when this is set; a still
     // one is otherwise scaled to 448x720 as it is loaded.
     extern bool wallpaperHiDPI;
-    inline constexpr u32 kHiWallW = 672, kHiWallH = 1080;
+    inline constexpr u32 kHiDPIWallpaperWidth = 672, kHiDPIWallpaperHeight = 1080;
     extern std::atomic<u32> wallpaperGeneration;  // bumped on every wallpaper (re)load / free
     extern std::atomic<bool> inPlot;
     
@@ -896,11 +896,9 @@ namespace ult {
 
     // Implementation
     OverlayHeapSize getCurrentHeapSize();
-#ifdef ULTRAHAND_OUNCE_BACKEND
-    // Switch 2: the memory free in this process's heap now (what malloc has not taken, plus
-    // what it took and holds free), as getCurrentHeapSize measures it at start
-    u64 ounceFreeHeapBytes();
-#endif
+
+    // The memory free in the overlay's heap now, in bytes
+    u64 getFreeHeapSize();
     
     extern OverlayHeapSize currentHeapSize;
     
@@ -915,9 +913,9 @@ namespace ult {
     extern std::string loaderTitle;
 
     // nx-ovlloader's version, clean ("2.0.4"). Switch 2: from the version field in its
-    // plugin's header (/kaihen/plugins/ovll/ovll.nso, see ult::module::version), else from its
+    // plugin's header (/kaihen/plugins/nx-ovlloader/nx-ovlloader.nso, see ult::module::version), else from its
     // loader info, as on Switch 1.
-    std::string loaderVersion();
+    std::string getLoaderVersion();
     extern bool expandedMemory;
     extern bool furtherExpandedMemory;
     extern bool limitedMemory;

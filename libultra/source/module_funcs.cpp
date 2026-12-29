@@ -117,7 +117,6 @@ namespace ult::module {
         }
 
         const std::string kPluginsDir = "sdmc:/kaihen/plugins/";
-        const std::string kOffloadDir = "sdmc:/kaihen/plugins/.offload/";   // (older layout)
 
         std::string folderPath(const std::string& name)  { return kPluginsDir + name; }
         std::string pluginPath(const std::string& name)  { return kPluginsDir + name + "/" + name + ".nso"; }
@@ -125,17 +124,15 @@ namespace ult::module {
         std::string flagsPath(const std::string& name)   { return kPluginsDir + name + "/flags"; }
         std::string manualPath(const std::string& name)  { return kPluginsDir + name + "/flags/manual.flag"; }
         std::string loosePath(const std::string& name)   { return kPluginsDir + name + ".nso"; }
-        std::string offloadPath(const std::string& name) { return kOffloadDir + name + ".nso"; }
 
         // kaiHEN's limit: a larger toolbox.json gives the defaults
         constexpr long kMaxToolboxSize = 1024;
 
         // The file the plugin starts from: a loose one first (kaiHEN moves it over the one in
-        // the folder), then the folder's, then an old .offload one. "" when there is none.
+        // the folder), then the folder's. "" when there is none.
         std::string executablePath(const std::string& name) {
             if (isFile(loosePath(name)))   return loosePath(name);
             if (isFile(pluginPath(name)))  return pluginPath(name);
-            if (isFile(offloadPath(name))) return offloadPath(name);
             return {};
         }
 
@@ -401,10 +398,7 @@ namespace ult::module {
         Settings read;
         if (parseToolbox(readToolboxText(text), read))
             out = read;
-        // Only in an old .offload: auto start off, as that layout meant
-        if (!isFile(loosePath(text)) && !isFile(pluginPath(text)) && isFile(offloadPath(text)))
-            out.autoStart = false;
-        // flags/manual.flag: not started at boot (kaiHEN ignores toolbox.json's old auto_start)
+        // flags/manual.flag: not started at boot
         if (isFile(manualPath(text)))
             out.autoStart = false;
         return out;
@@ -436,13 +430,6 @@ namespace ult::module {
         if (!makeName(text, name)) return false;
         if (isFile(loosePath(text)))
             return moveInto(text, loosePath(text));
-        if (!isFile(pluginPath(text)) && isFile(offloadPath(text))) {
-            if (!moveInto(text, offloadPath(text))) return false;
-            // It was kept out of the boot: so it stays
-            if (!isSelf(text)) writeManualFlag(text, true);
-            rmdir(kOffloadDir.c_str());   // (only when it is empty now)
-            return true;
-        }
         return isFile(pluginPath(text));
     }
 

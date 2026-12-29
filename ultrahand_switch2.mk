@@ -16,13 +16,11 @@
 # - turns on libtesla's VI2 backend (ULTRAHAND_OUNCE_BACKEND).
 #
 # Optional, in the Makefile (inside ifeq ($(SWITCH2),1) ... endif, or always):
-#   CFLAGS += -DULTRAHAND_NO_CURL=1             an overlay that downloads nothing:
-#                                               no curl/mbedtls (drop them from LIBS too)
-#   CFLAGS += -DULTRAHAND_OUNCE_MIN_HEAP_MB=10  features as with at least this heap
+#   CFLAGS += -DNO_HIDPI_DIRECTIVE=1    drawn at 448x720
+#   CFLAGS += -DSWITCH2_MIN_HEAP_MB=10  features as with at least this heap
 #
-# Debugging only: make ounce VI_LOGGING=1 builds in the VI2 log (sdmc:/kaihen/vi2.log),
-# its statistics and config.ini's ounce_hid_probe. Without it (release builds) none of
-# that is compiled. Run make clean when switching, as the objects do not track it.
+# Debugging only: make ounce VI_LOGGING=1 builds in the VI2 log (sdmc:/kaihen/vi2.log)
+# and its statistics. Without it (release builds) none of that is compiled. Run make clean when switching, as the objects do not track it.
 #---------------------------------------------------------------------------------
 ifeq ($(SWITCH2),1)
 

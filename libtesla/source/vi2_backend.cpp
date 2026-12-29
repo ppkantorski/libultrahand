@@ -30,17 +30,12 @@
  *     - Everything is torn down before the NRO returns: nx-ovlloader reuses the heap.
  *
  *   config.ini [ultrahand], all optional:
- *     ounce_rotation        = auto | 0 | 90 | 270  (the angle the panel turns the plane)
- *     ounce_resolution      = auto | 720 | 1080
- *     ounce_touch_space     = auto | 720 | 1080    (the space HID reports touches in)
- *     ounce_handheld_square = 1 (0 = off)          (handheld, pitch-linear image only: 1080x1080, see hostStart)
- *     ounce_alpha_gamma     = 2.1 (1 = off)        (the frame background's alpha, see g_alphaGamma)
- *     ounce_chat_hold_ms    = 500 (0 = off)        (holding C opens / closes as the combo, see kChatLifoOffset;
- *                                                   Input Settings' Hold C to Open)
- *     ounce_hid_probe       = 0 (1 = on)           (logs HID shared memory changes, see HidProbe)
- *     on_lock_screen        = false | true         (Feature Settings' On Lock Screen, see lockScreenUp)
+ *     ounce_alpha_gamma  = 2.1 (1 = off)  (the frame background's alpha, see g_alphaGamma)
+ *     ounce_chat_hold_ms = 500 (0 = off)  (holding C opens / closes as the combo, see kChatLifoOffset;
+ *                                          Input Settings' Hold C to Open)
+ *     on_lock_screen     = false | true   (Feature Settings' On Lock Screen, see lockScreenUp)
  *   Log: sdmc:/kaihen/vi2.log, kept across restarts (up to 64 KB); only in a build made with
- *   VI_LOGGING=1 (ounce_hid_probe too: both are for debugging).
+ *   VI_LOGGING=1 (for debugging).
  *
  *   For the latest updates and contributions, visit the project's GitHub repository.
  *   (GitHub Repository: https://github.com/ppkantorski/Ultrahand-Overlay)
@@ -75,7 +70,7 @@
 #include "vi2_surface.hpp"
 #include "global_vars.hpp"   // ult::ULTRAHAND_CONFIG_INI_PATH, ULTRAHAND_PROJECT_NAME
 #include "ini_funcs.hpp"     // ult::getKeyValuePairsFromSection
-#include "tsl_utils.hpp"     // ult::ounceFreeHeapBytes
+#include "tsl_utils.hpp"     // ult::getFreeHeapSize
 
 extern "C" void __libnx_init_time(void);
 
@@ -246,7 +241,6 @@ namespace {
 #endif
     bool  g_touch1080    = false;        // a position past 1280x720 was seen: 1920x1080 space
     bool  g_touchWasDown = false;
-    int   g_touchSetting = -1;           // config.ini ounce_touch_space: -1 auto, 720, 1080 (Vi2Surface::setScreen0Mode)
     u32   g_frameSeq = 0;                // bumped for each changed frame or layer move
 #if VI_LOGGING
     u32   g_submitCount = 0;             // frames Tesla handed over (the 10 s statistics)
@@ -436,10 +430,6 @@ namespace {
         u32 n = 0;
         void clear() { n = 0; }
     };
-    inline bool boxNear(const Box& a, const Box& b) {
-        return a.x0 <= b.x1 + kBoxGap && b.x0 <= a.x1 + kBoxGap &&
-               a.y0 <= b.y1 + kBoxGap && b.y0 <= a.y1 + kBoxGap;
-    }
     inline u64 boxArea(const Box& a) { return static_cast<u64>(a.x1 - a.x0) * (a.y1 - a.y0); }
     // The union of two near rectangles is worth drawing instead of the two: at most a quarter
     // more than both (plus a little, for small ones), as when they overlap or sit side by side.
@@ -1187,7 +1177,7 @@ namespace {
 
     // RGBA8888 (straight) resized: an area average where it shrinks, bilinear where it grows,
     // each axis on its own; blended premultiplied. (As tesla.cpp's, for the notification icons.)
-    void resampleRGBA8888(const u32* src, u32 sw, u32 sh, u32* dst, u32 dw, u32 dh) {
+    void resizeBitmap(const u32* src, u32 sw, u32 sh, u32* dst, u32 dw, u32 dh) {
         if (!sw || !sh || !dw || !dh) return;
         struct Tap { u32 i; float w; };
         constexpr u32 kMaxTaps = 20;
@@ -2179,7 +2169,7 @@ namespace {
             const s32 core = pluginOtherCore(-1, 2 + static_cast<int>(i));   // (past the system's two)
             u32*& strip = s_blStrip[2 + i];
             if (core < 0) return;
-            if (!strip && ult::ounceFreeHeapBytes() >= kStripBytes + kKeepFree)
+            if (!strip && ult::getFreeHeapSize() >= kStripBytes + kKeepFree)
                 strip = static_cast<u32*>(std::aligned_alloc(64, kStripBytes));
             if (!strip) return;
             ueventCreate(&s_helperGo[i], true);
@@ -2272,7 +2262,7 @@ namespace {
                 continue;
             mutexLock(&g_stateLock);
             if (const ImgEntry* e = findEntry(hm.key); e && e->hi && e->hiN) {
-                resampleRGBA8888(e->hi, e->hiN, e->hiN, hm.tgt, tw, th);
+                resizeBitmap(e->hi, e->hiN, e->hiN, hm.tgt, tw, th);
                 hm.tw = tw; hm.th = th; hm.tgtKey = hm.key; hm.tgtGen = s_layoutGen;
             }
             mutexUnlock(&g_stateLock);
@@ -2550,14 +2540,8 @@ namespace {
     // Orientation
     //-----------------------------------------------------------------------------
 
-    int  g_rotSetting = -1;          // config.ini ounce_rotation: -1 auto, else 0 / 90 / 270
-    int  g_resSetting = -1;          // config.ini ounce_resolution: -1 auto, 720, 1080
-    bool g_squareSetting = true;     // config.ini ounce_handheld_square (default 1; 0 = off, see hostStart)
     std::atomic<u32> g_chatHoldMs{500};   // config.ini ounce_chat_hold_ms (default 500; 0 = off, see kChatLifoOffset)
     u32  g_chatOnMs = 500;           // the time it has when switched on (uhBackendSetChatHold)
-#if VI_LOGGING
-    bool g_hidProbe = false;         // config.ini ounce_hid_probe (default 0, see HidProbe)
-#endif
     bool g_onLockScreen = false;     // config.ini on_lock_screen (default false, see lockScreenUp)
     bool g_hiRes = false;            // 1080p chosen at start (else 720p, for good)
 
@@ -2568,14 +2552,13 @@ namespace {
     // that way: the display fits buffers in its own landscape orientation, and it came out
     // stretched and off the screen. A block-linear image has no rotation: 1920x1080 in both.)
     void imageSizeFor(int rot, u32* w, u32* h) {
-        if (!g_hiRes)                                   { *w = Vi2Surface::kWidth; *h = Vi2Surface::kHeight; }
-        else if (g_squareSetting && g_rotSetting < 0 && rot != 0) { *w = 1080; *h = 1080; }
-        else                                            { *w = 1920; *h = 1080; }
+        if (!g_hiRes)      { *w = Vi2Surface::kWidth; *h = Vi2Surface::kHeight; }
+        else if (rot != 0) { *w = 1080; *h = 1080; }
+        else               { *w = 1920; *h = 1080; }
     }
 
     // The angle to draw at (mode: 1 handheld, 0 docked)
     int rotationFor(int mode) {
-        if (g_rotSetting >= 0) return g_rotSetting;
         return mode == 1 && !g_blockLinear.load(std::memory_order_relaxed) ? 90 : 0;
     }
 
@@ -2593,16 +2576,13 @@ namespace {
     }
 
     // The [ultrahand] settings above from sdmc:/config/ultrahand/config.ini (read once, at
-    // start, with libultra's reader: that one section, kept as text), and ounce_rotation's angle
-    // returned. Values are read as before: a missing key keeps its default.
-    int readRotationSetting() {
+    // start, with libultra's reader: that one section, kept as text). A missing key keeps its
+    // default.
+    void readSettings() {
         const auto section = ult::getKeyValuePairsFromSection(ult::ULTRAHAND_CONFIG_INI_PATH, ult::ULTRAHAND_PROJECT_NAME);
         const auto value = [&section](const char* key) -> const char* {
             const auto it = section.find(key);
             return it == section.end() ? nullptr : it->second.c_str();
-        };
-        const auto is = [](const char* v, const char* word) {
-            return std::strncmp(v, word, std::strlen(word)) == 0;
         };
         const char* v = nullptr;
         if ((v = value("ounce_alpha_gamma"))) {
@@ -2611,30 +2591,13 @@ namespace {
             if (gm > 3.0f) gm = 3.0f;
             g_alphaGamma = gm;
         }
-        if ((v = value("ounce_handheld_square")))
-            g_squareSetting = !(*v == '0' || is(v, "false"));
         if ((v = value("on_lock_screen")))
-            g_onLockScreen = (*v == '1' || is(v, "true"));
-    #if VI_LOGGING
-        if ((v = value("ounce_hid_probe")))
-            g_hidProbe = (*v == '1' || is(v, "true"));
-    #endif
+            g_onLockScreen = (*v == '1' || std::strncmp(v, "true", 4) == 0);
         if ((v = value("ounce_chat_hold_ms"))) {
             const long ms = std::strtol(v, nullptr, 10);
             g_chatHoldMs = ms <= 0 ? 0u : static_cast<u32>(std::clamp<long>(ms, 200, 3000));
             if (ms > 0) g_chatOnMs = g_chatHoldMs;
         }
-        if ((v = value("ounce_touch_space")))
-            g_touchSetting = is(v, "1080") ? 1080 : (is(v, "720") ? 720 : -1);
-        if ((v = value("ounce_resolution")))
-            g_resSetting = is(v, "1080") ? 1080 : (is(v, "720") ? 720 : -1);
-        int result = -1;   // auto
-        if ((v = value("ounce_rotation"))) {
-            if (is(v, "90"))       result = 90;
-            else if (is(v, "270")) result = 270;
-            else if (v[0] == '0')  result = 0;
-        }
-        return result;
     }
 
     //-----------------------------------------------------------------------------
@@ -2652,7 +2615,7 @@ namespace {
     // open combo does; a shorter press is left to the system (GameChat).
     //
     // Where: Switch 2's HID shared memory keeps C in a block at 0x3E000, past the end of Switch
-    // 1's layout (found with HidProbe, FW 23.0.1). It is laid out as HOME's lifo: a 0x20 header,
+    // 1's layout (found on FW 23.0.1). It is laid out as HOME's lifo: a 0x20 header,
     // then 17 entries of 0x18, and C is bit 0 of the word 0x10 into each entry (0x3E030 + n x
     // 0x18). Only those words are relied on: its header and sampling fields do not behave as
     // HOME's (reading the entry at the header's tail never saw a press). While C is down the
@@ -2707,121 +2670,6 @@ namespace {
             g_chatHoldMs = 0;
         }
     }
-
-#if VI_LOGGING
-    // A diagnostic, off unless config.ini ounce_hid_probe = 1: finds where Switch 2's HID shared
-    // memory keeps an input libounce's (Switch 1) layout does not know (it found C's block).
-    //   Calibration: for kCalibrateMs every 8-byte word that changes is marked noisy (sensors,
-    //   timestamps, counters moving with nothing pressed); it starts again while a button or the
-    //   touch screen is in use, so a press does not mark its own words.
-    //   Then each change of another word is logged (offset, old -> new, ms since start), except
-    //   counter steps (up by 1..0x40 from non-zero, or a non-single-bit value of 0x11 or less going
-    //   to 0: sampling numbers and lifo positions); at most kPerWord lines a word and kMaxLines in
-    //   all, with a summary of the words that changed every kSummaryMs.
-    //   Use: set it, let the overlay restart, keep still until "calibrated", press only the input
-    //   being looked for. Read-only (the memory is mapped R); ~292 KiB (a copy, marks and counts)
-    //   only while it is on.
-    struct HidProbe {
-        static constexpr size_t kBytes = 0x40000;            // libounce maps this much
-        static constexpr size_t kWords = kBytes / 8;
-        static constexpr u64    kCalibrateMs = 5000;
-        static constexpr u32    kMaxLines = 400;
-        static constexpr u8     kPerWord = 6;
-        static constexpr u64    kSummaryMs = 10000;
-        static constexpr u32    kMaxHits = 64;
-        u8*  perWord = nullptr;                              // lines so far, per word
-        u32  hitOff[kMaxHits] = {};                          // words changed since the last summary
-        u32  hitN[kMaxHits] = {};
-        u32  hits = 0;
-        u64  lastSummaryMs = 0;
-        u64* prev = nullptr;
-        u8*  noisy = nullptr;                                // a bit per word
-        u64  startMs = 0;
-        u32  lines = 0;
-        bool calibrated = false;
-
-        bool start(u64 nowMs) {
-            const u64* mem = static_cast<const u64*>(hidGetSharedmemAddr());
-            if (!mem) return false;
-            prev  = static_cast<u64*>(std::malloc(kBytes));
-            noisy = static_cast<u8*>(std::calloc(kWords / 8, 1));
-            perWord = static_cast<u8*>(std::calloc(kWords, 1));
-            if (!prev || !noisy || !perWord) { stop(); return false; }
-            std::memcpy(prev, mem, kBytes);
-            startMs = nowMs;
-            VI_LOG("[vi2] hid probe: on; calibrating %llu ms, keep still (known: home 0x%zx, sleep 0x%zx, "
-                 "capture 0x%zx, npad 0x%zx, size 0x%zx)\n", static_cast<unsigned long long>(kCalibrateMs),
-                 offsetof(HidSharedMemory, home_button), offsetof(HidSharedMemory, sleep_button),
-                 offsetof(HidSharedMemory, capture_button), offsetof(HidSharedMemory, npad), sizeof(HidSharedMemory));
-            return true;
-        }
-
-        void stop() {
-            std::free(prev);  prev = nullptr;
-            std::free(noisy); noisy = nullptr;
-            std::free(perWord); perWord = nullptr;
-        }
-
-        static bool counterStep(u64 a, u64 b) {
-            // (a button word going from 0 to its bit is no counter: B's 0 -> 2 must show)
-            return (a != 0 && b > a && b - a <= 0x40) || (b == 0 && a != 0 && a <= 0x11 && (a & (a - 1)) != 0);
-        }
-
-        void poll(u64 nowMs, bool inputActive) {
-            if (!prev) return;
-            const u64* mem = static_cast<const u64*>(hidGetSharedmemAddr());
-            if (!mem) return;
-            if (!calibrated && inputActive) {   // (the marks so far are from the press: start again)
-                if (nowMs - startMs >= 1000)
-                    VI_LOG("[vi2] hid probe: input during calibration, starting it again\n");
-                startMs = nowMs;
-                std::memset(noisy, 0, kWords / 8);
-                std::memcpy(prev, mem, kBytes);
-                return;
-            }
-            const bool calibrating = nowMs - startMs < kCalibrateMs;
-            if (!calibrating && !calibrated) {
-                calibrated = true;
-                u32 n = 0;
-                for (size_t i = 0; i < kWords / 8; ++i) n += static_cast<u32>(__builtin_popcount(noisy[i]));
-                VI_LOG("[vi2] hid probe: calibrated (%u of %zu words move by themselves); press the button now\n",
-                     n, kWords);
-            }
-            for (size_t i = 0; i < kWords; ++i) {
-                const u64 v = mem[i];
-                if (v == prev[i]) continue;
-                if (calibrating) {
-                    noisy[i >> 3] |= static_cast<u8>(1u << (i & 7));
-                } else if (!(noisy[i >> 3] & (1u << (i & 7))) && !counterStep(prev[i], v)) {
-                    u32 h = 0;
-                    while (h < hits && hitOff[h] != i * 8) ++h;
-                    if (h == hits && hits < kMaxHits) { hitOff[hits] = static_cast<u32>(i * 8); hitN[hits++] = 0; }
-                    if (h < hits) ++hitN[h];
-                    if (lines < kMaxLines && perWord[i] < kPerWord) {
-                        ++lines;
-                        ++perWord[i];
-                        VI_LOG("[vi2] hid probe +%llu ms: 0x%05zx  %016llx -> %016llx\n",
-                             static_cast<unsigned long long>(nowMs - startMs), i * 8,
-                             static_cast<unsigned long long>(prev[i]), static_cast<unsigned long long>(v));
-                        if (lines == kMaxLines) VI_LOG("[vi2] hid probe: %u lines, only summaries now\n", kMaxLines);
-                    }
-                }
-                prev[i] = v;
-            }
-            if (calibrated && hits && nowMs - lastSummaryMs >= kSummaryMs) {
-                lastSummaryMs = nowMs;
-                char buf[640];
-                int n = std::snprintf(buf, sizeof(buf), "[vi2] hid probe summary +%llu ms:",
-                                      static_cast<unsigned long long>(nowMs - startMs));
-                for (u32 h = 0; h < hits && n > 0 && n < static_cast<int>(sizeof(buf)) - 24; ++h)
-                    n += std::snprintf(buf + n, sizeof(buf) - n, " 0x%05x x%u", hitOff[h], hitN[h]);
-                VI_LOG("%s\n", buf);
-                hits = 0;
-            }
-        }
-    };
-    HidProbe g_probe;
-#endif // VI_LOGGING
 
     u64    g_blockedAruids[32];
     size_t g_blockedAruidCount = 0;
@@ -2917,8 +2765,7 @@ namespace {
     // First touch, in 1280x720 screen space. False when nothing touches the screen.
     // The space HID reports in is not certain on Switch 2: one session showed 1920x1080
     // positions (23,783), and scaling everything from 1920x1080 then misplaced touches in
-    // another. So config.ini [ultrahand] ounce_touch_space = 720 | 1080 fixes it, and auto
-    // (the default) takes 1280x720 until a position past it is seen.
+    // another. So it is taken as 1280x720 until a position past that is seen.
     bool pollTouch(u32* outX, u32* outY) {
         if (!g_hidOk)
             return false;
@@ -2937,11 +2784,9 @@ namespace {
         g_touchWasDown = true;
         if (!g_touch1080 && (x >= Vi2Surface::kWidth || y >= Vi2Surface::kHeight)) {
             g_touch1080 = true;
-            VI_LOG("[vi2] touch at %u,%u is past 1280x720: %s\n", x, y,
-                 g_touchSetting < 0 ? "scaling from 1920x1080 from now on" : "(ounce_touch_space set)");
+            VI_LOG("[vi2] touch at %u,%u is past 1280x720: scaling from 1920x1080 from now on\n", x, y);
         }
-        const bool scale = (g_touchSetting == 1080) || (g_touchSetting < 0 && g_touch1080);
-        if (scale) {
+        if (g_touch1080) {
             x = x * 2u / 3u;
             y = y * 2u / 3u;
         }
@@ -3322,9 +3167,6 @@ namespace {
         bool chatDown            = false;   // the C button (see kChatLifoOffset)
         bool chatFired           = false;   // this hold has opened / closed the overlay (or let go)
         bool chatAll             = false;   // all 17 slots were set during this press
-    #if VI_LOGGING
-        bool inputActive         = false;   // a button or touch at the last poll (HidProbe)
-    #endif
         u64  chatDownMs          = 0;
         bool chatOff             = g_chatHoldMs == 0;
         const u64 hostStartMs    = armTicksToNs(armGetSystemTick()) / 1000000ULL;
@@ -3736,9 +3578,6 @@ namespace {
             // C held for g_chatHoldMs: one open / close, as the combo (once per hold)
             bool chatHoldEdge = false;
 
-        #if VI_LOGGING
-            g_probe.poll(tMs, inputActive);
-        #endif
             const u32 chatHoldMs = g_chatHoldMs.load(std::memory_order_acquire);
             if (chatOff != (chatHoldMs == 0)) {
                 chatOff = !chatOff;
@@ -3977,8 +3816,8 @@ namespace {
                 if (mode != lastMode || rot != rotation) {
                     const int lastModeBefore = lastMode;
 
-                    VI_LOG("[vi2] %s (%s), rotation %d%s\n", mode == 1 ? "handheld" : "docked",
-                         fromApm ? "apm" : "hid", rot, g_rotSetting >= 0 ? " (config)" : "");
+                    VI_LOG("[vi2] %s (%s), rotation %d\n", mode == 1 ? "handheld" : "docked",
+                         fromApm ? "apm" : "hid", rot);
 
                     lastMode = mode;
                     rotation = rot;
@@ -4065,9 +3904,6 @@ namespace {
                 prevCombo = comboNow;
                 u32 tx = 0, ty = 0;
                 const bool touching = pollTouch(&tx, &ty);
-            #if VI_LOGGING
-                inputActive = btns != 0 || touching;
-            #endif
                 if (powerMenu) {
                     const bool aDown = (btns & HidNpadButton_A) != 0;
                     const bool bDown = (btns & HidNpadButton_B) != 0;
@@ -4661,12 +4497,9 @@ namespace {
     void hostStart() {
         s_outsideFailed = screen2Refused();
         cellsAllOpen(armTicksToNs(armGetSystemTick()) / 1000000ULL);
-        g_rotSetting = readRotationSetting();
-        VI_LOG("[vi2] frosted glass build 13\n");
-        VI_LOG("[vi2] ounce_rotation = %d, ounce_resolution = %d, ounce_touch_space = %d (-1 = auto), ounce_alpha_gamma = %.2f, "
-             "ounce_chat_hold_ms = %u, ounce_hid_probe = %d, on_lock_screen = %d\n",
-             g_rotSetting, g_resSetting, g_touchSetting, static_cast<double>(g_alphaGamma), g_chatHoldMs.load(), g_hidProbe ? 1 : 0,
-             g_onLockScreen ? 1 : 0);
+        readSettings();
+        VI_LOG("[vi2] ounce_alpha_gamma = %.2f, ounce_chat_hold_ms = %u, on_lock_screen = %d\n",
+             static_cast<double>(g_alphaGamma), g_chatHoldMs.load(), g_onLockScreen ? 1 : 0);
 
         // Block-linear: the strips it is drawn through
         for (u32 i = 0; i < 2; ++i)
@@ -4684,8 +4517,7 @@ namespace {
             constexpr u64 kKeepForUltrahand = 10ull * 1024 * 1024;
             const u64 heap = envHasHeapOverride() ? envGetHeapOverrideSize() : 0;
             const u64 hiBytes = Vi2Surface::bufferBytesFor(1920, 1080, g_surface.blockLinear());
-            const bool fits = heap >= hiBytes + kKeepForUltrahand;
-            const bool hiRes = (g_resSetting == 1080) || (g_resSetting < 0 && fits);
+            const bool hiRes = heap >= hiBytes + kKeepForUltrahand;
             g_hiRes = hiRes;
             if (hiRes) {
                 g_surface.setResolution(1920, 1080);
@@ -4695,9 +4527,9 @@ namespace {
                 // only makes the image again in place, never falling back to 720p.
                 g_surface.setReserve(hiBytes);
             }
-            VI_LOG("[vi2] heap %llu KiB, 1080p buffers %llu KiB: %s (ounce_resolution %d)\n",
+            VI_LOG("[vi2] heap %llu KiB, 1080p buffers %llu KiB: %s\n",
                  static_cast<unsigned long long>(heap / 1024), static_cast<unsigned long long>(hiBytes / 1024),
-                 hiRes ? "1080p" : "720p", g_resSetting);
+                 hiRes ? "1080p" : "720p");
             
             // Pitch-linear only (block-linear, the display turns the image itself, all 1920x1080):
             // handheld, the plane is scanned out on the portrait panel's own axes: a 1920x1080
@@ -4705,15 +4537,14 @@ namespace {
             // that the panel then takes 1080 of. A 1080x1080 image gives that axis the panel's
             // own 1080 (1.5 per overlay pixel, as docked) and leaves the other as it is: the
             // same look (better, tried on the console) for 44% less to draw (in the memory set
-            // aside for 1920x1080 all the same). config.ini [ultrahand] ounce_handheld_square = 0
-            // turns it off. Docked (the
-            // TV's own landscape 1920x1080, nothing turned) at the start: 1920x1080.
+            // aside for 1920x1080 all the same). Docked (the TV's own landscape 1920x1080, nothing
+            // turned) at the start: 1920x1080.
             // (Docking or undocking later makes the image again: the host thread's mode check.)
-            if (hiRes && g_squareSetting && g_rotSetting < 0 && !g_surface.blockLinear() && detectHandheld() == 1) {
+            if (hiRes && !g_surface.blockLinear() && detectHandheld() == 1) {
                 u32 w = 0, h = 0;
                 imageSizeFor(90, &w, &h);
                 g_surface.setResolution(w, h);
-                VI_LOG("[vi2] handheld: %ux%u image (ounce_handheld_square)\n", w, h);
+                VI_LOG("[vi2] handheld: %ux%u image\n", w, h);
             }
         }
         ueventCreate(&g_frameTaken, true);
@@ -4730,10 +4561,6 @@ namespace {
                 eventClear(&g_powerEvent);   // (a press from before the overlay started)
             if (g_chatHoldMs)
                 setupChatButton();
-        #if VI_LOGGING
-            if (g_hidProbe && g_hidOk && !g_probe.start(armTicksToNs(armGetSystemTick()) / 1000000ULL))
-                VI_LOG("[vi2] hid probe: no memory for it\n");
-        #endif
             VI_LOG("[vi2] HOME event %d, power event %d, C hold %u ms\n", g_homeEventOk ? 1 : 0,
                  g_powerEventOk ? 1 : 0, g_chatHoldMs.load());
         }
@@ -4810,9 +4637,6 @@ namespace {
             g_powerEventOk = false;
         }
         lockScreenClose();
-    #if VI_LOGGING
-        g_probe.stop();
-    #endif
         if (g_hidsysOk) {
             hidsysExit();
             g_hidsysOk = false;

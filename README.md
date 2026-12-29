@@ -170,7 +170,7 @@ INCLUDES += lib/libultrahand/common lib/libultrahand/libultra/include lib/libult
 LIBS := -lcurl -lz -lminizip -lmbedtls -lmbedx509 -lmbedcrypto -lnx
 ```
 
-`-lminizip` can be omitted for overlays that do not use download or unzip functionality.
+`-lminizip` can be omitted for overlays that do not use download or unzip functionality. With `-Wl,--gc-sections`, an overlay that never calls `ult::downloadFile` or `ult::syncNtp` has no curl or mbedtls code in it, with nothing to set.
 
 ### Services
 
@@ -283,10 +283,8 @@ Optional Switch 2 flags:
 
 ```makefile
 ifeq ($(SWITCH2),1)
-CFLAGS += -DULTRAHAND_NO_CURL=1             # downloads nothing: build without curl/mbedtls
-CFLAGS += -DULTRAHAND_OUNCE_MIN_HEAP_MB=10  # lowest heap size getCurrentHeapSize() reports
-CFLAGS += -DULTRAHAND_NO_HIDPI=1            # draw at 448x720 (overlays that write the framebuffer)
-CFLAGS += -DULTRAHAND_NO_HIDPI_WALLPAPER=1  # load wallpapers at 448x720 (overlays that draw their own)
+CFLAGS += -DNO_HIDPI_DIRECTIVE=1    # draw at 448x720 (overlays that write the framebuffer)
+CFLAGS += -DSWITCH2_MIN_HEAP_MB=10  # lowest heap size getCurrentHeapSize() reports
 endif
 ```
 
@@ -301,15 +299,48 @@ endif
 | **System modules** | Title IDs | kaiHEN plugins, by folder name (`/kaihen/plugins/<name>/`) |
 
 - **HiDPI** needs no changes: text, shapes and images are scaled for you. It applies when at least 10 MB is free as the overlay starts, and `hidpi = false` in `config.ini` turns it off.
-- **Images at full resolution:** size them with `Renderer::physLength(len)` and draw them with `drawBitmapRGBA4444Native` or `drawBitmapNative` (RGBA8888).
-- **8-bit colors:** use `renderer->withColor8888(...)` and `renderer->drawGradientRect8888(...)`. Both fall back to the nearest 4-bit colors.
-- **Writing the framebuffer yourself:** `getCurrentFramebuffer()` keeps the overlay in RGBA4444. With HiDPI on, write `physWidth()` × `physHeight()` pixels, or build with `ULTRAHAND_NO_HIDPI`.
-- **Memory:** `ult::getCurrentHeapSize()` returns what is free after the display buffers, about 28 MB at the default 48 MB.
+- **Memory:** `ult::getCurrentHeapSize()` returns what is free after the display buffers, about 28 MB at the default 48 MB. `ult::getFreeHeapSize()` returns what is free now.
 - **Lock screen:** overlays stay hidden there unless `on_lock_screen = true` in `config.ini`.
 - **Plugins:** `ult::module` (`module_funcs.hpp`) starts, stops and restarts them. `ipc_exists` and `ipc-exec` only reach services that plugins publish through kaiHEN.
 - **Debugging:** `make ounce VI_LOGGING=1` logs to `/kaihen/vi2.log`. The display settings for `config.ini` are listed at the top of `vi2_backend.cpp`.
 
-Movable windows and other advanced options are documented in `tesla.hpp`.
+#### Drawing for both consoles
+
+These work the same on Switch 1 and 2, so your overlay needs no `#ifdef`. On Switch 1, colors become the nearest 4-bit one and sizes stay 1:1.
+
+```cpp
+// 8-bit colors (r, g, b, a = 255), in the usual drawing functions
+renderer->drawRoundedRect(x, y, w, h, 12, tsl::FullColor(30, 144, 255, 128));
+renderer->drawString("Hello", false, x, y, 20, tsl::FullColor(255, 200, 0));
+renderer->drawGradientRect(x, y, w, h, 12, tsl::FullColor(30, 144, 255), tsl::FullColor(10, 40, 90));
+
+// ...and in any other one
+renderer->withFullColor(tsl::FullColor(30, 144, 255), [&](tsl::Color c) {
+    renderer->drawEmptyRect(x, y, w, h, c);
+});
+
+// An RGBA8888 image, sharp at 48x48 layout units on both consoles
+const u32 size = tsl::gfx::Renderer::toPixels(48);                  // 72 with HiDPI, else 48
+tsl::gfx::resizeBitmap(image, imageW, imageH, icon, size, size);    // once, when it is loaded
+renderer->drawBitmapNative(x, y, size, size, icon);
+```
+
+| Function (`tsl::gfx::Renderer`) | |
+|---|---|
+| `isHiDPI()` | Drawn at 1.5× |
+| `getPixelWidth()`, `getPixelHeight()` | The framebuffer's real size |
+| `toPixels(len)` | A layout length in real pixels |
+| `drawBitmapNative()`, `drawBitmapRGBA4444Native()` | Draw an image 1:1 in real pixels |
+| `hasFullColorFramebuffer()` | The framebuffer is RGBA8888 |
+
+#### Writing the framebuffer yourself
+
+`getCurrentFramebuffer()` keeps an overlay in RGBA4444. With HiDPI on, write `getPixelWidth()` × `getPixelHeight()` pixels, or build with `NO_HIDPI_DIRECTIVE`. Two more options, both called before `tsl::loop`:
+
+- `Renderer::useFullColorFramebuffer(keepFree)` asks for RGBA8888. Each frame, write to `getFullColorFramebuffer()`, or to `getCurrentFramebuffer()` when that is null. `getFramebufferOffset(x, y)` finds a pixel in either.
+- `Renderer::useFullScreenFramebuffer(keepFree)` is for a small window moved with `setLayerPos`: notifications stay in the screen's corner at full size.
+
+`keepFree` is the memory in bytes to leave for what your overlay loads later.
 
 ---
 

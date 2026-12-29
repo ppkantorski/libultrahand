@@ -121,6 +121,7 @@ JSON reading and writing, built on `cJSON`.
 - `setJsonValue`: creates the file if it doesn't exist
 - `renameJsonKey`
 - `pushNotificationJson`: writes a notification to Ultrahand's notifications folder
+- `LiveNotification`: one that changes in place while shown (`update`, `finish`, `dismiss`), from any overlay, sysmodule or app. See [NOTIFICATIONS.md](../NOTIFICATIONS.md)
 - `json_t` with `JsonDeleter`, so pointers are freed automatically
 
 ---
@@ -262,17 +263,27 @@ System utilities shared by libultra and the libtesla rendering layer.
 
 - Framebuffer size: `DefaultFramebufferWidth`, `DefaultFramebufferHeight`, `correctFrameSize`
 - Translations: `loadTranslationsFromJSON`, `clearTranslationCache`, `applyLangReplacements`
-- Console state: `consoleIsDocked`, `getBuildIdAsString`, `getTitleIdAsString`
+- Console state: `consoleIsDocked`, `getBuildIdAsString`, `getTitleIdAsString`, `getGameTitleIdAsString` (the real game when a homebrew loader runs it on Switch 2), `getLoaderVersion`
 - Wallpapers:
     - Loading: `loadWallpaperFile`, `loadRGBA8888toRGBA4444`, `reloadWallpaper`
     - `wallpaperData` is a `WallpaperBuffer` (`data()`, `size()`, `empty()`, `clear()`, `resize()`); `fullColorWallpaper` tells whether it holds 8-bit RGB
     - PNG: `convertPngToRgba`, `setWallpaperFromPng`
     - Adjustments: `wallpaperIniPath`, `wallpaperAdjust`, `wallpaperAlpha`
-- Overlay memory: `getCurrentHeapSize`, `setOverlayHeapSize`, `requestOverlayExit`
+- Overlay memory: `getCurrentHeapSize`, `getFreeHeapSize`, `setOverlayHeapSize`, `requestOverlayExit`
 - Battery and temperature (widget): `powerGetDetails`, `ReadSocTemperature`, `ReadPcbTemperature`
 - Input key aliases (`KEY_A` to `KEY_RIGHT`) and touch input macros
 - Feature flags: `useSoundEffects`, `useButtonHaptics`, `useTouchHaptics`, `useNotifications`, `useLaunchRecall`, `useAutoNTPSync`, the frosted glass settings, etc.
 - `initializeThemeVars`, `initializeUltrahandSettings`, `reinitializeLangVars`
+
+---
+
+### `module_funcs.hpp` (Switch 2)
+System modules, which are kaiHEN plugins on Switch 2, by folder name. Everything is in `ult::module`.
+
+- State: `exists`, `isActive`, `activeStates`, `version`
+- Control: `start`, `stop`, `restart`
+- Boot: `autoStarts`, `setAutoStart`, `requiresReboot`, `settings`
+- Services: `serviceExists`, `serviceExec` (only services plugins publish through kaiHEN)
 
 ---
 
