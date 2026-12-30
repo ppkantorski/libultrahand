@@ -66,10 +66,9 @@ namespace ult::module {
         }
 
         // Ultrahand runs in the loader's process: stopping it would end Ultrahand mid-command.
-        // The loader's plugin is "nx-ovlloader" ("ovll" up to 2.0.4). (Case-insensitive, as
-        // the SD card's file names.)
+        // The loader's plugin is "nx-ovlloader". (Case-insensitive, as the SD card's file names.)
         bool isSelf(const std::string& name) {
-            return strcasecmp(name.c_str(), "nx-ovlloader") == 0 || strcasecmp(name.c_str(), "ovll") == 0;
+            return strcasecmp(name.c_str(), "nx-ovlloader") == 0;
         }
 
         void log([[maybe_unused]] const std::string& line) {

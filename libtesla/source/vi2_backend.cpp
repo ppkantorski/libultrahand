@@ -4474,9 +4474,6 @@ namespace {
     constexpr const char* kNoScreen2Path = "sdmc:/config/ultrahand/cache/screen2_unused";
 
     bool screen2Refused() {
-        // (earlier test builds)
-        std::remove("sdmc:/config/ultrahand/cache/no_screen2");
-        std::remove("sdmc:/config/ultrahand/cache/screen2_off");
         FILE* const f = std::fopen(kNoScreen2Path, "rb");
         if (f) std::fclose(f);
         return f != nullptr;

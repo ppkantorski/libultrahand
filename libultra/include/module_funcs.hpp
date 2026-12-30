@@ -73,7 +73,7 @@ namespace ult::module {
 
     // Starts it at boot or not: off makes flags/manual.flag, on removes it; toolbox.json is
     // never written. Nothing runs or stops. True when the setting is as asked. Refused for
-    // the loader, "nx-ovlloader" or "ovll" (without the loader, no overlay would start after a reboot).
+    // the loader, "nx-ovlloader" (without the loader, no overlay would start after a reboot).
     bool setAutoStart(const std::string& name, bool autoStart);
 
     // Moves a loose /kaihen/plugins/<name>.nso into its folder (replacing the one there, as

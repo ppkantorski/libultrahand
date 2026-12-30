@@ -2717,11 +2717,7 @@ namespace ult {
         // Read once found (the SD card may not be mounted yet on an early call: asked again)
         static std::string s_version;
         if (s_version.empty())
-        {
             s_version = cleanVersionLabel(ult::module::version("nx-ovlloader", "nx-ovlloader"));
-            if (s_version.empty())   // (up to 2.0.4 its plugin was "ovll")
-                s_version = cleanVersionLabel(ult::module::version("ovll", "nx-ovlloader"));
-        }
         if (!s_version.empty())
             return s_version;
     #endif
