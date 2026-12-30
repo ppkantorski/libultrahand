@@ -77,6 +77,13 @@ namespace ult {
 
         bool isReady() const { return m_ready; }
 
+        // Closed while nothing is shown, so another overlay can have the display: VI2 gives its
+        // manager and router to one process at a time. The buffers' memory stays (setReserve).
+        // initialize() takes the display again, and fails while another overlay has it; the
+        // surface then counts as released as well.
+        void release();
+        bool isReleased() const { return m_released; }
+
         // A shutdown the display did not go along with: it still holds the old surface, and its
         // memory with it, until the console restarts. This process should end, and the next
         // surface go on screen1. (Only seen with screen2.)
@@ -174,6 +181,7 @@ namespace ult {
         LogFn m_log_fn   = nullptr;
         void* m_log_user = nullptr;
         bool  m_ready    = false;
+        bool  m_released = false;   // see release()
         bool  m_block_linear = false;   // see setBlockLinear()
         bool  m_want_outside = false;   // see setOutsideCaptures()
         bool  m_outside      = false;   // the display opened is one of screen2's

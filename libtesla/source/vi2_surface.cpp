@@ -35,6 +35,7 @@ namespace ult {
         constexpr u64 kNoClientId  = 0x4B484F55ULL;         // nobody: a screen routed to it shows nothing
         constexpr u32 kClientIds   = 16;                    // kUqsClientId and the ones after it
         constexpr Result kNameTaken = MAKERESULT(114, 9);   // 0x1272
+        constexpr Result kNoneLeft  = MAKERESULT(114, 12);  // 0x1872: another process has the only manager
         constexpr s64 kRefreshNs   = 17'000'000LL;
         constexpr u64 kCoverToken  = 0x4B484F5600000002ULL; // screen1's cover: its layer,
         constexpr u64 kMovedToken  = 0x4B484F5600000003ULL; // (the overlay's own after moveOutside)
@@ -353,6 +354,29 @@ namespace ult {
         VI2S_LOG("[vi2] init (%ux%u, %s, total=0x%x)\n",
              m_w, m_h, m_block_linear ? "block-linear" : "pitch-linear", totalBytes);
 
+        // (before the display: the heap's one large block, had even while another overlay has it)
+        // Framebuffer MUST come from MemType_Heap (aligned_alloc), never static .bss.
+        // The set-aside block when there is one (see setReserve), kept from before if it fits.
+        // (a stand-in has another surface's memory, and no cover)
+        const uint32_t coverBytes = m_stand_in ? 0u : kCoverBytes;
+        const uint32_t allocBytes = (totalBytes > m_reserve ? totalBytes : m_reserve) + coverBytes;
+        const uint32_t mapBytes   = totalBytes + coverBytes;
+        if (m_fb_mem && m_fb_cap < allocBytes) {
+            std::free(m_fb_mem);
+            m_fb_mem = nullptr;
+            m_fb_cap = 0;
+        }
+        if (!m_fb_mem) {
+            m_fb_mem = static_cast<u8*>(std::aligned_alloc(0x1000, allocBytes));
+            m_fb_cap = m_fb_mem ? allocBytes : 0;
+        }
+        if (!m_fb_mem) {
+            VI2S_LOG("[vi2] aligned_alloc(0x%x) failed\n", allocBytes);
+            shutdown();
+            return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        }
+
+        m_released = false;
         Result rc = openTipcService("vi2:v", &m_vi2v_root);
         if (R_FAILED(rc)) {
             VI2S_LOG("[vi2] sm('vi2:v') failed rc=0x%08x\n", rc);
@@ -365,6 +389,7 @@ namespace ult {
         if (R_FAILED(rc)) {
             VI2S_LOG("[vi2] vi2:v sel=7 failed rc=0x%08x\n", rc);
             shutdown();
+            m_released = rc == kNoneLeft;
             return rc;
         }
         m_grv_open = true;
@@ -394,26 +419,6 @@ namespace ult {
         }
         m_uqs_open = true;
 
-        // Framebuffer MUST come from MemType_Heap (aligned_alloc), never static .bss.
-        // The set-aside block when there is one (see setReserve), kept from before if it fits.
-        // (a stand-in has another surface's memory, and no cover)
-        const uint32_t coverBytes = m_stand_in ? 0u : kCoverBytes;
-        const uint32_t allocBytes = (totalBytes > m_reserve ? totalBytes : m_reserve) + coverBytes;
-        const uint32_t mapBytes   = totalBytes + coverBytes;
-        if (m_fb_mem && m_fb_cap < allocBytes) {
-            std::free(m_fb_mem);
-            m_fb_mem = nullptr;
-            m_fb_cap = 0;
-        }
-        if (!m_fb_mem) {
-            m_fb_mem = static_cast<u8*>(std::aligned_alloc(0x1000, allocBytes));
-            m_fb_cap = m_fb_mem ? allocBytes : 0;
-        }
-        if (!m_fb_mem) {
-            VI2S_LOG("[vi2] aligned_alloc(0x%x) failed\n", allocBytes);
-            shutdown();
-            return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
-        }
         std::memset(m_fb_mem, 0, mapBytes);
         armDCacheFlush(m_fb_mem, mapBytes);
 
@@ -887,6 +892,12 @@ namespace ult {
         m_ready = false;
     }
 
+    void Vi2Surface::release() {
+        shutdown();
+        m_released = true;
+        VI2S_LOG("[vi2] hidden: display released\n");
+    }
+
     void Vi2Surface::releaseMemory() {
         if (m_fb_mem) {
             std::free(m_fb_mem);
@@ -897,7 +908,7 @@ namespace ult {
 
     void Vi2Surface::refreshScreen0(bool prefer_home) {
         m_prefer_home = prefer_home;
-        if (!m_vi2m2_open)
+        if (!m_vi2m2_open && !m_released)
             return;
         
         u64 app_pid = 0;
@@ -920,6 +931,8 @@ namespace ult {
         else if (m_last_app_pid && nowMs - m_app_seen_ms < 1000)
             app_pid = m_last_app_pid;
         m_last_app_pid = app_pid;
+        if (!m_vi2m2_open)   // (released: only the application is followed)
+            return;
         const u64 home_id = (adraw_pid != 0) ? adraw_pid : qlaunch_pid;
         const u64 s0_id   = (!prefer_home && app_pid != 0) ? app_pid : home_id;
         if (s0_id != 0 && s0_id != m_last_s0_id) {

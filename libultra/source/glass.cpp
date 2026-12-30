@@ -2091,8 +2091,7 @@ namespace ult::glass {
         // extension, AtmosphereGetProcessInfo). 0 (INVALID_HANDLE) if none, or it can't be had.
         enum class Pm : u8 { AppPid, Pid, Handle };
         [[gnu::noinline]] inline u64 pmAsk(Pm what, u64 arg) {
-            const bool pmUp = serviceIsActive(pmdmntGetServiceSession());
-            if (!pmUp && R_FAILED(pmdmntInitialize())) return 0;
+            if (R_FAILED(pmdmntInitialize())) return 0;   // (counted: another thread can close its own meanwhile)
             u64 v = 0;
             Result rc;
             if (what == Pm::AppPid) rc = pmdmntGetApplicationProcessId(&v);
@@ -2104,7 +2103,7 @@ namespace ult::glass {
                 v = h;
             }
 
-            if (!pmUp) pmdmntExit();
+            pmdmntExit();
             return R_SUCCEEDED(rc) ? v : 0;
         }
 
@@ -2181,10 +2180,9 @@ namespace ult::glass {
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 // Switch 2: pm:info is refused (0x615); pm:dmnt, which this process has, answers
                 // the same question (as the VI2 backend's focus check)
-                const bool pmUp = serviceIsActive(pmdmntGetServiceSession());
-                if (!pmUp && R_FAILED(pmdmntInitialize())) return -1;
+                if (R_FAILED(pmdmntInitialize())) return -1;
                 const Result rc = pmdmntGetProgramId(&tid, pid);
-                if (!pmUp) pmdmntExit();
+                pmdmntExit();
             #else
                 const bool infoUp = serviceIsActive(pminfoGetServiceSession());
                 if (!infoUp && R_FAILED(pminfoInitialize())) return -1;

@@ -575,6 +575,8 @@ namespace {
     constexpr u32 kPowerCloseLeft  = 456, kPowerCloseRight  = 824;
     constexpr u32 kPowerCloseTop   = 483, kPowerCloseBottom = 558;
     constexpr u64 kChatCarryMs     = 200;   // C down this soon after the start: held since the previous overlay
+    constexpr u64 kReleaseMs       = 250;   // hidden this long: the display is released for other overlays
+    constexpr u64 kTakenMs         = 300;   // another overlay has the display this long: hidden again
     constexpr u64 kInputClaimMs    = 250;   // the game's input taken again while the overlay holds it  // screen0 kept after HOME while shown, at most (see the host loop)
     bool  g_togglePending = false;
     bool  g_toggleFromChat = false;      // the pending toggle came from a C button hold
@@ -2683,6 +2685,21 @@ namespace {
         return serviceDispatchIn(hidsysGetServiceSession(), 503, in);
     }
 
+    // pm:dmnt has few sessions, and one kept while hidden refused it to other overlays (0x615). So
+    // it is held as the display is: overlays can count on it while they are shown. What asks it
+    // while hidden opens it itself (libnx counts the openings).
+    void holdPm(bool hold) {
+        static bool s_held = false;
+        if (hold == s_held)
+            return;
+        if (hold) {
+            s_held = R_SUCCEEDED(pmdmntInitialize());
+        } else {
+            pmdmntExit();
+            s_held = false;
+        }
+    }
+
     void setBackgroundInputBlocked(bool block) {
         if (!g_hidsysOk)
             return;
@@ -3158,6 +3175,8 @@ namespace {
 
     void hostThreadEntry(void*) {
         u64  nextViRetryMs       = 0;
+        u64  hiddenSinceMs       = 0;       // nothing to show since then (see kReleaseMs)
+        u64  takenSinceMs        = 0;       // the display was asked for, and another overlay has it
         u64  nextScreen0Ms       = 0;
         u64  nextHidRetryMs      = 0;
         u64  appLaunchGraceUntil = 0;
@@ -3519,16 +3538,38 @@ namespace {
                 nextHidRetryMs = tMs + 500;
             }
 
-            if (!g_surface.isReady() && tMs >= nextViRetryMs && (!dockRemake || tMs >= dockSettleUntilMs)) {
-                if (R_FAILED(g_surface.initialize(VI_SURFACE_LOG, nullptr)))
-                    nextViRetryMs = tMs + 500;
-                else if (dockRemake) {
-                    dockRemake = false;
-                    VI_LOG("[vi2] image now %ux%u (made again after docking or undocking)\n",
-                         g_surface.frameWidth(), g_surface.frameHeight());
+            // Released while hidden (kReleaseMs): taken again only for something to show
+            mutexLock(&g_stateLock);
+            const bool wantDisplay = g_visible || tMs < g_promptUntilMs;
+            mutexUnlock(&g_stateLock);
+            if (!wantDisplay) takenSinceMs = 0;
+            if (!g_surface.isReady() && tMs >= nextViRetryMs && (!dockRemake || tMs >= dockSettleUntilMs) &&
+                (wantDisplay || !g_surface.isReleased())) {
+                if (R_FAILED(g_surface.initialize(VI_SURFACE_LOG, nullptr))) {
+                    nextViRetryMs = tMs + (g_surface.isReleased() ? 50 : 500);
+                    if (g_surface.isReleased()) {
+                        if (!takenSinceMs) takenSinceMs = tMs;
+                        if (tMs - takenSinceMs >= kTakenMs) {
+                            VI_LOG_LINE("[vi2] another overlay has the display: hidden again\n");
+                            takenSinceMs = 0;
+                            mutexLock(&g_stateLock);
+                            g_hidePending   = true;   // (or it would be open with nothing to see)
+                            g_promptUntilMs = 0;
+                            mutexUnlock(&g_stateLock);
+                            nextViRetryMs = tMs + 500;
+                        }
+                    }
+                } else {
+                    takenSinceMs = 0;
+                    if (dockRemake) {
+                        dockRemake = false;
+                        VI_LOG("[vi2] image now %ux%u (made again after docking or undocking)\n",
+                             g_surface.frameWidth(), g_surface.frameHeight());
+                    }
                 }
             }
             if (g_surface.isReady()) layerRemake = false;
+            holdPm(!g_surface.isReleased());
 
             // The frosted glass was switched on or off: the overlay moves to the other layer (see
             // Vi2Surface::setOutsideCaptures). On: at once, or its pictures have the overlay in them
@@ -3563,7 +3604,7 @@ namespace {
                     bufClean[0] = bufClean[1] = false;
                     s_layoutValid = false;
                 }
-                g_isOutside.store(g_surface.outsideCaptures(), std::memory_order_release);
+                g_isOutside.store(g_surface.isReleased() ? want : g_surface.outsideCaptures(), std::memory_order_release);
                 g_outsideTried.store(g_surface.wantsOutside() || s_outsideFailed || g_surface.leftBehind(), std::memory_order_release);
             }
 
@@ -3751,7 +3792,7 @@ namespace {
                 }
             }
 
-            if (g_surface.isReady() && tMs >= nextScreen0Ms && !holdRoute) {
+            if ((g_surface.isReady() || g_surface.isReleased()) && tMs >= nextScreen0Ms && !holdRoute) {
                 g_surface.refreshScreen0(preferHome || (tMs < appLaunchGraceUntil));
                 nextScreen0Ms = tMs + 250;
                 const u64 curApp = g_surface.activeAppPid();
@@ -3877,7 +3918,7 @@ namespace {
             const bool lockedOut = lockScreenUp(tMs);
             g_lockedOut.store(lockedOut, std::memory_order_release);
 
-            if (g_surface.isReady()) {
+            if (g_surface.isReady() || g_surface.isReleased()) {
                 u64 btns = 0;
                 s32 lx = 0, ly = 0, rx = 0, ry = 0;
                 const bool padRead = pollHid(&btns, &lx, &ly, &rx, &ry);
@@ -4080,7 +4121,7 @@ namespace {
                     // in full; the same one is asked again (one call).
                     nextInputClaimMs = tMs + kInputClaimMs;
                     const u64 app = g_surface.activeAppPid();
-                    if (app != blockedAppPid) {
+                    if (app != blockedAppPid || g_blockedAruidCount == 0) {   // (0: pm:dmnt was refused)
                         setBackgroundInputBlocked(true);
                         blockedAppPid = app;
                     } else if (app != 0 && g_hidsysOk) {
@@ -4421,6 +4462,18 @@ namespace {
                 }
             }
 
+            if (!g_surface.isReady() || wasDisplaying || wantDisplay || isVisible()) {
+                hiddenSinceMs = 0;
+            } else if (!hiddenSinceMs) {
+                hiddenSinceMs = tMs;
+            } else if (tMs - hiddenSinceMs >= kReleaseMs) {
+                hiddenSinceMs = 0;
+                g_surface.waitRouteOff();
+                g_surface.release();
+                bufClean[0] = bufClean[1] = false;
+                s_layoutValid = false;
+            }
+
             if (wasDisplaying && tMs >= nextHzMs && g_surface.isReady()) {
                 nextHzMs = tMs + 500;
                 g_displayHz.store(g_surface.refreshHz(), std::memory_order_relaxed);
@@ -4523,6 +4576,8 @@ namespace {
                 // docked leave an overlay the same memory: predictable, and docking or undocking
                 // only makes the image again in place, never falling back to 720p.
                 g_surface.setReserve(hiBytes);
+            } else {   // (kept while hidden, when the display is released)
+                g_surface.setReserve(Vi2Surface::bufferBytesFor(Vi2Surface::kWidth, Vi2Surface::kHeight, g_surface.blockLinear()));
             }
             VI_LOG("[vi2] heap %llu KiB, 1080p buffers %llu KiB: %s\n",
                  static_cast<unsigned long long>(heap / 1024), static_cast<unsigned long long>(hiBytes / 1024),
@@ -4565,16 +4620,17 @@ namespace {
         // Before Ultrahand starts, so its allocations cannot fragment the heap
         // ahead of the framebuffers. The host thread retries on failure (at 720p).
         Result surfaceRc = g_surface.initialize(VI_SURFACE_LOG, nullptr);
-        if (R_FAILED(surfaceRc) && g_surface.blockLinear()) {
+        // (released: another overlay has the display, nothing is wrong with the format or size)
+        if (R_FAILED(surfaceRc) && !g_surface.isReleased() && g_surface.blockLinear()) {
             blockLinearOff("not made");
             u32 w = 0, h = 0;
             imageSizeFor(rotationFor(detectHandheld()), &w, &h);
             g_surface.setResolution(w, h);
             surfaceRc = g_surface.initialize(VI_SURFACE_LOG, nullptr);
         }
-        if (R_FAILED(surfaceRc)) {
+        if (R_FAILED(surfaceRc) && !g_surface.isReleased()) {
             g_surface.setResolution(Vi2Surface::kWidth, Vi2Surface::kHeight);
-            g_surface.setReserve(0);
+            g_surface.setReserve(Vi2Surface::bufferBytesFor(Vi2Surface::kWidth, Vi2Surface::kHeight));
             g_hiRes = false;
             VI_LOG_LINE("[vi2] falling back to 720p buffers\n");
             (void)g_surface.initialize(VI_SURFACE_LOG, nullptr);
@@ -5299,7 +5355,7 @@ void __appInit(void) {
         __libnx_init_time();
         timeExit();
     }
-    (void)pmdmntInitialize();
+    holdPm(true);
 }
 
 void __appExit(void) {
@@ -5307,7 +5363,7 @@ void __appExit(void) {
 #if VI_LOGGING
     logClose();
 #endif
-    pmdmntExit();
+    holdPm(false);
     fsdevUnmountAll();
     fsExit();
     smExit();

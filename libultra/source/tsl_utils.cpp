@@ -632,9 +632,16 @@ namespace ult {
         return R_SUCCEEDED(rc) && (perfMode == ApmPerformanceMode_Boost);
     }
 
+    // pm:dmnt for as long as this lives (Switch 2 doesn't keep it open while hidden, see holdPm)
+    struct PmSession {
+        const bool open = R_SUCCEEDED(pmdmntInitialize());
+        ~PmSession() { if (open) pmdmntExit(); }
+    };
+
     std::string getBuildIdAsString() {
+        const PmSession pm;
         u64 pid = 0;
-        if (R_FAILED(pmdmntGetApplicationProcessId(&pid)))
+        if (!pm.open || R_FAILED(pmdmntGetApplicationProcessId(&pid)))
             return NULL_STR;
 
         u64 buildid;
@@ -670,8 +677,9 @@ namespace ult {
     
 
     std::string getTitleIdAsString() {
+        const PmSession pm;
         u64 pid = 0, tid = 0;
-        if (R_FAILED(pmdmntGetApplicationProcessId(&pid)) ||
+        if (!pm.open || R_FAILED(pmdmntGetApplicationProcessId(&pid)) ||
             R_FAILED(pmdmntGetProgramId(&tid, pid)))
             return NULL_STR;
     
