@@ -14,7 +14,7 @@
  *   of the project's documentation and must remain intact.
  * 
  *  Licensed under both GPLv2 and CC-BY-4.0
- *  Copyright (c) 2023-2026 ppkantorski
+ *  Copyright (c) 2023-2027 ppkantorski
  ********************************************************************************/
 
 #include <list_funcs.hpp>

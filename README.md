@@ -496,4 +496,4 @@ Contributions are welcome. Please open an [issue](https://github.com/ppkantorski
 
 Licensed under [GPLv2](LICENSE) with a [custom library](libultra) under [CC-BY-4.0](SUB_LICENSE).
 
-Copyright © 2023–2026 ppkantorski
+Copyright © 2023–2027 ppkantorski

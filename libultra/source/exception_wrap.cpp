@@ -20,7 +20,7 @@
  *   https://github.com/ppkantorski/Ultrahand-Overlay
  *
  *  Licensed under GPLv2 + CC-BY-4.0
- *  Copyright (c) 2026 ppkantorski
+ *  Copyright (c) 2026-2027 ppkantorski
  ********************************************************************************/
 
 #include "exception_wrap.hpp"

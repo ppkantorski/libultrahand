@@ -5,7 +5,7 @@
  *   (https://github.com/calbeeb/OunceDVR, stream-module/source/main.c, MIT).
  *
  *  Licensed under both GPLv2 and CC-BY-4.0
- *  Copyright (c) 2026 ppkantorski
+ *  Copyright (c) 2026-2027 ppkantorski
  ********************************************************************************/
 #ifdef __SWITCH2__
 

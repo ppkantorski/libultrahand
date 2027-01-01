@@ -13,7 +13,7 @@
  *   altered or removed.
  *
  *  Licensed under both GPLv2 and CC-BY-4.0
- *  Copyright (c) 2023-2026 ppkantorski
+ *  Copyright (c) 2023-2027 ppkantorski
  ********************************************************************************/
 
 #include "global_vars.hpp"

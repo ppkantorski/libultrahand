@@ -7,7 +7,7 @@
  *   overlay is in them, unless it is on the layer they leave out (uhBackendKeepOutOfCaptures).
  *
  *  Licensed under both GPLv2 and CC-BY-4.0
- *  Copyright (c) 2026 ppkantorski
+ *  Copyright (c) 2026-2027 ppkantorski
  ********************************************************************************/
 #pragma once
 #ifdef __SWITCH2__
