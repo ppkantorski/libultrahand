@@ -180,6 +180,7 @@ namespace ult {
         bool  m_left_behind  = false;   // see leftBehind()
         bool  m_presented    = false;   // a frame was presented since initialize
         bool  m_was_shown    = false;   // the route was on since initialize
+        bool  m_emptied      = false;   // hidden with screen2 left empty: see emptyOutside()
         bool  m_prefer_home  = false;   // as refreshScreen0 was last told
         bool  m_stand_in     = false;   // see takeOver(): its memory is another surface's
         bool  m_always_mapped = false;  // the buffers stay mapped after closing on screen1 too: it means nothing
@@ -189,6 +190,7 @@ namespace ult {
         uint32_t m_buf_bytes  = 0;                 // per buffer (set by initialize)
 
         void closeOutside();             // (screen2's part of shutdown)
+        bool emptyOutside();             // no picture on screen2 and the cover, before the route goes off
 
         // On screen2, screen1 is ours as well but nothing of ours is there, and a screen keeps the
         // last picture it was given: a game's startup banner stayed on it, over the game, while the

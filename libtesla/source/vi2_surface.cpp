@@ -531,6 +531,7 @@ namespace ult {
 
         m_cur_buf       = 0;
         m_was_shown     = false;
+        m_emptied       = false;
         m_present_count = 0;
         m_presented     = false;
         m_ready         = true;
@@ -709,10 +710,12 @@ namespace ult {
     // screen0 and screen1 go back to the system when our route goes off, and with them what we
     // showed there. Nobody else draws on screen2: it keeps the last picture it was given, and with
     // it our surface, its name and memory, after everything of ours is closed. So the last thing
-    // it gets is no picture at all, while it is still shown (as libounce's window does it).
+    // it gets is no picture at all, while it is still shown (as libounce's window does it). Hiding
+    // did that already (emptyOutside); if not, the route goes on again for it, and the system's own
+    // overlays (quick settings) are off the screen that long.
     void Vi2Surface::closeOutside() {
         Result r0 = 0, rc0 = 0;
-        if (m_was_shown) {
+        if (m_was_shown && !m_emptied) {
             const bool on = m_vi2m2_enabled;
             if (!on) setRouteEnabled(true, m_prefer_home);
             for (u32 i = 0; i < 6 && nextBufferFree() == 0; ++i) svcSleepThread(kRefreshNs / 2);
@@ -758,13 +761,35 @@ namespace ult {
             if (quickGone && !rm) break;
         }
         VI2S_LOG("[vi2] screen2 closed: empty 0x%x 0x%x%s, detach 0x%x, clear 0x%x, layer 0x%x, display 0x%x, surface 0x%x, "
-                 "memory 0x%x, %u more tries\n", r0, rc0, m_was_shown ? "" : " (never shown)", r1, r2, r3, r4, rq, rm, tries);
+                 "memory 0x%x, %u more tries\n", r0, rc0, m_emptied ? " (when hidden)" : m_was_shown ? "" : " (never shown)", r1, r2, r3, r4, rq, rm, tries);
         (void)r0; (void)rc0; (void)r1; (void)r2; (void)r3; (void)r4;
         m_nvmap_ok = false;
         m_nvmap_handle = 0;
         tipcClose(&m_uqs);
         m_uqs_open = false;
         m_outside = false;
+    }
+
+    // The transparent image given back means the display took the empty present after it.
+    bool Vi2Surface::emptyOutside() {
+        const auto wait = [](auto&& isFree) {
+            for (int i = 0; i < 25 && !isFree(); ++i) svcSleepThread(2'000'000);
+            return isFree();
+        };
+        const auto layerFree = [&] { return nextBufferFree() == 1; };
+        const auto coverFree = [&] {
+            u64 slots = 0;
+            return R_SUCCEEDED(uqsGetAvailability(&m_uqs, m_cover_token, &slots)) && ((slots >> m_cover_slot) & 1u);
+        };
+        if (!layerFree() || R_FAILED(uqsPresentNothing(&m_uqs, m_layer_token, m_cur_buf, frameWidth(), frameHeight())))
+            return false;
+        m_cur_buf ^= 1u;
+        if (m_cover_shown) {
+            if (!coverSlotFree() || R_FAILED(uqsPresentNothing(&m_uqs, m_cover_token, m_cover_slot, kCoverW, kCoverH)))
+                return false;
+            m_cover_slot ^= 1u;
+        }
+        return wait(layerFree) && (!m_cover_shown || wait(coverFree));
     }
 
     // Another surface shown on screen2 makes it drop the one before. An empty one, on memory in the
@@ -949,6 +974,7 @@ namespace ult {
         if (!m_vi2m2_open || enable == m_vi2m2_enabled)
             return;
         if (enable) {
+            m_emptied = false;
             m_last_s0_id = 0;
             refreshScreen0(prefer_home);
             if (m_outside) {
@@ -986,6 +1012,8 @@ namespace ult {
             armDCacheFlush(other, m_buf_bytes);
             if (!quick && (!free || !shown || R_FAILED(rc)))
                 VI2S_LOG("[vi2] hidden with the display late: buffer free %d, present 0x%x, on screen %d\n", free, rc, shown);
+            if (!quick && shown && R_SUCCEEDED(rc) && m_outside && m_vi2m2_enabled)
+                m_emptied = emptyOutside();
         }
         setRouteEnabled(false);
     }
@@ -1045,6 +1073,7 @@ namespace ult {
         const Result rc = uqsPresentLayer(&m_uqs, m_layer_token, m_cur_buf, image_id,
                                           frameWidth(), frameHeight(), &avail_slots);
         m_presented = m_presented || R_SUCCEEDED(rc);
+        m_emptied   = false;
     #if VI_LOGGING
         ++m_present_count;      // (for the log)
     #endif
