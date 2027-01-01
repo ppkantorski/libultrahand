@@ -49,18 +49,11 @@ namespace ult {
         void setBlockLinear(bool on) { m_block_linear = on; }
         bool blockLinear() const     { return m_block_linear; }
 
-        // Where the overlay goes (before initialize). Normally screen1, which the system's video
-        // capture reads together with screen0 (the game, HOME). On: screen2, above both, which it
-        // never reads, so a picture of the screen is of what is behind the overlay (the frosted
-        // glass). A name that can't be opened there falls back to screen1, still shown.
+        // Where the overlay goes (before initialize). Normally screen2: above the system's own windows
+        // (screen1), and not in the frosted glass's pictures. Off, or if it can't be opened: screen1.
         void setOutsideCaptures(bool on) { m_want_outside = on; }
         bool wantsOutside() const        { return m_want_outside; }
         bool outsideCaptures() const     { return m_ready && m_outside; }   // (it really is there)
-
-        // Over to screen2 while shown on screen1, with the picture on screen as it is: nothing
-        // blinks, and the pictures of the screen are without the overlay when it returns (~60 ms).
-        // False: not possible; the surface is to be made again (shutdown, initialize).
-        bool moveOutside();
 
         // The surface's size (before initialize).
         void setResolution(uint32_t w, uint32_t h) { m_w = w; m_h = h; }
@@ -164,6 +157,7 @@ namespace ult {
         u64  m_endpoint_name = 0;
         u64  m_layer_token   = 0;
         u64  m_last_s0_id    = 0;
+        u64  m_last_s1_id    = 0;   // what screen1 was last routed to (on screen2 only)
         u64  m_s0_fail_id    = 0;
         u64  m_last_app_pid  = 0;
         u64  m_app_seen_ms   = 0;   // when the application's pid was last read
@@ -175,7 +169,7 @@ namespace ult {
         void* m_log_user = nullptr;
         bool  m_ready    = false;
         bool  m_block_linear = false;   // see setBlockLinear()
-        bool  m_want_outside = false;   // see setOutsideCaptures()
+        bool  m_want_outside = true;    // see setOutsideCaptures()
         bool  m_outside      = false;   // the display opened is one of screen2's
         bool  m_left_behind  = false;   // see leftBehind()
         bool  m_presented    = false;   // a frame was presented since initialize
@@ -190,21 +184,8 @@ namespace ult {
         uint32_t m_buf_bytes  = 0;                 // per buffer (set by initialize)
 
         void closeOutside();             // (screen2's part of shutdown)
-        bool emptyOutside();             // no picture on screen2 and the cover, before the route goes off
+        bool emptyOutside();             // no picture on screen2, before the route goes off
 
-        // On screen2, screen1 is ours as well but nothing of ours is there, and a screen keeps the
-        // last picture it was given: a game's startup banner stayed on it, over the game, while the
-        // overlay was shown. So a transparent image goes there, on a layer of its own.
-        void openCover();
-        void registerCover();            // (its image)
-        void presentCover();
-        bool coverSlotFree();
-        static constexpr u32 kCoverW = 64, kCoverH = 16, kCoverBytes = 0x1000;   // (after the buffers)
-        u64  m_cover_name  = 0;          // its display ("overlay"), 0: none
-        u64  m_cover_token = 0;          // its layer
-        u8   m_cover_slot  = 0;
-        bool m_cover_image = false;
-        bool m_cover_shown = false;
         bool memoryInUse(size_t skipFrom = 0, size_t skipTo = 0) const;   // a device still maps the buffers (but for that part)
         bool nameTaken() const;          // the display still has a surface of our name
         bool stillHeld(u32 looks, size_t skipFrom = 0, size_t skipTo = 0);

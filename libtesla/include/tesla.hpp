@@ -20552,9 +20552,6 @@ namespace tsl {
             
             this->onShow();
 
-        #ifdef ULTRAHAND_OUNCE_BACKEND
-            uhBackendKeepOutOfCaptures(ult::useFrostedGlass && !ult::limitedMemory);   // (from the next hide on, if it changed since)
-        #endif
             ult::glass::newSession(); // drop stale glass frames; fade in from tint
             // Glass will be drawn this showing (same test as the open-hold): start the
             // worker capturing right now instead of on the next render frame.
@@ -20960,9 +20957,6 @@ namespace tsl {
                     !ult::glass::unavailable()) {
                     ult::glass::ensureRunning();
                     ult::glass::markUsed(nowNs);
-                #ifdef ULTRAHAND_OUNCE_BACKEND
-                    uhBackendKeepOutOfCaptures(true);   // (first: its pictures wait for the overlay to be out of them)
-                #endif
                     ult::glass::setWantCapture(true);
                     if (ult::glass::s_needExclude.load(std::memory_order_acquire)) {
                         if (screenshotStacksAdded.exchange(false, std::memory_order_acq_rel))
@@ -21095,9 +21089,6 @@ namespace tsl {
                                      ult::glass::s_running.load(std::memory_order_acquire) &&
                                      (ult::glass::inUse(loopNowNs) || (loopStalled && s_prevGlassOn));
                 s_prevGlassOn = glassOn;
-            #ifdef ULTRAHAND_OUNCE_BACKEND
-                uhBackendKeepOutOfCaptures((ult::useFrostedGlass || gfx::Renderer::s_glassPrewarm) && !ult::limitedMemory);   // (on: moves at once; off: once hidden)
-            #endif
                 ult::glass::setWantCapture(glassOn && !ult::isHidden.load(std::memory_order_acquire));
                 if (gfx::Renderer::s_moveLayerX >= 0 && (!glassOn || !ult::glass::hasFrame() ||
                                                          loopNowNs - gfx::Renderer::s_moveNs > 250'000'000ULL))

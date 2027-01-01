@@ -121,13 +121,9 @@ void uhBackendFrameWallpaper(const uint8_t* rgb, uint16_t w, uint16_t h, uint8_t
 #define UH_CELL_ROWS 135u
 void uhBackendCoveredCells(uint8_t* covered, uint32_t* sinceMs);
 
-// The overlay is to be kept out of the system's pictures of the screen (frosted glass on): it
-// goes on the screen layer they don't read, at once. Off: where
-// they do, from its next showing on.
-void uhBackendKeepOutOfCaptures(bool on);
-// Whether it is there now
+// Whether the overlay is on the screen layer that the system's pictures of the screen leave out
 bool uhBackendOutsideCaptures(void);
-// It is to be, and has not been moved yet: a picture taken now has the overlay in it
+// Not known yet
 bool uhBackendMovingOutside(void);
 // The display's refresh rate in Hz (60 or 120), read twice a second while the overlay is shown.
 // 0: not known.

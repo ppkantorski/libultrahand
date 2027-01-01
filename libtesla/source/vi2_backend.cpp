@@ -1264,7 +1264,6 @@ namespace {
     u8       s_cellLuma[kCells];              // its brightness there (only while s_lumaOn: uhBackendOwnCells)
     u64      s_cellAskedMs = 0;               // when they were last asked for
     bool     s_lumaOn = false, s_lumaAll = false;   // (all: every cell is looked at with the next frame)
-    std::atomic<bool> g_wantOutside{false};   // see uhBackendKeepOutOfCaptures
     std::atomic<bool> g_isOutside{false};
     std::atomic<bool> g_outsideTried{false};  // it is there, or can't be (see uhBackendMovingOutside)
     std::atomic<u32>  g_displayHz{0};         // see uhBackendDisplayHz
@@ -2677,13 +2676,156 @@ namespace {
     u64    g_blockedAruids[32];
     size_t g_blockedAruidCount = 0;
 
-    Result hidsysSetAruidInput(bool permit, u64 aruid) {
+    // 503: all input, 506: controllers only, 507: touches only
+    Result hidsysSetAruidInput(bool permit, u64 aruid, u32 cmd = 503) {
         const struct {
             u8  permit;
             u8  pad[7];
             u64 aruid;
         } in = { static_cast<u8>(permit ? 1 : 0), {0, 0, 0, 0, 0, 0, 0}, aruid };
-        return serviceDispatchIn(hidsysGetServiceSession(), 503, in);
+        return serviceDispatchIn(hidsysGetServiceSession(), cmd, in);
+    }
+
+    // What the overlay reads from the controllers
+    constexpr u32 kNativeNpadRevision = 5;
+    constexpr u32 kNpadStyles = HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt;
+    constexpr HidNpadIdType kNpadIds[] = {
+        HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
+        HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
+        HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
+    };
+
+    // The system's keyboard reads the controls under ARUID 0, as the overlay does. So over it, the
+    // overlay reads controllers and touches under an ARUID of its own, and takes them from 0.
+    struct OwnInput {
+        u64          aruid = 0;                 // the process id, 0: not registered
+        Service      resource{};
+        SharedMemory shared{};
+        const HidSharedMemory* map = nullptr;
+        const HidSharedMemory* mem = nullptr;   // the same, once input comes in
+        u32          w = 0, h = 0;              // its touch space
+        u64          closeMs = 0;
+    };
+    OwnInput g_own;
+    bool     g_ownRefused   = false;            // not tried again
+    bool     g_keyboardOpen = false;            // when the input was taken
+
+    void setSharedInput(bool permit) {
+        (void)hidsysSetAruidInput(permit, 0, 506);
+        (void)hidsysSetAruidInput(permit, 0, 507);
+    }
+
+    // Whether hid has this ARUID, and its touch space
+    bool findAruid(u64 aruid, u32* w, u32* h) {
+        struct { u32 spec, w, h; } out{};
+        if (R_FAILED(serviceDispatchInOut(hidsysGetServiceSession(), 1420, aruid, out))) return false;
+        *w = out.w;
+        *h = out.h;
+        return true;
+    }
+
+    void closeOwnInput() {
+        if (!g_own.aruid) return;
+        setSharedInput(true);
+        if (g_own.map) shmemClose(&g_own.shared);
+        serviceClose(&g_own.resource);
+        (void)serviceDispatchIn(hidsysGetServiceSession(), 502, g_own.aruid);
+        g_own = OwnInput{};
+    }
+
+    bool openOwnInput() {
+        u64 aruid = 0;
+        if (hosversionBefore(23, 0, 0) || R_FAILED(svcGetProcessId(&aruid, CUR_PROCESS_HANDLE)))   // (501 takes other input before)
+            return false;
+        Service* const sys = hidsysGetServiceSession();
+        Service* const hid = hidGetServiceSession();
+        const struct { u8 inFront, spec, pad[6]; u64 aruid; u32 w, h; } entry = { 0, 0, {}, aruid, 1920, 1080 };
+        static_assert(sizeof(entry) == 0x18, "hid:sys 501");
+        if (R_FAILED(serviceDispatchIn(sys, 501, entry)))
+            return false;
+        if (!findAruid(aruid, &g_own.w, &g_own.h)) {
+            // Registered under another id: not left there
+            u64 other = 0;
+            std::memcpy(&other, &entry.w, sizeof(other));
+            (void)serviceDispatchIn(sys, 502, other);
+            return false;
+        }
+        g_own.aruid = aruid;
+
+        Handle handle = INVALID_HANDLE;
+        if (R_FAILED(serviceDispatchIn(hid, 0, aruid, .in_send_pid = true, .out_num_objects = 1, .out_objects = &g_own.resource)) ||
+            R_FAILED(serviceDispatch(&g_own.resource, 0, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &handle)))
+            return false;
+        static_assert(sizeof(HidSharedMemory) == 0x40000, "hid's shared memory");
+        shmemLoadRemote(&g_own.shared, handle, sizeof(HidSharedMemory), Perm_R);
+        if (R_FAILED(shmemMap(&g_own.shared))) {
+            shmemClose(&g_own.shared);
+            return false;
+        }
+        g_own.map = static_cast<const HidSharedMemory*>(shmemGetAddr(&g_own.shared));
+
+        // As initOverlayHid (and the touch space again: the resource changed it)
+        const struct { u32 value, pad; u64 aruid; } revision = { kNativeNpadRevision, 0, aruid }, styles = { kNpadStyles, 0, aruid };
+        return R_SUCCEEDED(serviceDispatchIn(hid, 109, revision, .in_send_pid = true)) &&
+               R_SUCCEEDED(serviceDispatchIn(hid, 100, styles, .in_send_pid = true)) &&
+               R_SUCCEEDED(serviceDispatchIn(hid, 102, aruid, .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_In },
+                                             .buffers = { { kNpadIds, sizeof(kNpadIds) } }, .in_send_pid = true)) &&
+               R_SUCCEEDED(serviceDispatchIn(hid, 11, aruid, .in_send_pid = true)) &&
+               R_SUCCEEDED(hidsysSetAruidInput(true, aruid)) &&
+               findAruid(aruid, &g_own.w, &g_own.h) && g_own.w && g_own.h;
+    }
+
+    // The newest state of a list (libnx's hidGet...States only read ARUID 0's)
+    template<typename Lifo, typename State>
+    size_t newestState(const Lifo& lifo, State* out) {
+        for (int tries = 0; tries < 8; ++tries) {
+            if (!__atomic_load_n(&lifo.header.count, __ATOMIC_ACQUIRE)) return 0;
+            const auto& entry = lifo.storage[__atomic_load_n(&lifo.header.tail, __ATOMIC_ACQUIRE) % (sizeof(lifo.storage) / sizeof(lifo.storage[0]))];
+            const u64 number = __atomic_load_n(&entry.sampling_number, __ATOMIC_ACQUIRE);
+            std::memcpy(out, &entry.state, sizeof(*out));
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&entry.sampling_number, __ATOMIC_RELAXED) == number) return 1;
+        }
+        return 0;
+    }
+
+    // A connected controller or a touch is in it
+    bool hasInput(const HidSharedMemory& m) {
+        const auto connected = [](const auto& lifo) {
+            HidNpadCommonState st{};
+            return newestState(lifo, &st) == 1 && (st.attributes & HidNpadAttribute_IsConnected);
+        };
+        for (const u32 i : { 0u, 8u }) {   // player 1, handheld
+            const auto& pad = m.npad.entries[i].internal_state;
+            if (connected(pad.system_ext_lifo) || connected(pad.full_key_lifo) || connected(pad.handheld_lifo) || connected(pad.joy_dual_lifo))
+                return true;
+        }
+        HidTouchScreenState touch{};
+        return newestState(m.touchscreen.lifo, &touch) == 1 && touch.count > 0;
+    }
+
+    // Each pass of the host loop. taken: the overlay holds the input
+    void ownInputPass(u64 tMs, bool taken) {
+        if (!g_own.aruid) {
+            if (!taken || !g_keyboardOpen || g_ownRefused) return;
+            if (!openOwnInput()) {
+                closeOwnInput();
+                g_ownRefused = true;
+                return;
+            }
+        }
+        if (taken) {
+            const bool start = !g_own.mem && hasInput(*g_own.map);
+            if (start) g_own.mem = g_own.map;
+            if (start || g_own.closeMs) setSharedInput(false);
+            g_own.closeMs = 0;
+        } else if (!g_own.mem || (g_own.closeMs && tMs >= g_own.closeMs)) {
+            closeOwnInput();
+        } else if (!g_own.closeMs) {
+            // (0 has the old buttons until hid writes there again)
+            setSharedInput(true);
+            g_own.closeMs = tMs + 80;
+        }
     }
 
     void setBackgroundInputBlocked(bool block) {
@@ -2722,10 +2864,13 @@ namespace {
                 blockPid(appPid);
 
             // Switch 2 native system/library applets (0400000000001000..1025 + 1042)
+            g_keyboardOpen = false;
             for (u64 tid = 0x0400000000001000ULL; tid <= 0x0400000000001025ULL; ++tid) {
                 u64 pid = 0;
-                if (R_SUCCEEDED(pmdmntGetProcessId(&pid, tid)) && pid != 0)
+                if (R_SUCCEEDED(pmdmntGetProcessId(&pid, tid)) && pid != 0) {
                     blockPid(pid);
+                    g_keyboardOpen = g_keyboardOpen || tid == 0x0400000000001008ULL;
+                }
             }
             {
                 u64 pid = 0;
@@ -2741,23 +2886,16 @@ namespace {
             pmdmntExit();
         }
 
-        // Keep ARUID 0 (overlay) enabled for HID input.
-        (void)hidsysSetAruidInput(true, 0);
+        // Keep ARUID 0 (overlay) enabled for HID input, unless it reads its own.
+        if (!g_own.mem) (void)hidsysSetAruidInput(true, 0);
     }
 
     bool initOverlayHid() {
         if (R_FAILED(hidInitialize()))
             return false;
-        constexpr u32 kNativeNpadRevision = 5;
-        const u32 styles = HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt;
-        const HidNpadIdType ids[] = {
-            HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
-            HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
-            HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
-        };
         if (R_FAILED(hidActivateNpadWithRevision(kNativeNpadRevision)) ||
-            R_FAILED(hidSetSupportedNpadStyleSet(styles)) ||
-            R_FAILED(hidSetSupportedNpadIdType(ids, sizeof(ids) / sizeof(ids[0])))) {
+            R_FAILED(hidSetSupportedNpadStyleSet(kNpadStyles)) ||
+            R_FAILED(hidSetSupportedNpadIdType(kNpadIds, sizeof(kNpadIds) / sizeof(kNpadIds[0])))) {
             hidExit();
             return false;
         }
@@ -2773,7 +2911,7 @@ namespace {
         if (!g_hidOk)
             return false;
         HidTouchScreenState ts{};
-        if (hidGetTouchScreenStates(&ts, 1) < 1 || ts.count < 1) {
+        if ((g_own.mem ? newestState(g_own.mem->touchscreen.lifo, &ts) : hidGetTouchScreenStates(&ts, 1)) < 1 || ts.count < 1) {
             g_touchWasDown = false;
             return false;
         }
@@ -2785,11 +2923,14 @@ namespace {
         }
     #endif
         g_touchWasDown = true;
-        if (!g_touch1080 && (x >= Vi2Surface::kWidth || y >= Vi2Surface::kHeight)) {
+        if (g_own.mem) {
+            x = x * Vi2Surface::kWidth / g_own.w;
+            y = y * Vi2Surface::kHeight / g_own.h;
+        } else if (!g_touch1080 && (x >= Vi2Surface::kWidth || y >= Vi2Surface::kHeight)) {
             g_touch1080 = true;
             VI_LOG("[vi2] touch at %u,%u is past 1280x720: scaling from 1920x1080 from now on\n", x, y);
         }
-        if (g_touch1080) {
+        if (!g_own.mem && g_touch1080) {
             x = x * 2u / 3u;
             y = y * 2u / 3u;
         }
@@ -2818,8 +2959,9 @@ namespace {
             // its open combo. (All IDs stay supported in initOverlayHid: HEN shares that set.)
             constexpr HidNpadIdType ids[] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
             for (HidNpadIdType id : ids) {
+                const auto* const own = g_own.mem ? &g_own.mem->npad.entries[id == HidNpadIdType_Handheld ? 8 : 0].internal_state : nullptr;
                 HidNpadSystemExtState st{};
-                if (hidGetNpadStatesSystemExt(id, &st, 1) == 1 &&
+                if ((own ? newestState(own->system_ext_lifo, &st) : hidGetNpadStatesSystemExt(id, &st, 1)) == 1 &&
                     (st.attributes & HidNpadAttribute_IsConnected)) {
                     merge(st);
                     if (id == HidNpadIdType_Handheld) handheldSeen = true;
@@ -2827,19 +2969,19 @@ namespace {
                 }
                 if (id == HidNpadIdType_Handheld) {
                     HidNpadHandheldState hh{};
-                    if (hidGetNpadStatesHandheld(id, &hh, 1) == 1 &&
+                    if ((own ? newestState(own->handheld_lifo, &hh) : hidGetNpadStatesHandheld(id, &hh, 1)) == 1 &&
                         (hh.attributes & HidNpadAttribute_IsConnected)) {
                         merge(hh);
                         handheldSeen = true;
                     }
                 } else {
                     HidNpadFullKeyState fk{};
-                    if (hidGetNpadStatesFullKey(id, &fk, 1) == 1 &&
+                    if ((own ? newestState(own->full_key_lifo, &fk) : hidGetNpadStatesFullKey(id, &fk, 1)) == 1 &&
                         (fk.attributes & HidNpadAttribute_IsConnected)) {
                         merge(fk);
                     } else {
                         HidNpadJoyDualState jd{};
-                        if (hidGetNpadStatesJoyDual(id, &jd, 1) == 1 &&
+                        if ((own ? newestState(own->joy_dual_lifo, &jd) : hidGetNpadStatesJoyDual(id, &jd, 1)) == 1 &&
                             (jd.attributes & HidNpadAttribute_IsConnected))
                             merge(jd);
                     }
@@ -3246,7 +3388,6 @@ namespace {
         bool loggedRoute         = false;
     #endif
         u64  lastPresentMs       = 0;
-        u64  moveHoldUntilMs     = 0;     // moved to the other layer: the next new frame is shown, or then
         u64  slotWaitSinceMs     = 0;
         bool waitingSlot         = false;
         BlitRect bufRect[Vi2Surface::kNumBufs] = {};   // what each buffer was last drawn over
@@ -3536,42 +3677,18 @@ namespace {
             }
             if (g_surface.isReady()) layerRemake = false;
 
-            // The frosted glass was switched on or off: the overlay moves to the other layer (see
-            // Vi2Surface::setOutsideCaptures). On: at once, or its pictures have the overlay in them
-            // until it is hidden. Off: while nothing of it is on screen (until then nothing is wrong).
-            {
-                const bool want = g_wantOutside.load(std::memory_order_acquire) && !s_outsideFailed && !g_surface.leftBehind();
-                bool move = want != g_surface.wantsOutside() && (want || !wasDisplaying);
-                if (move && wasDisplaying) {
-                    g_surface.setOutsideCaptures(true);
-                    if (g_surface.moveOutside()) {
-                        move = false;            // (still on screen, as it was)
-                    } else {
-                        VI_LOG("[vi2] glass switched on while shown: surface made again on screen2\n");
-                        g_surface.clearAndHide();
-                        g_surface.waitRouteOff();
-                        stuckSlots      = 0;
-                        slotWaitSinceMs = 0;
-                        cellsAllOpen(tMs);
-                        wasDisplaying = false;
-                        earlyTaken    = false;
-                        // (its last frame isn't drawn again: the wallpaper under it may be gone, given
-                        // up for the glass)
-                        moveHoldUntilMs = tMs + 1000;
-                    }
-                }
-                if (move) {
-                    if (g_surface.isRouteEnabled()) g_surface.setRouteEnabled(false);
-                    const bool again = g_surface.isReady();
-                    g_surface.setOutsideCaptures(want);   // (first: see Vi2Surface::checkMemory)
-                    if (again) g_surface.shutdown();
-                    if (again && R_FAILED(g_surface.initialize(VI_SURFACE_LOG, nullptr))) nextViRetryMs = tMs + 100;
-                    bufClean[0] = bufClean[1] = false;
-                    s_layoutValid = false;
-                }
-                g_isOutside.store(g_surface.outsideCaptures(), std::memory_order_release);
-                g_outsideTried.store(g_surface.wantsOutside() || s_outsideFailed || g_surface.leftBehind(), std::memory_order_release);
+            // Screen2 is not to be used any more: over to screen1, once nothing is on screen
+            if (g_surface.wantsOutside() && (s_outsideFailed || g_surface.leftBehind()) && !wasDisplaying) {
+                if (g_surface.isRouteEnabled()) g_surface.setRouteEnabled(false);
+                const bool again = g_surface.isReady();
+                g_surface.setOutsideCaptures(false);   // (first: see Vi2Surface::checkMemory)
+                if (again) g_surface.shutdown();
+                if (again && R_FAILED(g_surface.initialize(VI_SURFACE_LOG, nullptr))) nextViRetryMs = tMs + 100;
+                bufClean[0] = bufClean[1] = false;
+                s_layoutValid = false;
             }
+            g_isOutside.store(g_surface.outsideCaptures(), std::memory_order_release);
+            g_outsideTried.store(true, std::memory_order_release);
 
             // HOME while an app runs: switch screen0 between Home Menu and the app,
             // so the overlay stays visible over Home Menu.
@@ -4104,6 +4221,7 @@ namespace {
                         (void)hidsysSetAruidInput(false, app);
                     }
                 }
+                if (g_hidOk && g_hidsysOk) ownInputPass(tMs, inputBlocked);
             }
 
             // The layer no longer takes frames (its display was made again under it), or takes them
@@ -4196,10 +4314,6 @@ namespace {
                     } else {                     // (1.5 s at most: the glass's first picture takes far less)
                         if (!wallLostMs) wallLostMs = tMs;
                         if (tMs - wallLostMs < 1500) due = false;
-                    }
-                    if (moveHoldUntilMs) {
-                        if (seq == presentedSeq && tMs < moveHoldUntilMs) due = false;
-                        else moveHoldUntilMs = 0;
                     }
                     if (due) {
                         // Still on screen: wait for VI2 to reclaim it (checked again next pass)
@@ -4544,6 +4658,7 @@ namespace {
 
     void hostStart() {
         s_outsideFailed = screen2Refused();
+        g_surface.setOutsideCaptures(!s_outsideFailed);
         cellsAllOpen(armTicksToNs(armGetSystemTick()) / 1000000ULL);
         readSettings();
         VI_LOG("[vi2] ounce_alpha_gamma = %.2f, ounce_chat_hold_ms = %u, on_lock_screen = %d\n",
@@ -4602,6 +4717,7 @@ namespace {
         g_hidOk = initOverlayHid();
         if (R_SUCCEEDED(hidsysInitialize())) {
             g_hidsysOk = true;
+            setSharedInput(true);   // (if an overlay ended while it was taken)
             (void)hidsysActivateHomeButton();
             g_homeEventOk = R_SUCCEEDED(hidsysAcquireHomeButtonEventHandle(&g_homeEvent, true));
             (void)hidsysActivateSleepButton();
@@ -4686,6 +4802,7 @@ namespace {
             g_powerEventOk = false;
         }
         lockScreenClose();
+        closeOwnInput();
         if (g_hidsysOk) {
             hidsysExit();
             g_hidsysOk = false;
@@ -5138,12 +5255,10 @@ void uhBackendCoveredCells(uint8_t* covered, uint32_t* sinceMs) {
     mutexUnlock(&s_cellLock);
 }
 
-void uhBackendKeepOutOfCaptures(bool on) { g_wantOutside.store(on, std::memory_order_release); }
-
 bool uhBackendOutsideCaptures(void) { return g_isOutside.load(std::memory_order_acquire); }
 
 bool uhBackendMovingOutside(void) {
-    return g_wantOutside.load(std::memory_order_acquire) && !g_outsideTried.load(std::memory_order_acquire);
+    return !g_outsideTried.load(std::memory_order_acquire);
 }
 
 uint32_t uhBackendDisplayHz(void) { return g_displayHz.load(std::memory_order_relaxed); }
