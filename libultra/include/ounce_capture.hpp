@@ -4,7 +4,7 @@
  *   Switch 2: pictures of what is on screen, for the frosted glass (glass.cpp).
  *   It comes from the system's compositor (gsv:t and its vi2 capture session, the way
  *   OunceDVR does: see vi2_capture_tipc.h), at any place: HOME, applets and games. Our own
- *   overlay is in them, unless it is on the layer they leave out (uhBackendKeepOutOfCaptures).
+ *   overlay is in them, unless it is on the layer they leave out (uhBackendOutsideCaptures).
  *
  *  Licensed under both GPLv2 and CC-BY-4.0
  *  Copyright (c) 2026-2027 ppkantorski

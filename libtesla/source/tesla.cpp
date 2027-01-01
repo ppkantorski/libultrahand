@@ -1005,9 +1005,6 @@ namespace impl {
         ult::useUniformLogo         = getBool("uniform_logo",            false);
         ult::useSwitch2Style        = getBool("switch_2_style",          false);
         ult::useFrostedGlass        = getBool("frosted_glass",           false);
-    #ifdef ULTRAHAND_OUNCE_BACKEND
-        uhBackendKeepOutOfCaptures(ult::useFrostedGlass && !ult::limitedMemory);
-    #endif
         ult::useGlassLayer          = getBool("full_color_glass",        true);
         ult::glassDarkness          = static_cast<u8>(std::max(0, std::min(ult::stoi(getStr("glass_darkness", ult::to_string(ult::kGlassDarknessDefault).c_str())), 12)));
         ult::glassBlurRadius        = static_cast<u8>(std::max(1, std::min(ult::stoi(getStr("glass_blur_radius", "1")), 7)));

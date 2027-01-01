@@ -7629,7 +7629,7 @@ namespace ult::glass {
 #ifdef __SWITCH2__
     // ── Switch 2 ─────────────────────────────────────────────────────────────────
     // The overlay is put on a screen layer the compositor's pictures leave out (the backend's
-    // uhBackendKeepOutOfCaptures), so each picture is the screen behind it, as it is: read as a
+    // uhBackendOutsideCaptures), so each picture is the screen behind it, as it is: read as a
     // whole, at the screen's rate, as on Switch 1.
     // Where that layer can't be had (ounceOutside false) the overlay is in the pictures, and what is
     // behind it can't be read while it shows. Then: the first picture of a showing is taken before

@@ -36,9 +36,6 @@ namespace ult {
         constexpr u32 kClientIds   = 16;                    // kUqsClientId and the ones after it
         constexpr Result kNameTaken = MAKERESULT(114, 9);   // 0x1272
         constexpr s64 kRefreshNs   = 17'000'000LL;
-        constexpr u64 kCoverToken  = 0x4B484F5600000002ULL; // screen1's cover: its layer,
-        constexpr u64 kMovedToken  = 0x4B484F5600000003ULL; // (the overlay's own after moveOutside)
-        constexpr u32 kCoverImage  = 3;                     // and its image (the buffers are 1 and 2)
 
     #if VI_LOGGING
         void surfaceLogf(Vi2Surface::LogFn fn, void* user, const char* fmt, ...) {
@@ -396,10 +393,7 @@ namespace ult {
 
         // Framebuffer MUST come from MemType_Heap (aligned_alloc), never static .bss.
         // The set-aside block when there is one (see setReserve), kept from before if it fits.
-        // (a stand-in has another surface's memory, and no cover)
-        const uint32_t coverBytes = m_stand_in ? 0u : kCoverBytes;
-        const uint32_t allocBytes = (totalBytes > m_reserve ? totalBytes : m_reserve) + coverBytes;
-        const uint32_t mapBytes   = totalBytes + coverBytes;
+        const uint32_t allocBytes = totalBytes > m_reserve ? totalBytes : m_reserve;
         if (m_fb_mem && m_fb_cap < allocBytes) {
             std::free(m_fb_mem);
             m_fb_mem = nullptr;
@@ -414,11 +408,11 @@ namespace ult {
             shutdown();
             return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
         }
-        std::memset(m_fb_mem, 0, mapBytes);
-        armDCacheFlush(m_fb_mem, mapBytes);
+        std::memset(m_fb_mem, 0, totalBytes);
+        armDCacheFlush(m_fb_mem, totalBytes);
 
         rc = grvNvmapAllocKeyed(&m_grv, kGrvProcKey, reinterpret_cast<u64>(m_fb_mem),
-                                mapBytes, &m_nvmap_handle);
+                                totalBytes, &m_nvmap_handle);
         if (R_FAILED(rc)) {
             VI2S_LOG("[vi2] nvmap alloc failed rc=0x%08x\n", rc);
             shutdown();
@@ -469,7 +463,7 @@ namespace ult {
         }
 
         // "overlay" is on screen1, "overlay0" and "overlay2" on screen2. Both screens are routed
-        // to us, so whichever opens is shown.
+        // to us, so whichever opens is shown (on screen2, screen1 goes to the system: refreshScreen0).
         static constexpr const char* kNormal[]  = { "overlay", "overlay0" };
         static constexpr const char* kOutside[] = { "overlay0", "overlay2", "overlay" };
         const char* const* const names = m_want_outside ? kOutside : kNormal;
@@ -535,134 +529,13 @@ namespace ult {
         m_present_count = 0;
         m_presented     = false;
         m_ready         = true;
-        if (m_outside && !m_stand_in) openCover();
         return 0;
-    }
-
-    void Vi2Surface::registerCover() {
-        const u32 at = m_buf_bytes * kNumBufs;
-        GrvRegisterImages241In reg{};
-        reg.slot          = m_uqs_slot;
-        reg.base_image_id = kCoverImage;
-        // (block-linear and premultiplied whatever the overlay's own is: pitch-linear, the video capture
-        // neither blends nor turns it, and the glass got a black area)
-        fillBlockLinearRgba8888Desc(reg.image_desc, kCoverW, kCoverH, alignPitch(kCoverW * 4), kCoverBytes, 1);
-        reg.count         = 1;
-        reg.base_addr     = (static_cast<u64>(m_nvmap_handle) << 32) | at;
-        reg.end_addr      = (static_cast<u64>(m_nvmap_handle) << 32) | (at + kCoverBytes - 1);
-        reg.nvmap_id      = m_nvmap_handle;
-        const Result rc = grvRegisterImages241(&m_grv, reg);
-        m_cover_image = R_SUCCEEDED(rc);          // (without it: an empty present)
-        VI2S_LOG("[vi2] screen1's cover: image 0x%x\n", rc);
-    }
-
-    void Vi2Surface::openCover() {
-        m_cover_slot = 0;
-        m_cover_shown = false;
-        m_cover_token = kCoverToken;
-        registerCover();
-
-        const u64 name = packName8("overlay");
-        Result rc = uqsOpenDisplay(&m_uqs, name, 1);
-        if (R_SUCCEEDED(rc)) {
-            if (R_SUCCEEDED(rc = uqsCreateLayer(&m_uqs, m_cover_token, 2, 3))) {
-                if (R_SUCCEEDED(rc = uqsAttachLayer(&m_uqs, m_cover_token, name))) {
-                    if (R_SUCCEEDED(rc = uqsSelectLayer(&m_uqs, name, m_endpoint_name, m_cover_token))) m_cover_name = name;
-                    else uqsDetachLayer(&m_uqs, m_cover_token);
-                }
-                if (!m_cover_name) uqsCloseLayer(&m_uqs, m_cover_token);
-            }
-            if (!m_cover_name) uqsCloseDisplay(&m_uqs, name);
-        }
-        VI2S_LOG("[vi2] screen1's cover: layer 0x%x\n", rc);
-    }
-
-    // The buffer on screen goes on a layer of screen2 as it is, then the layer it was on becomes
-    // screen1's cover: nothing is closed or drawn again, so nothing is seen of it.
-    bool Vi2Surface::moveOutside() {
-        if (!m_ready || m_outside || m_stand_in || !m_vi2m2_enabled || !m_presented ||
-            m_display_name != packName8("overlay")) return false;
-        // (free: the other one is on screen, and the layer has a slot for the cover)
-        for (u32 i = 0; i < 25 && nextBufferFree() == 0; ++i) svcSleepThread(2'000'000);
-        if (nextBufferFree() != 1) return false;
-
-        u64 name = 0;
-        Result rc = 0;
-        static constexpr const char* kNames[] = { "overlay0", "overlay2" };
-        for (const char* const cname : kNames) {
-            name = packName8(cname);
-            if (R_FAILED(rc = uqsOpenDisplay(&m_uqs, name, 1))) continue;
-            if (R_SUCCEEDED(rc = uqsCreateLayer(&m_uqs, kMovedToken, 2, 3))) {
-                if (R_SUCCEEDED(rc = uqsAttachLayer(&m_uqs, kMovedToken, name))) {
-                    if (R_SUCCEEDED(rc = uqsSelectLayer(&m_uqs, name, m_endpoint_name, kMovedToken))) break;
-                    uqsDetachLayer(&m_uqs, kMovedToken);
-                }
-                uqsCloseLayer(&m_uqs, kMovedToken);
-            }
-            uqsCloseDisplay(&m_uqs, name);
-        }
-        if (R_FAILED(rc)) {
-            VI2S_LOG("[vi2] no layer on screen2 beside the one shown: rc=0x%x\n", rc);
-            return false;
-        }
-        (void)m2RouteScreen(&m_vi2m2, packName8("screen2"), kUqsKind, m_client_id);
-
-        const u8 shown = m_cur_buf ^ 1u;
-        const Result rp = uqsPresentLayer(&m_uqs, kMovedToken, shown, 1u + shown, frameWidth(), frameHeight(), nullptr);
-        if (R_FAILED(rp)) {
-            VI2S_LOG("[vi2] screen2 doesn't take the picture shown: 0x%x\n", rp);
-            uqsDetachLayer(&m_uqs, kMovedToken);
-            uqsClearLayerSelection(&m_uqs, name, m_endpoint_name);
-            uqsCloseLayer(&m_uqs, kMovedToken);
-            uqsCloseDisplay(&m_uqs, name);
-            return false;
-        }
-
-        m_cover_token  = m_layer_token;
-        m_cover_name   = m_display_name;
-        m_cover_slot   = m_cur_buf;
-        m_cover_shown  = false;
-        m_layer_token  = kMovedToken;
-        m_display_name = name;
-        m_outside      = true;
-        registerCover();
-        for (u32 i = 0; i < 6 && !m_cover_shown; ++i) {
-            if (i) svcSleepThread(kRefreshNs / 2);
-            presentCover();
-        }
-        VI2S_LOG("[vi2] moved to screen2 while shown: screen1 %s\n", m_cover_shown ? "covered" : "NOT covered");
-        svcSleepThread(3 * kRefreshNs);        // (until a picture of the screen is without it)
-        return m_cover_shown;
-    }
-
-    // m_cover_slot: one the display is done with
-    bool Vi2Surface::coverSlotFree() {
-        u64 slots = 0;
-        if (R_FAILED(uqsGetAvailability(&m_uqs, m_cover_token, &slots))) return false;
-        if (!((slots >> m_cover_slot) & 1u)) m_cover_slot ^= 1u;
-        return (slots >> m_cover_slot) & 1u;
-    }
-
-    void Vi2Surface::presentCover() {
-        if (!m_cover_name) return;
-        if (!coverSlotFree()) return;
-        const Result rc = m_cover_image ? uqsPresentLayer(&m_uqs, m_cover_token, m_cover_slot, kCoverImage, kCoverW, kCoverH, nullptr)
-                                        : uqsPresentNothing(&m_uqs, m_cover_token, m_cover_slot, kCoverW, kCoverH);
-        if (R_SUCCEEDED(rc)) {
-            m_cover_slot ^= 1u;
-            m_cover_shown = true;
-        }
-    #if VI_LOGGING
-        static Result s_last = 1;
-        if (rc != s_last) VI2S_LOG("[vi2] screen1 covered: 0x%x\n", rc);
-        s_last = rc;
-    #endif
     }
 
     bool Vi2Surface::memoryInUse(size_t skipFrom, size_t skipTo) const {
         if (!m_fb_mem || !envIsSyscallHinted(0x06)) return false;   // (QueryMemory)
         const u64 base = reinterpret_cast<u64>(m_fb_mem);
-        const u64 end = base + static_cast<u64>(m_buf_bytes) * kNumBufs + (m_stand_in ? 0u : kCoverBytes);
+        const u64 end = base + static_cast<u64>(m_buf_bytes) * kNumBufs;
         for (u64 at = base; at < end;) {
             if (skipTo > skipFrom && at >= base + skipFrom && at < base + skipTo) { at = base + skipTo; continue; }
             MemoryInfo info{};
@@ -707,29 +580,21 @@ namespace ult {
         return taken || (used && !m_always_mapped);
     }
 
-    // screen0 and screen1 go back to the system when our route goes off, and with them what we
-    // showed there. Nobody else draws on screen2: it keeps the last picture it was given, and with
-    // it our surface, its name and memory, after everything of ours is closed. So the last thing
-    // it gets is no picture at all, while it is still shown (as libounce's window does it). Hiding
-    // did that already (emptyOutside); if not, the route goes on again for it, and the system's own
-    // overlays (quick settings) are off the screen that long.
+    // screen0 and screen1 go back to the system when our route goes off. Nobody else draws on
+    // screen2: it keeps the last picture it was given, and with it our surface, its name and
+    // memory, after everything of ours is closed. So the last thing it gets is no picture at all,
+    // while it is still shown (as libounce's window does it). Hiding did that already
+    // (emptyOutside); if not, the route goes on again for it.
     void Vi2Surface::closeOutside() {
-        Result r0 = 0, rc0 = 0;
+        Result r0 = 0;
         if (m_was_shown && !m_emptied) {
             const bool on = m_vi2m2_enabled;
             if (!on) setRouteEnabled(true, m_prefer_home);
             for (u32 i = 0; i < 6 && nextBufferFree() == 0; ++i) svcSleepThread(kRefreshNs / 2);
             r0 = uqsPresentNothing(&m_uqs, m_layer_token, m_cur_buf, frameWidth(), frameHeight());
-            for (u32 i = 0; m_cover_shown && i < 6 && !coverSlotFree(); ++i) svcSleepThread(kRefreshNs / 2);
-            if (m_cover_shown)
-                rc0 = uqsPresentNothing(&m_uqs, m_cover_token, m_cover_slot, kCoverW, kCoverH);
             svcSleepThread(3 * kRefreshNs);
         }
         // (the order of libounce's window: detached before its selection is cleared)
-        if (m_cover_name) {
-            uqsDetachLayer(&m_uqs, m_cover_token);
-            uqsClearLayerSelection(&m_uqs, m_cover_name, m_endpoint_name);
-        }
         const Result r1 = m_layer_attach ? uqsDetachLayer(&m_uqs, m_layer_token) : 0;
         const Result r2 = m_layer_select ? uqsClearLayerSelection(&m_uqs, m_display_name, m_endpoint_name) : 0;
         svcSleepThread(kRefreshNs);
@@ -739,11 +604,8 @@ namespace ult {
             if (m_vi2m2_enabled && R_SUCCEEDED(m2SetEnabled(&m_vi2m2, false)))
                 m_vi2m2_enabled = false;
         }
-        if (m_cover_name) uqsCloseLayer(&m_uqs, m_cover_token);
         const Result r3 = m_layer_open ? uqsCloseLayer(&m_uqs, m_layer_token) : 0;
         svcSleepThread(kRefreshNs);
-        if (m_cover_name) uqsCloseDisplay(&m_uqs, m_cover_name);
-        m_cover_name = 0;
         const Result r4 = m_display_open ? uqsCloseDisplay(&m_uqs, m_display_name) : 0;
         m_layer_attach = m_layer_select = m_layer_open = m_display_open = false;
 
@@ -760,9 +622,9 @@ namespace ult {
             if (rm) rm = grvNvmapFreeKeyed(&m_grv, kGrvProcKey, m_nvmap_handle);
             if (quickGone && !rm) break;
         }
-        VI2S_LOG("[vi2] screen2 closed: empty 0x%x 0x%x%s, detach 0x%x, clear 0x%x, layer 0x%x, display 0x%x, surface 0x%x, "
-                 "memory 0x%x, %u more tries\n", r0, rc0, m_emptied ? " (when hidden)" : m_was_shown ? "" : " (never shown)", r1, r2, r3, r4, rq, rm, tries);
-        (void)r0; (void)rc0; (void)r1; (void)r2; (void)r3; (void)r4;
+        VI2S_LOG("[vi2] screen2 closed: empty 0x%x%s, detach 0x%x, clear 0x%x, layer 0x%x, display 0x%x, surface 0x%x, "
+                 "memory 0x%x, %u more tries\n", r0, m_emptied ? " (when hidden)" : m_was_shown ? "" : " (never shown)", r1, r2, r3, r4, rq, rm, tries);
+        (void)r0; (void)r1; (void)r2; (void)r3; (void)r4;
         m_nvmap_ok = false;
         m_nvmap_handle = 0;
         tipcClose(&m_uqs);
@@ -772,24 +634,14 @@ namespace ult {
 
     // The transparent image given back means the display took the empty present after it.
     bool Vi2Surface::emptyOutside() {
-        const auto wait = [](auto&& isFree) {
-            for (int i = 0; i < 25 && !isFree(); ++i) svcSleepThread(2'000'000);
-            return isFree();
+        const auto layerFree = [&] {
+            for (int i = 0; i < 25 && nextBufferFree() != 1; ++i) svcSleepThread(2'000'000);
+            return nextBufferFree() == 1;
         };
-        const auto layerFree = [&] { return nextBufferFree() == 1; };
-        const auto coverFree = [&] {
-            u64 slots = 0;
-            return R_SUCCEEDED(uqsGetAvailability(&m_uqs, m_cover_token, &slots)) && ((slots >> m_cover_slot) & 1u);
-        };
-        if (!layerFree() || R_FAILED(uqsPresentNothing(&m_uqs, m_layer_token, m_cur_buf, frameWidth(), frameHeight())))
+        if (nextBufferFree() != 1 || R_FAILED(uqsPresentNothing(&m_uqs, m_layer_token, m_cur_buf, frameWidth(), frameHeight())))
             return false;
         m_cur_buf ^= 1u;
-        if (m_cover_shown) {
-            if (!coverSlotFree() || R_FAILED(uqsPresentNothing(&m_uqs, m_cover_token, m_cover_slot, kCoverW, kCoverH)))
-                return false;
-            m_cover_slot ^= 1u;
-        }
-        return wait(layerFree) && (!m_cover_shown || wait(coverFree));
+        return layerFree();
     }
 
     // Another surface shown on screen2 makes it drop the one before. An empty one, on memory in the
@@ -947,6 +799,12 @@ namespace ult {
         m_last_app_pid = app_pid;
         const u64 home_id = (adraw_pid != 0) ? adraw_pid : qlaunch_pid;
         const u64 s0_id   = (!prefer_home && app_pid != 0) ? app_pid : home_id;
+        // The system's own windows (the keyboard) are on screen1
+        if (m_outside && home_id != 0 && home_id != m_last_s1_id &&
+            R_SUCCEEDED(m2RouteScreen(&m_vi2m2, packName8("screen1"), kUqsKind, home_id))) {
+            m_last_s1_id = home_id;
+            VI2S_LOG("[vi2] the system's windows on screen1 (pid %llu)\n", static_cast<unsigned long long>(home_id));
+        }
         if (s0_id != 0 && s0_id != m_last_s0_id) {
             const Result rc = m2RouteScreen(&m_vi2m2, packName8("screen0"), kUqsKind, s0_id);
             if (R_SUCCEEDED(rc)) {
@@ -975,21 +833,18 @@ namespace ult {
             return;
         if (enable) {
             m_emptied = false;
-            m_last_s0_id = 0;
+            m_last_s0_id = m_last_s1_id = 0;
             refreshScreen0(prefer_home);
             if (m_outside) {
-                // (asked again at every showing: nothing else may have taken them meanwhile)
-                const Result r1 = m2RouteScreen(&m_vi2m2, packName8("screen1"), kUqsKind, m_client_id);
+                // (asked again at every showing: nothing else may have taken it meanwhile)
                 const Result r2 = m2RouteScreen(&m_vi2m2, packName8("screen2"), kUqsKind, m_client_id);
-                VI2S_LOG("[vi2] shown on screen2 (routes 0x%x 0x%x)\n", r1, r2);
-                (void)r1; (void)r2;
-                presentCover();
+                VI2S_LOG("[vi2] shown on screen2 (route 0x%x)\n", r2);
+                (void)r2;
             }
         }
         const Result rc = m2SetEnabled(&m_vi2m2, enable);
         if (R_SUCCEEDED(rc))
             m_vi2m2_enabled = enable;
-        if (enable && m_outside) presentCover();   // (and as it is on screen)
         m_was_shown = m_was_shown || enable;
         if (!enable)
             m_route_off_ns = armTicksToNs(armGetSystemTick());

@@ -1264,7 +1264,6 @@ namespace {
     u8       s_cellLuma[kCells];              // its brightness there (only while s_lumaOn: uhBackendOwnCells)
     u64      s_cellAskedMs = 0;               // when they were last asked for
     bool     s_lumaOn = false, s_lumaAll = false;   // (all: every cell is looked at with the next frame)
-    std::atomic<bool> g_wantOutside{false};   // see uhBackendKeepOutOfCaptures
     std::atomic<bool> g_isOutside{false};
     std::atomic<bool> g_outsideTried{false};  // it is there, or can't be (see uhBackendMovingOutside)
     std::atomic<u32>  g_displayHz{0};         // see uhBackendDisplayHz
@@ -3246,7 +3245,6 @@ namespace {
         bool loggedRoute         = false;
     #endif
         u64  lastPresentMs       = 0;
-        u64  moveHoldUntilMs     = 0;     // moved to the other layer: the next new frame is shown, or then
         u64  slotWaitSinceMs     = 0;
         bool waitingSlot         = false;
         BlitRect bufRect[Vi2Surface::kNumBufs] = {};   // what each buffer was last drawn over
@@ -3536,42 +3534,18 @@ namespace {
             }
             if (g_surface.isReady()) layerRemake = false;
 
-            // The frosted glass was switched on or off: the overlay moves to the other layer (see
-            // Vi2Surface::setOutsideCaptures). On: at once, or its pictures have the overlay in them
-            // until it is hidden. Off: while nothing of it is on screen (until then nothing is wrong).
-            {
-                const bool want = g_wantOutside.load(std::memory_order_acquire) && !s_outsideFailed && !g_surface.leftBehind();
-                bool move = want != g_surface.wantsOutside() && (want || !wasDisplaying);
-                if (move && wasDisplaying) {
-                    g_surface.setOutsideCaptures(true);
-                    if (g_surface.moveOutside()) {
-                        move = false;            // (still on screen, as it was)
-                    } else {
-                        VI_LOG("[vi2] glass switched on while shown: surface made again on screen2\n");
-                        g_surface.clearAndHide();
-                        g_surface.waitRouteOff();
-                        stuckSlots      = 0;
-                        slotWaitSinceMs = 0;
-                        cellsAllOpen(tMs);
-                        wasDisplaying = false;
-                        earlyTaken    = false;
-                        // (its last frame isn't drawn again: the wallpaper under it may be gone, given
-                        // up for the glass)
-                        moveHoldUntilMs = tMs + 1000;
-                    }
-                }
-                if (move) {
-                    if (g_surface.isRouteEnabled()) g_surface.setRouteEnabled(false);
-                    const bool again = g_surface.isReady();
-                    g_surface.setOutsideCaptures(want);   // (first: see Vi2Surface::checkMemory)
-                    if (again) g_surface.shutdown();
-                    if (again && R_FAILED(g_surface.initialize(VI_SURFACE_LOG, nullptr))) nextViRetryMs = tMs + 100;
-                    bufClean[0] = bufClean[1] = false;
-                    s_layoutValid = false;
-                }
-                g_isOutside.store(g_surface.outsideCaptures(), std::memory_order_release);
-                g_outsideTried.store(g_surface.wantsOutside() || s_outsideFailed || g_surface.leftBehind(), std::memory_order_release);
+            // Screen2 is not to be used any more: over to screen1, once nothing is on screen
+            if (g_surface.wantsOutside() && (s_outsideFailed || g_surface.leftBehind()) && !wasDisplaying) {
+                if (g_surface.isRouteEnabled()) g_surface.setRouteEnabled(false);
+                const bool again = g_surface.isReady();
+                g_surface.setOutsideCaptures(false);   // (first: see Vi2Surface::checkMemory)
+                if (again) g_surface.shutdown();
+                if (again && R_FAILED(g_surface.initialize(VI_SURFACE_LOG, nullptr))) nextViRetryMs = tMs + 100;
+                bufClean[0] = bufClean[1] = false;
+                s_layoutValid = false;
             }
+            g_isOutside.store(g_surface.outsideCaptures(), std::memory_order_release);
+            g_outsideTried.store(true, std::memory_order_release);
 
             // HOME while an app runs: switch screen0 between Home Menu and the app,
             // so the overlay stays visible over Home Menu.
@@ -4197,10 +4171,6 @@ namespace {
                         if (!wallLostMs) wallLostMs = tMs;
                         if (tMs - wallLostMs < 1500) due = false;
                     }
-                    if (moveHoldUntilMs) {
-                        if (seq == presentedSeq && tMs < moveHoldUntilMs) due = false;
-                        else moveHoldUntilMs = 0;
-                    }
                     if (due) {
                         // Still on screen: wait for VI2 to reclaim it (checked again next pass)
                         if (!slotWaitSinceMs) slotWaitSinceMs = tMs;
@@ -4544,6 +4514,7 @@ namespace {
 
     void hostStart() {
         s_outsideFailed = screen2Refused();
+        g_surface.setOutsideCaptures(!s_outsideFailed);
         cellsAllOpen(armTicksToNs(armGetSystemTick()) / 1000000ULL);
         readSettings();
         VI_LOG("[vi2] ounce_alpha_gamma = %.2f, ounce_chat_hold_ms = %u, on_lock_screen = %d\n",
@@ -5138,12 +5109,10 @@ void uhBackendCoveredCells(uint8_t* covered, uint32_t* sinceMs) {
     mutexUnlock(&s_cellLock);
 }
 
-void uhBackendKeepOutOfCaptures(bool on) { g_wantOutside.store(on, std::memory_order_release); }
-
 bool uhBackendOutsideCaptures(void) { return g_isOutside.load(std::memory_order_acquire); }
 
 bool uhBackendMovingOutside(void) {
-    return g_wantOutside.load(std::memory_order_acquire) && !g_outsideTried.load(std::memory_order_acquire);
+    return !g_outsideTried.load(std::memory_order_acquire);
 }
 
 uint32_t uhBackendDisplayHz(void) { return g_displayHz.load(std::memory_order_relaxed); }
