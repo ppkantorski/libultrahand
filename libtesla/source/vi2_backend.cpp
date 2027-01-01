@@ -4500,26 +4500,46 @@ namespace {
     }
 
     // Screen2 would not let go of the overlay's surface once (Vi2Surface::leftBehind): remembered
-    // on the card, so every later overlay stays on screen1 (its glass is then worked out from
-    // around it). Deleting the file tries screen2 again.
+    // on the card, with when the console started, so the later overlays stay on screen1 (their
+    // glass is then worked out from around them) until it restarts. That frees screen2, and the
+    // file goes.
     constexpr const char* kNoScreen2Path = "sdmc:/config/ultrahand/cache/screen2_unused";
+
+    // When the console started, in seconds (0: the clock can't be read). A clock set anew, or a
+    // tick that stood still in sleep, looks like a restart: screen2 is only tried again.
+    s64 consoleStartSec() {
+        const time_t t = time(nullptr);
+        if (t <= 0) return 0;
+        return static_cast<s64>(t) - static_cast<s64>(armTicksToNs(armGetSystemTick()) / 1000000000ULL);
+    }
 
     bool screen2Refused() {
         FILE* const f = std::fopen(kNoScreen2Path, "rb");
-        if (f) std::fclose(f);
-        return f != nullptr;
+        if (!f) return false;
+        s64 was = 0;
+        const bool read = std::fread(&was, sizeof(was), 1, f) == 1;
+        std::fclose(f);
+        constexpr s64 kSameStartSec = 20;   // (the clock corrected a little meanwhile)
+        const s64 start = consoleStartSec();
+        if (read && was && start && std::llabs(start - was) <= kSameStartSec) return true;
+        std::remove(kNoScreen2Path);
+        VI_LOG_LINE("[vi2] the console was restarted: screen2 is used again\n");
+        return false;
     }
 
     // The old surface holds part of this process' memory: the loader is asked for a fresh one.
     void noteLeftBehind() {
         s_outsideFailed = true;
-        for (const std::string& path : { std::string(kNoScreen2Path), ult::OVL_RELOAD_FLAG_PATH }) {
-            if (FILE* const f = std::fopen(path.c_str(), "wb")) {
-                std::fputc(1, f);
-                std::fclose(f);
-            }
+        if (FILE* const f = std::fopen(kNoScreen2Path, "wb")) {
+            const s64 start = consoleStartSec();
+            std::fwrite(&start, sizeof(start), 1, f);
+            std::fclose(f);
         }
-        VI_LOG_LINE("[vi2] screen2 kept the surface: screen1 from now on, and a fresh process next\n");
+        if (FILE* const f = std::fopen(ult::OVL_RELOAD_FLAG_PATH.c_str(), "wb")) {
+            std::fputc(1, f);
+            std::fclose(f);
+        }
+        VI_LOG_LINE("[vi2] screen2 kept the surface: screen1 until the console restarts, and a fresh process next\n");
     }
 
     void hostStart() {
