@@ -265,7 +265,7 @@ namespace {
     std::atomic<bool> g_paceSteady{false};   // that pace even (uhBackendPaceSteady)
     std::atomic<u32>  g_pictureCount{0};     // the glass's pictures so far (one a composition while it moves)
     std::atomic<u64> g_glassMadeNs{0};   // the one in the frame being made (for the log)
-    UEvent g_pictureNew;
+    UEvent g_pictureNew, g_pictureUi;   // (the host thread's; uhBackendWaitGlassPicture's)
 
     // A high average: up by 1/8 of the way each time, down by 1/32 (one slow frame costs one
     // refresh, and is no reason to change the pace)
@@ -519,6 +519,8 @@ namespace {
     // The frame pixels that changed since the host thread last copied the frame out (Tesla
     // hands over every frame; a menu at rest changes only where something moves).
     BoxList g_dirty;
+    bool g_contentSet = false;        // uhBackendFrameContent was called for the next frame
+    Box  g_contentNext{}, g_contentLast{};   // where it, and the last submitted one, have pixels
     bool  g_submitUnseen = false;        // a frame was handed over and not taken yet
     // The wallpaper or glass under the last frame is gone (uhBackendWallpaperGone) and no frame
     // was handed over since: what is on screen stays. Drawn again, it would have no background.
@@ -536,6 +538,7 @@ namespace {
     // its displays again (see dockSettleUntilMs), and failed presents in a row that mean the
     // layer is gone (the surface is made again).
     constexpr u64 kDockSettleMs    = 2000;
+    constexpr u64 kDockFailMs      = 5000;   // frames refused this soon after a change are the change's doing
     constexpr u32 kPresentFailLimit = 5;
 
     // Presents taken but no buffer given back (see kSlotWaitMs): this many timeouts in a row, over
@@ -3220,9 +3223,12 @@ namespace {
         u64  nextModeMs          = 0;
         bool modeStale           = false;   // not checked while nothing was drawn
         
-        // Docked or undocked while shown: the route is turned off and the surface closed at
-        // once, so the system rebuilds its displays with screen0 under its own control, and the
-        // surface is made again only after this (the display it sits on is made again too).
+        // Docked or undocked: a block-linear image is the same in both (1920x1080, turned by the
+        // display), so it stays on the screen, drawn whole once more at redrawAtMs. Only when its size
+        // changes (pitch-linear), or the display stops taking it, is the route turned off and the
+        // surface closed, and made again after dockSettleUntilMs.
+        u64  dockChangedMs       = 0;       // when the last change was seen (0: none yet)
+        u64  redrawAtMs          = 0;
         u64  dockSettleUntilMs   = 0;
         bool dockRemake          = false;   // the surface is closed for docking and made again then
         u32  presentFails        = 0;       // presents failed in a row (the layer gone: made again)
@@ -3828,13 +3834,24 @@ namespace {
                     imageSizeFor(rot, &wantW, &wantH);
                     const bool firstCheck = (lastModeBefore == -2);
                     if (!firstCheck) {
-                        // Docked or undocked while running. The system makes its displays again
-                        // (the panel or the TV) and gives screen0 to the new one: a route left on
-                        // through that kept the game off the TV (blank, and black behind every
-                        // overlay until the game was restarted), and a layer kept through
-                        // undocking was left on the old display (nothing shown until Ultrahand
-                        // reloaded). So the route goes off and the surface is closed now, whatever
-                        // its size, and made again once the system is done (dockSettleUntilMs).
+                        dockChangedMs = tMs;
+                        nextHzMs      = 0;         // (another screen's refresh rate)
+                    }
+                    if (!firstCheck && g_surface.isReady() && g_blockLinear.load(std::memory_order_relaxed) &&
+                        wantW == g_surface.frameWidth() && wantH == g_surface.frameHeight()) {
+                        // Docked or undocked while running: the image fits both, and stays
+                        presentFails = 0;
+                        stuckSlots   = 0;
+                        redrawAtMs   = tMs + kDockSettleMs;
+                        VI_LOG("[vi2] display changed: surface kept\n");
+                    } else if (!firstCheck) {
+                        // The same with an image of another size. The system makes its displays again
+                        // (the panel or the TV) and gives screen0 to the new one: a surface made again
+                        // in the middle of that, the route on, kept the game off the TV (blank, and
+                        // black behind every overlay until the game was restarted) or was left on the
+                        // old display (nothing shown until Ultrahand reloaded). So the route goes off
+                        // and the surface is closed now, and made again once the system is done
+                        // (dockSettleUntilMs).
                         if (g_surface.isRouteEnabled())
                             g_surface.setRouteEnabled(false);
                         if (g_surface.isReady())
@@ -4101,7 +4118,16 @@ namespace {
                     g_surface.setRouteEnabled(false);
                 const bool wasOutside = g_surface.outsideCaptures();
                 g_surface.shutdown();
-                if (wasOutside) {         // (first the usual layer, before anything else is given up)
+                // While docking or undocking (the mode check may not have seen it yet): only the
+                // display being made again, nothing wrong with the screen or the image it was given
+                const int modeNow = detectHandheld();
+                const bool docking = (dockChangedMs && tMs - dockChangedMs < kDockFailMs) ||
+                                     (modeNow >= 0 && modeNow != lastMode);
+                if (docking) {
+                    VI_LOG("[vi2] docking or undocking: made again in %llu ms\n", static_cast<unsigned long long>(kDockSettleMs));
+                    dockRemake        = true;
+                    dockSettleUntilMs = tMs + kDockSettleMs;
+                } else if (wasOutside) {         // (first the usual layer, before anything else is given up)
                     VI_LOG("[vi2] screen2 takes no frames: back to screen1\n");
                     s_outsideFailed = true;
                     g_surface.setOutsideCaptures(false);
@@ -4113,7 +4139,7 @@ namespace {
                     imageSizeFor(rotation, &w, &h);
                     g_surface.setResolution(w, h);
                 }
-                nextViRetryMs = presentFails >= kPresentFailLimit ? tMs + 500 : 0;
+                nextViRetryMs = !docking && presentFails >= kPresentFailLimit ? tMs + 500 : 0;
                 nextStuckRemakeMs = tMs + kStuckRemakeGapMs;
                 presentFails    = 0;
                 stuckSlots      = 0;
@@ -4132,6 +4158,11 @@ namespace {
                         applyLayerPlace();   // moved with no new frame: the frame in g_pm goes there
                         s_pmPlace    = LayerPlace{ g_layerX, g_layerY, g_layerW, g_layerH };
                         s_pmPlaceSet = true;
+                        ++g_frameSeq;
+                    }
+                    if (redrawAtMs && tMs >= redrawAtMs) {   // (docked or undocked: an unchanged frame too)
+                        redrawAtMs = 0;
+                        bufClean[0] = bufClean[1] = false;
                         ++g_frameSeq;
                     }
                     const u32 seq = g_frameSeq;
@@ -4547,6 +4578,7 @@ namespace {
         ueventCreate(&g_frameTaken, true);
         ueventCreate(&g_frameSubmitted, true);
         ueventCreate(&g_pictureNew, true);
+        ueventCreate(&g_pictureUi, true);
         g_hidOk = initOverlayHid();
         if (R_SUCCEEDED(hidsysInitialize())) {
             g_hidsysOk = true;
@@ -4699,6 +4731,24 @@ static void submitFrame(const Px* swizzled, uint16_t width, uint16_t height) {
     }
     g_hashOwed = whole;
 
+    // Where it can differ from the last one (see uhBackendFrameContent)
+    Box scan{ 0, w, 0, h };
+    if (std::exchange(g_contentSet, false)) {
+        Box next = g_contentNext;
+        next.x1 = std::min(next.x1, w);
+        next.y1 = std::min(next.y1, h);
+        if (next.empty()) {
+            scan = next;                                     // (nowhere)
+        } else {
+            scan = Box{ std::min(next.x0, g_contentLast.x0), std::max(next.x1, std::min(g_contentLast.x1, w)),
+                        std::min(next.y0, g_contentLast.y0), std::max(next.y1, std::min(g_contentLast.y1, h)) };
+            g_contentLast = next;
+        }
+    } else {
+        g_contentLast = scan;
+    }
+    const u32 scanG0 = scan.x0 / 8u, scanG1 = (scan.x1 + 7u) / 8u;
+
     // A row's changed runs make spans, split where kSpanGapRuns or more unchanged runs lie
     // between them. A span carries on an open band (a rectangle growing down) that it overlaps
     // and is about as wide as (neither more than twice the other); else it opens one. So a
@@ -4717,13 +4767,13 @@ static void submitFrame(const Px* swizzled, uint16_t width, uint16_t height) {
         boxListAdd(changed, open[i]);
         open[i] = open[--nOpen];
     };
-    for (u32 y = 0; !whole && y < h; ++y) {
+    for (u32 y = scan.y0; !whole && y < scan.y1; ++y) {
         u32* const hrow = g_runHash + static_cast<size_t>(y) * gw;
         const u32 yHi = ((((y & 127u) >> 4u) + ((y >> 7u) * owv)) << 9u) +
                         ((y & 8u) << 5u) + ((y & 6u) << 4u) + ((y & 1u) << 3u);
         u32 sx0[kMaxSpans], sx1[kMaxSpans];
         u32 ns = 0;
-        for (u32 g = 0; g < gw; ++g) {
+        for (u32 g = scanG0; g < scanG1; ++g) {
             const u32 x = g * 8u;
             const u32 hv = runHash(swizzled, yHi, g, w);
             if (hrow[g] != hv) {
@@ -5053,6 +5103,13 @@ void uhBackendFrameWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     mutexUnlock(&g_stateLock);
 }
 
+void uhBackendFrameContent(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
+    mutexLock(&g_stateLock);
+    g_contentNext = Box{ x0, x1, y0, y1 };
+    g_contentSet = true;
+    mutexUnlock(&g_stateLock);
+}
+
 void uhBackendCoveredCells(uint8_t* covered, uint32_t* sinceMs) {
     mutexLock(&s_cellLock);
     s_cellAskedMs = armTicksToNs(armGetSystemTick()) / 1000000ULL;
@@ -5151,6 +5208,11 @@ void uhBackendGlassPicture(void) {
     g_pictureCount.fetch_add(1, std::memory_order_relaxed);
     g_pictureNs.store(armTicksToNs(armGetSystemTick()), std::memory_order_release);
     ueventSignal(&g_pictureNew);
+    ueventSignal(&g_pictureUi);
+}
+
+bool uhBackendWaitGlassPicture(uint64_t timeout_ns) {
+    return R_SUCCEEDED(waitSingle(waiterForUEvent(&g_pictureUi), timeout_ns));
 }
 
 void uhBackendSetBackgroundAlpha(uint8_t alpha4) {

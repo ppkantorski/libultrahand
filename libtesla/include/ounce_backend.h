@@ -137,6 +137,8 @@ uint32_t uhBackendDisplayHz(void);
 bool uhBackendOwnCells(bool on, uint8_t* luma);
 // The glass has a new picture: the overlay's next frame is drawn with it (vi2_backend.cpp, lateWait)
 void uhBackendGlassPicture(void);
+// Waits for the next one (false: none within timeout_ns). One that came since the last wait counts.
+bool uhBackendWaitGlassPicture(uint64_t timeout_ns);
 // The screen's refresh as the glass's pictures show it, in ns (the median time between them,
 // each taken at the next composition; VRR: the game's pace). The backend times its frames by it.
 void uhBackendRefreshSeen(uint32_t ns);
@@ -173,6 +175,10 @@ void uhBackendSetLayerPlace(int16_t x, int16_t y, uint16_t w, uint16_t h);
 // x, y in it: this frame's wallpaper (uhBackendFrameWallpaper) belongs to that window, its size
 // and region are the window's, and it shows there only. Called after the wallpaper's call.
 void uhBackendFrameWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h);
+// The frame about to be submitted has nothing drawn outside x0..x1, y0..y1 (all 0 there): only
+// there, and where the last frame had something, is it compared with the last one. Empty: its
+// pixels are the last submitted frame's. Counts for that frame only; not called: anywhere.
+void uhBackendFrameContent(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1);
 void uhBackendGetInput(UltrahandBackendInput* out);
 
 // HOME (hide_pressed) left the overlay shown (a game session that keeps it): what is behind

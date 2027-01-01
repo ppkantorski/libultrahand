@@ -2674,6 +2674,8 @@ namespace tsl {
             static inline u16* s_screenFb = nullptr;       // as the window's frame (g_canvas8: u32s), block-linear (null: not used)
             static inline u16  s_screenW = 0, s_screenH = 0;
             static inline bool s_screenDone = false;       // this frame's window is in it
+            static inline u32  s_screenWinX = 0, s_screenWinY = 0;   // where
+            static inline bool s_screenWin  = false;       // (false: nothing but a notification)
             static bool screenFrame() { return s_screenFb != nullptr; }
 
             // The layer to the backend: the window's place, or once the whole screen
@@ -2710,6 +2712,7 @@ namespace tsl {
                 s_screenDone = true;
                 if (s_moveReady) applyLayerMove();         // (the place this frame was drawn for)
                 std::memset(s_screenFb, 0, screenFrameBytes(s_screenW, s_screenH));
+                s_screenWin = drawn;
                 if (!drawn) return;
                 const auto at = [](u32 vi, u32 screen, u32 win) -> u32 {   // vi's 1920x1080 -> the frame's pixels
                     const u32 p = s_screenW == cfg::ScreenWidth ? vi : (vi * 2u + 1u) / 3u;
@@ -2719,6 +2722,7 @@ namespace tsl {
                 if (g_canvas8) copyWindow(reinterpret_cast<const u32*>(this->m_linearFb), s_physW, s_physH,
                                           reinterpret_cast<u32*>(s_screenFb), s_screenW, x, y);
                 else           copyWindow<u16>(this->m_linearFb, s_physW, s_physH, s_screenFb, s_screenW, x, y);
+                s_screenWinX = x; s_screenWinY = y;
                 uhBackendFrameWindow(static_cast<u16>(x), static_cast<u16>(y), s_physW, s_physH);
             }
             static size_t screenFrameBytes(u32 w, u32 h) { return static_cast<size_t>(w) * ((h + 127u) & ~127u) * (g_canvas8 ? sizeof(u32) : sizeof(u16)); }
@@ -10433,21 +10437,46 @@ namespace tsl {
             inline void queueFrame() {
             #ifdef ULTRAHAND_OUNCE_BACKEND
                 this->freshenGlass();
+                // A notification, which can be anywhere, is in this frame (or may have been)
+                static bool s_notifLast = false;
+                const bool notifNow = tsl::notificationShowing();
+                const bool notif = std::exchange(s_notifLast, notifNow) || notifNow;
             #if IS_STATUS_MONITOR_DIRECTIVE
                 {
                     // The last frame's pixels over the same glass: nothing to show. (Every 16th is
                     // submitted all the same, in case the backend gave the last one back unread.)
                     static u64 s_shownKey = 0;
                     static u32 s_skipped = 0;
-                    if (s_ounceReused && s_shownKey == s_ounceGlassKey && s_skipped < 15u && !tsl::notificationShowing()) {
-                        ++s_skipped;
-                        s_ounceWallA = -1;
-                        uhBackendFrameWallpaper(nullptr, 0, 0, 0, 0, 0, nullptr);
-                        svcSleepThread(16'000'000ULL);
-                        return;
+                    const auto sameGlass = [&] { return s_ounceReused && s_shownKey == s_ounceGlassKey && s_skipped < 15u && !notifNow; };
+                    if (sameGlass()) {
+                        // The next picture is used the moment it comes (a fixed wait let it lie for up to a
+                        // refresh, and missed some)
+                        const u64 until = ult::nowNs() + 16'000'000ULL;
+                        for (u64 now = ult::nowNs(); sameGlass() && now < until; now = ult::nowNs())
+                            if (uhBackendWaitGlassPicture(until - now)) {
+                                uhBackendFrameStarted();     // (the wait isn't drawing time)
+                                this->freshenGlass();
+                            }
+                        if (sameGlass()) {
+                            ++s_skipped;
+                            s_ounceWallA = -1;
+                            uhBackendFrameWallpaper(nullptr, 0, 0, 0, 0, 0, nullptr);
+                            return;
+                        }
                     }
                     s_shownKey = s_ounceGlassKey;
                     s_skipped = 0;
+                    // What the backend has to look through for changes: a monitoring mode draws nothing
+                    // outside its panel (8 px around it: its border's ring), a notification anywhere
+                    if (!s_screenFb) {
+                        if (s_ounceReused) {
+                            uhBackendFrameContent(0, 0, 0, 0);
+                        } else if (s_ounceGlassBy == 2 && !notif) {
+                            const auto at = [](s32 v) { return static_cast<uint16_t>(std::max(v, 0)); };
+                            uhBackendFrameContent(at(this->m_pgX - 8), at(this->m_pgY - 8),
+                                                  at(this->m_pgX + this->m_pgPW + 8), at(this->m_pgY + this->m_pgPH + 8));
+                        }
+                    }
                 }
             #endif
                 {
@@ -10462,6 +10491,9 @@ namespace tsl {
                 }
                 if (s_screenFb) {
                     this->composeScreenFrame();
+                    if (s_screenWin && !notif)               // (the rest of the screen is empty)
+                        uhBackendFrameContent(static_cast<uint16_t>(s_screenWinX), static_cast<uint16_t>(s_screenWinY),
+                                              static_cast<uint16_t>(s_screenWinX + s_physW), static_cast<uint16_t>(s_screenWinY + s_physH));
                     if (g_canvas8) uhBackendSubmitFrame8888(reinterpret_cast<const u32*>(s_screenFb), s_screenW, s_screenH);
                     else           uhBackendSubmitFrame(s_screenFb, s_screenW, s_screenH);
                 } else if (this->m_linearFb) {
