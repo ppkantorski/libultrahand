@@ -194,11 +194,7 @@ namespace ult {
     extern std::atomic<bool> glassFallback;   // glass released for the wallpaper: another debugger holds the game / vi
     extern bool useGlassLayer;    // full-colour (RGBA8888) output with glass on >8 MB heaps (ini full_color_glass)
     extern u8 glassDarkness;      // 0..12: highlight compression of the glass (ini glass_darkness)
-#ifdef __SWITCH2__
-    inline constexpr u8 kGlassDarknessDefault = 3;
-#else
     inline constexpr u8 kGlassDarknessDefault = 5;
-#endif
     extern u8 glassBlurRadius;    // 1..7, 1 the sharpest: box radius of the 3-pass blur in 1/8 px (Switch 2: glass.cpp, kKernels; ini glass_blur_radius)
     extern u8 glassRed, glassGreen, glassBlue;  // 0..15: glass tint color (ini glass_red / glass_green / glass_blue), 0xFF: theme background color
     // Live logging (live_logging.log, frame-time lines): only in builds with
