@@ -389,6 +389,66 @@ bool isValidHexColor(std::string_view s) {
     return true;
 }
 
+bool getNamedColor(std::string_view name, Color& color) {
+    static constexpr struct { const char* name; u16 rgba; } kColors[] = {
+        {"green",  0xF0F0}, {"red",  0xF42F}, {"blue",   0xFF77}, {"yellow", 0xF0FF},
+        {"orange", 0xF0AF}, {"pink", 0xFB6F}, {"purple", 0xF808}, {"white",  0xFFFF},
+    };
+    static const struct { const char* name; const Color* color; } kThemeColors[] = {
+        {"text",        &defaultTextColor},    {"info",        &infoTextColor},
+        {"header",      &headerTextColor},     {"warning",     &warningTextColor},
+        {"section",     &sectionTextColor},    {"on_value",    &onTextColor},
+        {"off_value",   &offTextColor},        {"healthy_ram", &healthyRamTextColor},
+        {"neutral_ram", &neutralRamTextColor}, {"bad_ram",     &badRamTextColor},
+    };
+    for (const auto& c : kColors)      if (name == c.name) { color = Color(c.rgba); return true; }
+    for (const auto& c : kThemeColors) if (name == c.name) { color = *c.color;      return true; }
+    return false;
+}
+
+
+// The tag at s: its length (0: not one) and its color (0: "{/}")
+static size_t colorTag(const char* s, u32& rgba) {
+    rgba = 0;
+    if (s[1] == '/' && s[2] == '}') return 3;
+    if (s[1] != '#') return 0;
+    const std::string_view name(s + 2, strcspn(s + 2, "{}"));
+    if (s[2 + name.size()] != '}') return 0;
+    Color color;
+    if (isValidHexColor(name))
+        rgba = __builtin_bswap32(static_cast<u32>(strtoul(s + 2, nullptr, 16)) << 8 | 0xFFu);
+    else if (getNamedColor(name, color))
+        rgba = px8::expand(color.rgba) | 0xFF000000u;
+    else
+        return 0;
+    return name.size() + 3;
+}
+
+ColorText::ColorText(const std::string& src)
+    : tagged(src.find("{#") != std::string::npos), text(tagged ? plain : src) {
+    if (!tagged) return;
+    u32 color;
+    for (const char* p = src.c_str(); *p;) {
+        const size_t len = (*p == '{') ? colorTag(p, color) : 0;
+        if (len && (color || !marks.empty())) {   // ("{/}" before any color is text)
+            marks.push_back({color, static_cast<u32>(plain.size()), 0, 0, 0, 0, false});
+            p += len;
+        } else {
+            plain += *p++;
+        }
+    }
+}
+
+void ColorText::advance(char c) {
+    for (;; ++at) {
+        if (plain[at] == '\\' && plain[at + 1] == 'n') ++at;
+        else if (plain[at] != ' ' && plain[at] != '\n') break;
+    }
+    if (at >= plain.size() || plain[at] != c) return;
+    for (; next < marks.size() && marks[next].start <= at; ++next) rgba = marks[next].rgba;
+    ++at;
+}
+
 
 // ---------------------------------------------------------------------------
 // initializeThemeVars
@@ -951,6 +1011,7 @@ namespace impl {
         ult::useNotifications       = getBool("notifications",        true);
         ult::useNotificationsHotkey = getBool("notifications_hotkey", true);
         ult::useSwitch2Notifications = getBool("notifications_switch_2_style", true);
+        ult::useCompactNotifications = getBool("notifications_compact_size",   false);
         ult::silenceNotifications   = getBool("silence_notifications");
         ult::useSoundEffects        = getBool("sound_effects",        true);
         // Haptics default to the pre-2.6.0 "haptic_feedback" value (otherwise button off, touch on)
@@ -1005,9 +1066,6 @@ namespace impl {
         ult::useUniformLogo         = getBool("uniform_logo",            false);
         ult::useSwitch2Style        = getBool("switch_2_style",          false);
         ult::useFrostedGlass        = getBool("frosted_glass",           false);
-    #ifdef ULTRAHAND_OUNCE_BACKEND
-        uhBackendKeepOutOfCaptures(ult::useFrostedGlass && !ult::limitedMemory);
-    #endif
         ult::useGlassLayer          = getBool("full_color_glass",        true);
         ult::glassDarkness          = static_cast<u8>(std::max(0, std::min(ult::stoi(getStr("glass_darkness", ult::to_string(ult::kGlassDarknessDefault).c_str())), 12)));
         ult::glassBlurRadius        = static_cast<u8>(std::max(1, std::min(ult::stoi(getStr("glass_blur_radius", "1")), 7)));
@@ -1054,7 +1112,7 @@ namespace impl {
     }
 }
 
-// Max notifications cap (max value of 4 on limited memory, 8 otherwise)
+// Max notifications (Max Slots; NotificationPrompt::MAX_VISIBLE: uncapped)
 int maxNotifications = 8;
 
 
@@ -1568,15 +1626,16 @@ int NotificationPrompt::findHitSlot_NoLock(s32 tx, s32 ty) const {
     constexpr bool onScreen = false;
 #endif
     if (!onScreen) ty -= layerEdgeY;
-    const s32 sx = (ult::useRightAlignment
-        ? (onScreen ? 1280 : static_cast<s32>(tsl::cfg::FramebufferWidth)) - NOTIF_WIDTH
-        : 0) + (onScreen ? 0 : static_cast<s32>(ult::layerEdge));
+    const s32 left  = onScreen ? 0 : static_cast<s32>(ult::layerEdge);
+    const s32 right = left + (onScreen ? 1280 : static_cast<s32>(tsl::cfg::FramebufferWidth));
     for (int i = 0; i < maxNotifications; ++i) {
         const Slot& slot = slots_[i];
         if (!(slot.flags & SLOT_ACTIVE) || slot.data.state == PromptState::Inactive) continue;
         const s32 sy = static_cast<s32>(slot.yCurrent);
         const s32 sh = getEffectiveHeight(slot);
-        if (tx >= sx && tx < sx + NOTIF_WIDTH &&
+        const s32 sw = slotWidth(slot);
+        const s32 sx = ult::useRightAlignment ? right - sw : left;
+        if (tx >= sx && tx < sx + sw &&
             ty >= sy && ty < sy + sh)
             return i;
     }
@@ -1643,12 +1702,13 @@ void NotificationPrompt::update() {
                 const size_t dash = base.rfind('-');
                 if (dash != std::string::npos) base.erase(dash);
                 const std::string iconPath = ult::NOTIFICATIONS_ICONS_PATH + base + ".rgba";
-                slot.iconBuf = std::make_unique<u8[]>(NOTIF_ICON_BYTES);
+                const s32 dim = iconDim(slot);
+                slot.iconBuf = std::make_unique<u8[]>(static_cast<size_t>(dim) * dim * 2);
                 // Any square size: a .rgba file has no header, so its side is the square root of
                 // its size / 4 (50 x 50: 10000 bytes). 8 to kNotifIconMaxSide px; anything else is
-                // not an icon. Fitted to the NOTIF_ICON_DIM box (the layout is the same for every
+                // not an icon. Fitted to the iconDim box (the layout is the same for every
                 // size); the frame draws it as RGBA4444, made as loadRGBA8888toRGBA4444 makes it.
-                constexpr size_t kDim8888 = static_cast<size_t>(NOTIF_ICON_DIM) * NOTIF_ICON_DIM * 4;
+                const size_t dim8888 = static_cast<size_t>(dim) * dim * 4;
                 std::unique_ptr<u8[]> file;
                 u32 side = 0;
                 if (FILE* f = fopen(iconPath.c_str(), "rb")) {
@@ -1666,17 +1726,17 @@ void NotificationPrompt::update() {
                     fclose(f);
                 }
                 std::unique_ptr<u8[]> boxed;   // at the box's size
-                if (side == static_cast<u32>(NOTIF_ICON_DIM)) {
+                if (side == static_cast<u32>(dim)) {
                     boxed = std::move(file);
                 } else if (side) {
-                    boxed.reset(new (std::nothrow) u8[kDim8888]);
+                    boxed.reset(new (std::nothrow) u8[dim8888]);
                     if (boxed)
-                        gfx::resizeBitmap(file.get(), side, side, boxed.get(), NOTIF_ICON_DIM, NOTIF_ICON_DIM);
+                        gfx::resizeBitmap(file.get(), side, side, boxed.get(), dim, dim);
                 }
                 if (boxed) {
                     const u8* s8 = boxed.get();
                     u8* d = slot.iconBuf.get();
-                    for (size_t i = 0; i < kDim8888; i += 2)
+                    for (size_t i = 0; i < dim8888; i += 2)
                         *d++ = static_cast<u8>((s8[i] & 0xF0u) | (s8[i + 1] >> 4));
                     slot.flags        |= SLOT_ICON_LOADED;
                     slot.data.hasIcon  = true;
@@ -1685,7 +1745,7 @@ void NotificationPrompt::update() {
                     // file as it is, drawn at the screen's resolution
                     static u32 s_iconKey = 0;
                     slot.icon8888   = std::move(boxed);
-                    slot.iconHiSide = (file && side > static_cast<u32>(NOTIF_ICON_DIM)) ? static_cast<u16>(side) : 0;
+                    slot.iconHiSide = (file && side > static_cast<u32>(dim)) ? static_cast<u16>(side) : 0;
                     slot.iconHi     = slot.iconHiSide ? std::move(file) : nullptr;
                     slot.iconKey    = ++s_iconKey ? s_iconKey : ++s_iconKey;   // (never 0)
                 #else
@@ -1844,6 +1904,90 @@ static s32 scrollOffset(u64 ns, s32 loopW) {
 // The gap between a scrolling line and its copy: 8 spaces, as a list item's
 static constexpr const char* kScrollGap = "        ";
 
+// Cuts a line into pieces where its color changes and around the logo's name. Called once per text
+// (see linesOk); a line that is all in the theme's color gets none.
+void NotificationPrompt::addPieces(gfx::Renderer* renderer, const Slot& slot, ColorText& colors, u8 index,
+                                   u32 fontSize) {
+    const std::string& line = slot.lines[index];
+    const std::string& name = ult::CAPITAL_ULTRAHAND_PROJECT_NAME;
+    const bool marked = !colors.marks.empty();
+    if (!marked && line.find(name) == std::string::npos) return;
+
+    const size_t first = slot.pieces.size();
+    size_t start = 0;
+    s32    x     = 0;
+    u32    rgba  = colors.rgba;
+    const auto add = [&](size_t end, bool logo) {
+        if (end == start) return;
+        const s32 w = renderer->getNotificationTextDimensions(line.substr(start, end - start), false, fontSize).first;
+        slot.pieces.push_back({rgba, static_cast<u32>(start), static_cast<u32>(end - start), x, w, index, logo});
+        x += w;
+        start = end;
+    };
+    for (size_t i = 0; i < line.size(); ++i) {
+        if (line[i] == ' ') continue;
+        if (marked) {
+            colors.advance(line[i]);
+            if (colors.rgba != rgba) {
+                add(i, false);
+                rgba = colors.rgba;
+            }
+        }
+        // (a color on it, or from inside it, wins over the logo)
+        if (!rgba && line[i] == name[0] && line.compare(i, name.size(), name) == 0 &&
+            (colors.next >= colors.marks.size() || colors.marks[colors.next].start >= colors.at - 1 + name.size())) {
+            add(i, false);
+            add(i + name.size(), true);
+            if (marked) colors.at += name.size() - 1;
+            i += name.size() - 1;
+        }
+    }
+    add(line.size(), false);
+
+    if (slot.pieces.size() == first + 1 && !slot.pieces[first].rgba && !slot.pieces[first].special)
+        slot.pieces.pop_back();
+}
+
+s32 NotificationPrompt::lineWidth(gfx::Renderer* renderer, const Slot& slot, u8 index, u32 fontSize) {
+    s32 w = -1;
+    for (const TextPiece& p : slot.pieces)
+        if (p.line == index) w = p.x + p.w;
+    return w >= 0 ? w : renderer->getNotificationTextDimensions(slot.lines[index], false, fontSize).first;
+}
+
+void NotificationPrompt::drawLine(gfx::Renderer* renderer, const Slot& slot, u8 index, s32 x, s32 y, u32 fontSize,
+                                  Color textColor, float fadeAlpha) {
+    const std::string& line = slot.lines[index];
+    std::string part;
+    const auto fc = [&](const Color& c) { return renderer->a2(applyAlpha(c, fadeAlpha)); };
+    const auto drawPlain = [&](const std::string& text, s32 textX) {
+        const Color separator = fc(separatorColor);
+        renderer->drawNotificationString(text, false, textX, y, fontSize, textColor,
+            0, true, &separator, &s_dividerSpecialChars);
+    };
+    bool whole = true;
+    for (const TextPiece& p : slot.pieces) {
+        if (p.line != index) continue;
+        whole = false;
+        const s32 pieceX = x + p.x;
+        part.assign(line, p.start, p.len);
+        if (p.special) {
+            const s32 handX = elm::drawDynamicUltraText(renderer, pieceX, y, fontSize, fc(logoColor1), true);
+            renderer->drawNotificationString(ult::SPLIT_PROJECT_NAME_2, false, handX, y, fontSize,
+                fc(ult::useUniformLogo ? logoColor1 : logoColor2));
+        } else if (p.rgba) {
+            // (8 bits where the frame has them, else the nearest Color)
+            const Color color = fc(Color(px8::nearest4(p.rgba)));
+            renderer->withFullColor(FullColor((p.rgba & 0xFFFFFFu) | (color.a * 17u) << 24), [&](const Color&) {
+                renderer->drawNotificationString(part, false, pieceX, y, fontSize, color);
+            });
+        } else {
+            drawPlain(part, pieceX);
+        }
+    }
+    if (whole) drawPlain(line, x);
+}
+
 NotificationPrompt::Lines
 NotificationPrompt::getWrappedLines(const std::string& text, float pixelWidth,
                                     size_t fontSize, u8 maxLines,
@@ -1889,8 +2033,15 @@ s32 NotificationPrompt::getEffectiveHeight(const Slot& slot) const {
     return h;
 }
 
+s32 NotificationPrompt::heightOf(const Slot& slot, s32 lineCount) {
+    const s32 height = slotHeight(slot);
+    if (lineCount <= 1) return height;
+    const auto fm = tsl::gfx::FontManager::getFontMetricsForCharacter('A', slotFont(slot, slot.data.fontSize));
+    return height + extraLinesHeight(lineCount - 1, fm.lineHeight);
+}
+
 s32 NotificationPrompt::measureHeight(const Slot& slot) const {
-    if (slot.data.text.empty()) return NOTIF_HEIGHT;
+    if (slot.data.text.empty()) return slotHeight(slot);
 
     const IconGeom g            = computeIconGeom(slot);
     const bool     hasTitleLayout = !slot.data.title.empty();
@@ -1910,12 +2061,9 @@ s32 NotificationPrompt::measureHeight(const Slot& slot) const {
 
     // "scroll": one line per line of the text, however wide (drawSlot scrolls the wide ones)
     if (slot.data.scroll) wrapW = kNoWrapWidth;
-    const Lines lines = getWrappedLines(slot.data.text, wrapW, slot.data.fontSize, wrapMax,
-                                        slot.data.splitType);
-    if (lines.count <= 1) return NOTIF_HEIGHT;
-
-    const auto fm = tsl::gfx::FontManager::getFontMetricsForCharacter('A', slot.data.fontSize);
-    return NOTIF_HEIGHT + extraLinesHeight(static_cast<s32>(lines.count - 1), fm.lineHeight);
+    const Lines lines = getWrappedLines(ColorText(slot.data.text).text, wrapW,
+                                        slotFont(slot, slot.data.fontSize), wrapMax, slot.data.splitType);
+    return heightOf(slot, lines.count);
 }
 
 void NotificationPrompt::placeInSlot_NoLock(int idx, NotifEntry&& e,
@@ -1948,8 +2096,11 @@ void NotificationPrompt::placeInSlot_NoLock(int idx, NotifEntry&& e,
     slot.iconHi.reset();
     slot.iconHiSide = 0;
 #endif
-    const bool placedInBounds = (ty + static_cast<float>(NOTIF_HEIGHT) <= static_cast<float>(tsl::cfg::FramebufferHeight));
+    const bool compact = ult::useSwitch2Notifications && ult::useCompactNotifications;
+    const bool placedInBounds = (ty + static_cast<float>(compact ? COMPACT_HEIGHT : NOTIF_HEIGHT)
+                                 <= static_cast<float>(tsl::cfg::FramebufferHeight));
     slot.flags = SLOT_ACTIVE
+               | (compact                            ? SLOT_COMPACT       : 0)
                | (isShowNow                          ? SLOT_SHOW_NOW      : 0)
                | ((slot.data.silent || (suppressSound && placedInBounds)) ? 0 : SLOT_SOUND_PENDING);
 }
@@ -2047,18 +2198,20 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
     const Color fadeTimeColor   = fc(notificationTimeColor);
     const Color fadedEdgeColor  = fc(edgeSeparatorColor);
     const Color fadedBorderColor = fc(notificationBorderColor);
-    const Color fadedSeparatorColor = fc(separatorColor); 
 
     // ── Layout geometry ──────────────────────────────────────────────────────
+    const s32 width     = slotWidth(slot);
+    const s32 dim       = iconDim(slot);
+    const u8  titleFont = slotFont(slot, TITLE_FONT);
     const s32 x = ult::useRightAlignment
-        ? (tsl::cfg::FramebufferWidth - NOTIF_WIDTH) : 0;
+        ? (tsl::cfg::FramebufferWidth - width) : 0;
 
     const IconGeom g           = computeIconGeom(slot, x);
     const float    innerWf     = static_cast<float>(g.textAreaW - g.baseIconPad - 2);
     const s32  titleTextAreaX  = g.hasIconCol ? g.textAreaX : g.boxX + (g.baseIconPad + 2);
     const s32  titleTextAreaW  = g.hasIconCol ? g.textAreaW : g.boxW - 2 * (g.baseIconPad + 2);
     const float titleInnerWf   = g.hasIconCol ? innerWf : static_cast<float>(titleTextAreaW);
-    const u8   fontSize        = slot.data.fontSize;
+    const u8   fontSize        = slotFont(slot, slot.data.fontSize);
     const Alignment alignment  = slot.data.alignment;
     const bool hasTitleIconLayout = !slot.data.text.empty() && !slot.data.title.empty();
 
@@ -2069,38 +2222,43 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
     // slot (reset with its height when the text or icon column changes).
     const bool linesKept = slot.linesOk;
     Lines& lines = slot.lines;
-    s32   effectiveHeight = NOTIF_HEIGHT;
+    s32   effectiveHeight = slotHeight(slot);
 
     if (hasTitleIconLayout) {
         // Wrap a small margin short of the timestamp's right edge; the
         // alignment box (titleInnerWf) itself is left untouched.
         const float titleWrapWf = titleInnerWf - NOTIF_WRAP_MARGIN;
         if (!linesKept) {
+            ColorText colors(slot.data.text);
             if (slot.data.scroll) {
-                lines = getWrappedLines(slot.data.text, kNoWrapWidth, fontSize, 4, slot.data.splitType);
+                lines = getWrappedLines(colors.text, kNoWrapWidth, fontSize, 4, slot.data.splitType);
             } else {
-                lines = getWrappedLines(slot.data.text, titleWrapWf, fontSize, 5, slot.data.splitType);
+                lines = getWrappedLines(colors.text, titleWrapWf, fontSize, 5, slot.data.splitType);
                 applyEllipsis(lines, 4, titleWrapWf, fontSize, renderer);
             }
+            slot.pieces.clear();
+            for (u8 li = 0; li < lines.count; ++li)
+                addPieces(renderer, slot, colors, li, fontSize);
+            ColorText title(slot.data.title);
+            lines.buf[TITLE_LINE] = title.text;
+            addPieces(renderer, slot, title, TITLE_LINE, titleFont);
         }
-        if (lines.count > 1) {
-            const auto fm = tsl::gfx::FontManager::getFontMetricsForCharacter('A', fontSize);
-            effectiveHeight += extraLinesHeight(static_cast<s32>(lines.count - 1), fm.lineHeight);
-        }
+        effectiveHeight = heightOf(slot, lines.count);
     } else if (!slot.data.text.empty() && g.textAreaW > 0) {
         const float bodyWrapWf = static_cast<float>(g.textAreaW - 4 - NOTIF_WRAP_MARGIN);
         if (!linesKept) {
+            ColorText colors(slot.data.text);
             if (slot.data.scroll) {
-                lines = getWrappedLines(slot.data.text, kNoWrapWidth, fontSize, 9, slot.data.splitType);
+                lines = getWrappedLines(colors.text, kNoWrapWidth, fontSize, 9, slot.data.splitType);
             } else {
-                lines = getWrappedLines(slot.data.text, bodyWrapWf, fontSize, 9, slot.data.splitType);
+                lines = getWrappedLines(colors.text, bodyWrapWf, fontSize, 9, slot.data.splitType);
                 applyEllipsis(lines, 8, bodyWrapWf, fontSize, renderer);
             }
+            slot.pieces.clear();
+            for (u8 li = 0; li < lines.count; ++li)
+                addPieces(renderer, slot, colors, li, fontSize);
         }
-        if (lines.count > 1) {
-            const auto fm = tsl::gfx::FontManager::getFontMetricsForCharacter('A', fontSize);
-            effectiveHeight += extraLinesHeight(static_cast<s32>(lines.count - 1), fm.lineHeight);
-        }
+        effectiveHeight = heightOf(slot, lines.count);
     }
 
     if (!linesKept) slot.linesOk = tsl::gfx::FontManager::isInitialized();
@@ -2109,43 +2267,44 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
 
     // The box the notification is drawn in: the whole slot, or (Switch 2 style) inset at the top
     // and sides, where the top inset is the gap to the notification above
-    const s32 inset = g.boxX - x;
-    const s32 boxY  = baseY + inset;
-    const s32 boxH  = effectiveHeight - inset;
+    const s32 inset  = g.boxX - x;
+    const s32 radius = isCompact(slot) ? COMPACT_RADIUS : S2_RADIUS;
+    const s32 boxY   = baseY + inset;
+    const s32 boxH   = effectiveHeight - inset;
 
     // ── Background ───────────────────────────────────────────────────────────
     renderer->enableScissoring(static_cast<u32>(std::max(0, x)),
                                static_cast<u32>(std::max(0, baseY)),
-                               static_cast<u32>(NOTIF_WIDTH),
+                               static_cast<u32>(width),
                                static_cast<u32>(effectiveHeight));
 
     if (inset) {
         // (too small for the multi-threaded version to use threads)
-        renderer->drawRoundedRectSingleThreaded(g.boxX, boxY, g.boxW, boxH, S2_RADIUS, fadedBgColor);
+        renderer->drawRoundedRectSingleThreaded(g.boxX, boxY, g.boxW, boxH, radius, fadedBgColor);
     } else {
     #if IS_STATUS_MONITOR_DIRECTIVE
-        renderer->drawRect(x, baseY, NOTIF_WIDTH, effectiveHeight, fadedBgColor);
+        renderer->drawRect(x, baseY, width, effectiveHeight, fadedBgColor);
     #else
         if (!promptOnly && ult::expandedMemory)
-            renderer->drawRectMultiThreaded(x, baseY, NOTIF_WIDTH, effectiveHeight, fadedBgColor);
+            renderer->drawRectMultiThreaded(x, baseY, width, effectiveHeight, fadedBgColor);
         else
-            renderer->drawRect(x, baseY, NOTIF_WIDTH, effectiveHeight, fadedBgColor);
+            renderer->drawRect(x, baseY, width, effectiveHeight, fadedBgColor);
     #endif
     }
 
     // ── Icon ─────────────────────────────────────────────────────────────────
     if (g.hasIconCol && slot.data.hasIcon && (slot.flags & SLOT_ICON_LOADED) && slot.iconBuf) {
         const s32 dstX        = g.boxX + g.baseIconPad;
-        const s32 iconVertPad = (boxH - NOTIF_ICON_DIM) / 2 + inset;
-        s32 drawH = NOTIF_ICON_DIM;
-        if (dstX + NOTIF_ICON_DIM > static_cast<s32>(tsl::cfg::FramebufferWidth))
+        const s32 iconVertPad = (boxH - dim) / 2 + inset;
+        s32 drawH = dim;
+        if (dstX + dim > static_cast<s32>(tsl::cfg::FramebufferWidth))
             drawH = 0;
         if (iconVertPad + baseY + drawH > static_cast<s32>(tsl::cfg::FramebufferHeight))
             drawH = static_cast<s32>(tsl::cfg::FramebufferHeight) - iconVertPad - baseY;
         if (drawH > 0) {
             renderer->drawBitmapRGBA4444(
                 static_cast<u32>(dstX), static_cast<u32>(iconVertPad + baseY),
-                static_cast<u32>(NOTIF_ICON_DIM), static_cast<u32>(drawH),
+                static_cast<u32>(dim), static_cast<u32>(drawH),
                 slot.iconBuf.get(), fadeAlpha);
         #ifdef ULTRAHAND_OUNCE_BACKEND
             // Fully shown: its 8 bits on screen (see uhBackendFrameImage). While it fades, the
@@ -2154,13 +2313,13 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
             // the 1x icon, which the 1.5x frame no longer holds; the scaled icon stays.)
             if (slot.icon8888 && fadeAlpha >= 1.0f && !tsl::gfx::Renderer::isHiDPI())
                 uhBackendFrameImage(static_cast<int16_t>(dstX), static_cast<int16_t>(iconVertPad + baseY),
-                                    static_cast<uint16_t>(NOTIF_ICON_DIM), static_cast<uint16_t>(NOTIF_ICON_DIM),
+                                    static_cast<uint16_t>(dim), static_cast<uint16_t>(dim),
                                     slot.icon8888.get(), slot.iconHi.get(), slot.iconHiSide, slot.iconKey);
         #else
             // Switch 1, full-colour layer: its 8 bits over the UI as the frame ends (fully shown
             // only; while it fades, the UI's RGBA4444 alone)
             if (slot.icon8888 && fadeAlpha >= 1.0f)
-                renderer->addNotifIcon(dstX, iconVertPad + baseY, static_cast<u32>(NOTIF_ICON_DIM),
+                renderer->addNotifIcon(dstX, iconVertPad + baseY, static_cast<u32>(dim),
                                        static_cast<u32>(drawH), slot.icon8888.get());
         #endif
         }
@@ -2169,7 +2328,7 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
     // ── Text ─────────────────────────────────────────────────────────────────
     if (!slot.data.text.empty() && g.textAreaW > 0) {
         if (hasTitleIconLayout) {
-            const auto titleFm   = tsl::gfx::FontManager::getFontMetricsForCharacter('A', TITLE_FONT);
+            const auto titleFm   = tsl::gfx::FontManager::getFontMetricsForCharacter('A', titleFont);
             const auto messageFm = tsl::gfx::FontManager::getFontMetricsForCharacter('A', fontSize);
             const s32  innerW    = static_cast<s32>(titleInnerWf);
             const s32  lineCount = static_cast<s32>(lines.count);
@@ -2185,26 +2344,16 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
             const s32 titleY   = originY + titleFm.ascent - 3 + 1;
             const s32 messageY = originY + titleFm.lineHeight + LINE_GAP + messageFm.ascent + 1+2;
 
-            #if IS_LAUNCHER_DIRECTIVE
-            if (slot.data.title.find(ult::CAPITAL_ULTRAHAND_PROJECT_NAME) != std::string::npos)
-                drawUltrahandLine(renderer, slot.data.title, titleTextAreaX, titleY, TITLE_FONT, fadeAlpha, notificationTitleColor);
-            else {
-            #endif
-                renderer->drawNotificationString(slot.data.title, false,
-                    titleTextAreaX, titleY, TITLE_FONT, fadedTitleColor,
-                    0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
-            #if IS_LAUNCHER_DIRECTIVE
-            }
-            #endif
+            drawLine(renderer, slot, TITLE_LINE, titleTextAreaX, titleY, titleFont, fadedTitleColor, fadeAlpha);
 
             if (slot.data.showTime && slot.data.timestamp[0] != '\0') {
                 const s32 tsW = renderer->getNotificationTextDimensions(
-                                    slot.data.timestamp, false, TITLE_FONT).first;
+                                    slot.data.timestamp, false, titleFont).first;
                 const s32 tsRightEdge = g.boxX + g.boxW - g.baseIconPad - 2;
                 const s32 tsX = tsRightEdge - tsW;
                 if (tsX > titleTextAreaX)
                     renderer->drawNotificationString(slot.data.timestamp, false,
-                        tsX, titleY, TITLE_FONT, fadeTimeColor);
+                        tsX, titleY, titleFont, fadeTimeColor);
             }
 
             // "scroll": cropped at the timestamp's right edge (where it is right-aligned)
@@ -2212,7 +2361,7 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
             for (s32 li = 0; li < lineCount; ++li) {
                 // "scroll": a line wider than the text area, drawn in it, moving
                 if (slot.data.scroll) {
-                    const s32 lw = renderer->getNotificationTextDimensions(lines[li], false, fontSize).first;
+                    const s32 lw = lineWidth(renderer, slot, li, fontSize);
                     if (lw > scrollW) {
                         const s32 lineY = messageY + li * lineStep;
                         renderer->enableScissoring(static_cast<u32>(std::max(0, titleTextAreaX)),
@@ -2221,11 +2370,9 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
                                                    static_cast<u32>(messageFm.lineHeight + 6));
                         const s32 loopW = lw + renderer->getNotificationTextDimensions(kScrollGap, false, fontSize).first;
                         const s32 x = titleTextAreaX - scrollOffset(ult::nowNs() - slot.data.arrivalNs, loopW);
-                        renderer->drawNotificationString(lines[li], false, x, lineY,
-                            fontSize, fadedTextColor, 0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
+                        drawLine(renderer, slot, li, x, lineY, fontSize, fadedTextColor, fadeAlpha);
                         if (x + loopW < titleTextAreaX + scrollW)   // its copy, coming in
-                            renderer->drawNotificationString(lines[li], false, x + loopW, lineY,
-                                fontSize, fadedTextColor, 0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
+                            drawLine(renderer, slot, li, x + loopW, lineY, fontSize, fadedTextColor, fadeAlpha);
                         renderer->disableScissoring();
                         continue;
                     }
@@ -2234,14 +2381,12 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
                 if (alignment == Alignment::Left) {
                     msgX = titleTextAreaX;
                 } else {
-                    const s32 lw = renderer->getNotificationTextDimensions(lines[li], false, fontSize).first;
+                    const s32 lw = lineWidth(renderer, slot, li, fontSize);
                     msgX = (alignment == Alignment::Right)
                         ? titleTextAreaX + innerW - lw
                         : titleTextAreaX + (innerW - lw) / 2;
                 }
-                renderer->drawNotificationString(lines[li], false, msgX,
-                    messageY + li * lineStep, fontSize, fadedTextColor,
-                    0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
+                drawLine(renderer, slot, li, msgX, messageY + li * lineStep, fontSize, fadedTextColor, fadeAlpha);
             }
 
         } else {
@@ -2263,47 +2408,27 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
             };
 
             for (s32 li = 0; li < lineCount; ++li) {
-                const std::string& line  = lines[li];
-                const s32          lineY = startY + li * lineStep;
+                const s32 lineY = startY + li * lineStep;
 
-                #if IS_LAUNCHER_DIRECTIVE
-                const size_t up = line.find(ult::CAPITAL_ULTRAHAND_PROJECT_NAME);
-                if (up != std::string::npos) {
-                    const std::string  before = line.substr(0, up);
-                    const std::string  after  = line.substr(up + ult::CAPITAL_ULTRAHAND_PROJECT_NAME.length());
-                    const std::string& hand   = ult::SPLIT_PROJECT_NAME_2;
-                    const s32 bw = before.empty() ? 0 : renderer->getNotificationTextDimensions(before, false, fontSize).first;
-                    const s32 aw = after.empty()  ? 0 : renderer->getNotificationTextDimensions(after,  false, fontSize).first;
-                    const s32 hw = renderer->getNotificationTextDimensions(hand,   false, fontSize).first;
-                    const s32 uw = tsl::elm::calculateUltraTextWidth(renderer, fontSize, true);
-                    drawUltrahandLine(renderer, line, alignedX(bw + uw + hw + aw), lineY, fontSize, fadeAlpha);
-                } else
-                #endif
-                {
-                    const s32 lw = (needsLineWidth || slot.data.scroll)
-                        ? renderer->getNotificationTextDimensions(line, false, fontSize).first
-                        : 0;
-                    const s32 scrollW = g.textAreaW - 4 - NOTIF_WRAP_MARGIN - padAdjust;
-                    if (slot.data.scroll && lw > scrollW) {
-                        // "scroll": drawn in the text area, moving
-                        const s32 left = g.textAreaX + 2;
-                        renderer->enableScissoring(static_cast<u32>(std::max(0, left)),
-                                                   static_cast<u32>(std::max(0, lineY - fm.ascent - 2)),
-                                                   static_cast<u32>(scrollW),
-                                                   static_cast<u32>(fm.lineHeight + 6));
-                        const s32 loopW = lw + renderer->getNotificationTextDimensions(kScrollGap, false, fontSize).first;
-                        const s32 x = left - scrollOffset(ult::nowNs() - slot.data.arrivalNs, loopW);
-                        renderer->drawNotificationString(line, false, x, lineY, fontSize, fadedTextColor,
-                            0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
-                        if (x + loopW < left + scrollW)   // its copy, coming in
-                            renderer->drawNotificationString(line, false, x + loopW, lineY, fontSize, fadedTextColor,
-                                0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
-                        renderer->disableScissoring();
-                    } else {
-                        renderer->drawNotificationString(line, false,
-                            alignedX(lw), lineY, fontSize, fadedTextColor,
-                            0, true, &fadedSeparatorColor, &s_dividerSpecialChars);
-                    }
+                const s32 lw = (needsLineWidth || slot.data.scroll)
+                    ? lineWidth(renderer, slot, li, fontSize)
+                    : 0;
+                const s32 scrollW = g.textAreaW - 4 - NOTIF_WRAP_MARGIN - padAdjust;
+                if (slot.data.scroll && lw > scrollW) {
+                    // "scroll": drawn in the text area, moving
+                    const s32 left = g.textAreaX + 2;
+                    renderer->enableScissoring(static_cast<u32>(std::max(0, left)),
+                                               static_cast<u32>(std::max(0, lineY - fm.ascent - 2)),
+                                               static_cast<u32>(scrollW),
+                                               static_cast<u32>(fm.lineHeight + 6));
+                    const s32 loopW = lw + renderer->getNotificationTextDimensions(kScrollGap, false, fontSize).first;
+                    const s32 x = left - scrollOffset(ult::nowNs() - slot.data.arrivalNs, loopW);
+                    drawLine(renderer, slot, li, x, lineY, fontSize, fadedTextColor, fadeAlpha);
+                    if (x + loopW < left + scrollW)   // its copy, coming in
+                        drawLine(renderer, slot, li, x + loopW, lineY, fontSize, fadedTextColor, fadeAlpha);
+                    renderer->disableScissoring();
+                } else {
+                    drawLine(renderer, slot, li, alignedX(lw), lineY, fontSize, fadedTextColor, fadeAlpha);
                 }
             }
         }
@@ -2320,49 +2445,18 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
             // In frame pixels: 1.5x the layout's with HiDPI
             const float k = tsl::gfx::Renderer::isHiDPI() ? 1.5f : 1.0f;
             uhBackendFrameOutline(float(g.boxX) * k, float(boxY) * k, float(g.boxW) * k, float(boxH) * k,
-                                  float(S2_RADIUS) * k, float(S2_BORDER) * k, rgba);
+                                  float(radius) * k, float(S2_BORDER) * k, rgba);
         }
 #else
-        drawRoundedOutline(renderer, g.boxX, boxY, g.boxW, boxH, S2_RADIUS, S2_BORDER, fadedBorderColor);
+        drawRoundedOutline(renderer, g.boxX, boxY, g.boxW, boxH, radius, S2_BORDER, fadedBorderColor);
 #endif
     } else {
-        const s32 edgeX = ult::useRightAlignment ? x : x + NOTIF_WIDTH - 1;
+        const s32 edgeX = ult::useRightAlignment ? x : x + width - 1;
         renderer->drawRect(edgeX, baseY, 1, effectiveHeight, fadedEdgeColor);
-        renderer->drawRect(x, baseY + effectiveHeight - 1, NOTIF_WIDTH, 1, fadedEdgeColor);
+        renderer->drawRect(x, baseY + effectiveHeight - 1, width, 1, fadedEdgeColor);
     }
     renderer->disableScissoring();
 }
-
-#if IS_LAUNCHER_DIRECTIVE
-void NotificationPrompt::drawUltrahandLine(gfx::Renderer* renderer, const std::string& line,
-                                            s32 x, s32 y, u32 fontSize, float fadeAlpha,
-                                            Color textColor) {
-    auto fc = [&](Color c) { return applyAlpha(c, fadeAlpha); };
-    const size_t up = line.find(ult::CAPITAL_ULTRAHAND_PROJECT_NAME);
-    if (up == std::string::npos) {
-        const Color fadedSep = applyAlpha(separatorColor, fadeAlpha);
-        renderer->drawNotificationString(line, false, x, y, fontSize, fc(textColor),
-            0, true, &fadedSep, &s_dividerSpecialChars);
-        return;
-    }
-    const std::string  before = line.substr(0, up);
-    const std::string& hand   = ult::SPLIT_PROJECT_NAME_2;
-    const std::string  after  = line.substr(up + ult::CAPITAL_ULTRAHAND_PROJECT_NAME.length());
-    s32 bw = 0, hw = 0;
-    if (!before.empty()) bw = renderer->getNotificationTextDimensions(before, false, fontSize).first;
-    hw = renderer->getNotificationTextDimensions(hand, false, fontSize).first;
-    s32 curX = x;
-    if (!before.empty()) {
-        renderer->drawNotificationString(before, false, curX, y, fontSize, fc(textColor));
-        curX += bw;
-    }
-    curX = tsl::elm::drawDynamicUltraText(renderer, curX, y, fontSize, fc(logoColor1), true);
-    renderer->drawNotificationString(hand, false, curX, y, fontSize, fc(ult::useUniformLogo ? logoColor1 : logoColor2));
-    curX += hw;
-    if (!after.empty())
-        renderer->drawNotificationString(after, false, curX, y, fontSize, fc(textColor));
-}
-#endif
 
 namespace elm {
 

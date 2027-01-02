@@ -49,18 +49,14 @@ namespace ult {
         void setBlockLinear(bool on) { m_block_linear = on; }
         bool blockLinear() const     { return m_block_linear; }
 
-        // Where the overlay goes (before initialize). Normally screen1, which the system's video
-        // capture reads together with screen0 (the game, HOME). On: screen2, above both, which it
-        // never reads, so a picture of the screen is of what is behind the overlay (the frosted
-        // glass). A name that can't be opened there falls back to screen1, still shown.
+        // Where the overlay goes (before initialize): on screen2, above the system's own layer
+        // (screen1: quick settings, the lock screen) and out of its pictures of the screen, so those
+        // are of what is behind the overlay (the frosted glass). Off, or if it can't be opened there:
+        // screen1, in place of the system's.
         void setOutsideCaptures(bool on) { m_want_outside = on; }
-        bool wantsOutside() const        { return m_want_outside; }
         bool outsideCaptures() const     { return m_ready && m_outside; }   // (it really is there)
-
-        // Over to screen2 while shown on screen1, with the picture on screen as it is: nothing
-        // blinks, and the pictures of the screen are without the overlay when it returns (~60 ms).
-        // False: not possible; the surface is to be made again (shutdown, initialize).
-        bool moveOutside();
+        // The system's own layer shows under the overlay (quick settings, the power menu, the lock screen)
+        bool systemUnder() const         { return outsideCaptures() && m_comp_pid; }
 
         // The surface's size (before initialize).
         void setResolution(uint32_t w, uint32_t h) { m_w = w; m_h = h; }
@@ -76,6 +72,11 @@ namespace ult {
         void   shutdown();
 
         bool isReady() const { return m_ready; }
+
+        // Whether the overlay is in screenshots and video recordings of the system (see openShot).
+        void setInScreenshots(bool on);
+        // What is behind the overlay is in them while it is shown (otherwise they fail until it is hidden)
+        bool screenshotsWork() const { return m_shot_behind; }
 
         // A shutdown the display did not go along with: it still holds the old surface, and its
         // memory with it, until the console restarts. This process should end, and the next
@@ -98,6 +99,13 @@ namespace ult {
         // next refresh, not in the call). Before they are freed for good.
         void waitRouteOff() const;
         void refreshScreen0(bool prefer_home = false);
+
+        // Whether the Home Menu itself is in front at HOME, not another applet: asked at each showing
+        // and while shown (see refreshScreen0)
+        using HomeInFrontFn = bool (*)();
+        void setHomeInFront(HomeInFrontFn fn) { m_home_in_front = fn; }
+        // The system's compositor is drawing (the lock screen, the unlock): see refreshScreen0
+        void setComposed(bool on) { m_composed = on; }
         bool hasActiveApp() const   { return m_last_app_pid != 0; }
         u64  screen0Pid() const     { return m_last_s0_id; }   // what screen0 was last routed to (0: nothing yet)
         u64  activeAppPid() const   { return m_last_app_pid; }
@@ -164,6 +172,9 @@ namespace ult {
         u64  m_endpoint_name = 0;
         u64  m_layer_token   = 0;
         u64  m_last_s0_id    = 0;
+        u64  m_last_in_id    = 0;       // what ind0 was last routed to
+        u64  m_comp_pid      = 0;       // the system's compositor
+        bool m_system_under  = false;   // it has screen1, under the overlay on screen2
         u64  m_s0_fail_id    = 0;
         u64  m_last_app_pid  = 0;
         u64  m_app_seen_ms   = 0;   // when the application's pid was last read
@@ -175,7 +186,7 @@ namespace ult {
         void* m_log_user = nullptr;
         bool  m_ready    = false;
         bool  m_block_linear = false;   // see setBlockLinear()
-        bool  m_want_outside = false;   // see setOutsideCaptures()
+        bool  m_want_outside = true;    // see setOutsideCaptures()
         bool  m_outside      = false;   // the display opened is one of screen2's
         bool  m_left_behind  = false;   // see leftBehind()
         bool  m_presented    = false;   // a frame was presented since initialize
@@ -199,6 +210,25 @@ namespace ult {
         void registerCover();            // (its image)
         void presentCover();
         bool coverSlotFree();
+
+        // While our route is on, every layer of the display is ours, and one that isn't routed is
+        // empty: also those the system puts screenshots and recordings together from. Their lowest
+        // is capture0 (what is behind the overlay), the one above it capture2, as screen0 and
+        // screen1. The overlay is presented a second time, on a layer of its own, for capture2.
+        void openShot();
+        void closeShot();
+        void emptyShot();                // (nothing of ours in it, before the route goes off)
+        void routeShot();
+        HomeInFrontFn m_home_in_front = nullptr;
+        bool m_menu_front  = false;     // its last answer
+        bool m_composed    = false;
+        bool m_ask_front   = false;
+        bool m_hiding      = false;
+        bool m_shot_open   = false;
+        bool m_shot_shown  = false;
+        bool m_shot_used   = false;      // since initialize: see stillHeld()
+        bool m_shot_behind = false;      // capture0 is routed
+        bool m_in_shots    = true;       // see setInScreenshots()
         static constexpr u32 kCoverW = 64, kCoverH = 16, kCoverBytes = 0x1000;   // (after the buffers)
         u64  m_cover_name  = 0;          // its display ("overlay"), 0: none
         u64  m_cover_token = 0;          // its layer

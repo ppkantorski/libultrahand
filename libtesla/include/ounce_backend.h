@@ -121,14 +121,15 @@ void uhBackendFrameWallpaper(const uint8_t* rgb, uint16_t w, uint16_t h, uint8_t
 #define UH_CELL_ROWS 135u
 void uhBackendCoveredCells(uint8_t* covered, uint32_t* sinceMs);
 
-// The overlay is to be kept out of the system's pictures of the screen (frosted glass on): it
-// goes on the screen layer they don't read, at once. Off: where
-// they do, from its next showing on.
-void uhBackendKeepOutOfCaptures(bool on);
-// Whether it is there now
+// Whether the overlay is in the system's screenshots and video recordings (on at start), as Switch 1's
+// Screenshot and Recording layer stacks.
+void uhBackendInScreenshots(bool on);
+
+// Whether the overlay is on the screen layer the system's pictures of the screen leave out, as it is
+// unless the display refused it there
 bool uhBackendOutsideCaptures(void);
-// It is to be, and has not been moved yet: a picture taken now has the overlay in it
-bool uhBackendMovingOutside(void);
+// Whether that is known yet (a moment after the start)
+bool uhBackendOutsideKnown(void);
 // The display's refresh rate in Hz (60 or 120), read twice a second while the overlay is shown.
 // 0: not known.
 uint32_t uhBackendDisplayHz(void);
@@ -197,10 +198,6 @@ void uhBackendReclaimFrame(void);
 // True once the host thread has opened HID (npads), which haptics need.
 bool uhBackendHidReady(void);
 
-// True while the lock screen is up and Feature Settings' On Lock Screen is off: nothing is
-// shown and no notification is taken up until it is passed.
-bool uhBackendLockScreenUp(void);
-
 // Input Settings' Hold C to Open, at once: on (the config's time, else 500 ms) or off. Returns
 // the value to save as config.ini ounce_chat_hold_ms, which every overlay reads as it starts.
 uint32_t uhBackendSetChatHold(bool on);
@@ -210,6 +207,9 @@ void uhBackendLog(const char* msg);
 #define uhBackendLog(msg) ((void)0)
 #endif
 void uhBackendSetNextOverlay(const char* path, const char* args);
+
+// The open combo or swipe came as the overlay was closing for good: the next one acts on it.
+void uhBackendCarryPress(void);
 
 // The overlay's entry (tesla.hpp, TESLA_INIT_IMPL): its services, its main(), their exit.
 int  ultrahandOunceMain(int argc, char* argv[]);

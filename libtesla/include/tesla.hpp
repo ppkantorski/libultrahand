@@ -1406,6 +1406,38 @@ namespace tsl {
     
     bool isValidHexColor(std::string_view hexColor);
 
+    // A color by name: "green", "red", "blue", ... (package titles) or a theme color: "text", "info",
+    // "header", "warning", "section", "on_value", ... False if there is none with that name.
+    bool getNamedColor(std::string_view name, Color& color);
+
+    // A part of a line that has a color of its own in it (notifications, Ultrahand's tables)
+    struct TextPiece {
+        u32  rgba;         // 8 bits a channel; 0: the text's own color
+        u32  start, len;   // in the line
+        s32  x, w;         // from the line's start (notifications)
+        u32  line;
+        bool special;      // notifications: "Ultrahand", drawn as the logo; tables: in parentheses
+    };
+
+    // Colors in a text: "{#RRGGBB}" or "{#name}" (getNamedColor), up to the next one, "{/}" or the
+    // end. Anything else in braces is text. text: without the tags (one that has none as it is, not
+    // copied); marks: where they were. Lines wrapped from it are then followed with advance().
+    struct ColorText {
+        std::string            plain;
+        std::vector<TextPiece> marks;   // (start and rgba)
+        bool                   tagged;
+        const std::string&     text;
+        size_t at = 0, next = 0;
+        u32    rgba = 0;                // the color at the last character advanced to
+
+        explicit ColorText(const std::string& src);
+        ColorText(const ColorText&) = delete;
+        ColorText& operator=(const ColorText&) = delete;
+        // The lines' next character (not a space) is c. Wrapping drops spaces and line breaks, and
+        // adds "-", "..." and indents, which keep the color before them.
+        void advance(char c);
+    };
+
     // Defined in tesla.cpp — reads theme INI and populates all color vars above
     void initializeThemeVars();
 
@@ -10148,6 +10180,9 @@ namespace tsl {
                 tsl::hlp::viAddToLayerStack(&this->m_layer, ViLayerStack_Screenshot);
                 tsl::hlp::viAddToLayerStack(&this->m_layer, ViLayerStack_Recording);
                 // (not ViLayerStack_LastFrame: see init)
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                uhBackendInScreenshots(true);
+            #endif
                 screenshotsAreDisabled.store(false, std::memory_order_release);
                 if (forceDisable)
                     screenshotsAreForceDisabled.store(false, std::memory_order_release);
@@ -10159,6 +10194,9 @@ namespace tsl {
             inline void removeScreenshotStacks(bool forceDisable = true) {
                 tsl::hlp::viRemoveFromLayerStack(&this->m_layer, ViLayerStack_Screenshot);
                 tsl::hlp::viRemoveFromLayerStack(&this->m_layer, ViLayerStack_Recording);
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                uhBackendInScreenshots(false);
+            #endif
                 screenshotsAreDisabled.store(true, std::memory_order_release);
                 if (forceDisable)
                     screenshotsAreForceDisabled.store(true, std::memory_order_release);
@@ -10284,7 +10322,7 @@ namespace tsl {
         #endif
             // Notification icons at 8 bits this frame (see addNotifIcon)
             struct NotifIcon { const u8* px; s32 x, y; u32 w, h; };
-            static constexpr u32 kNotifIconMax = 8;
+            static constexpr u32 kNotifIconMax = 9;   // (NotificationPrompt::MAX_VISIBLE)
             NotifIcon m_niImg[kNotifIconMax];
             u32       m_niN = 0;
             bool   m_cgOn = false;        // glass drawn this frame
@@ -13006,25 +13044,12 @@ namespace tsl {
 
                 if (m_colorSelection.empty()) return defaultPackageColor;
                 
-                const char c = m_colorSelection[0];
-                const size_t len = m_colorSelection.length();
-                
-                switch (c) {
-                    case 'g': return (len == 5) ? tsl::Color{0x0,0xF,0x0,0xF} : defaultPackageColor;
-                    case 'r': return (len == 3) ? tsl::Color{0xF,0x2,0x4,0xF} : defaultPackageColor;
-                    case 'b': return (len == 4) ? tsl::Color{0x7,0x7,0xF,0xF} : defaultPackageColor;
-                    case 'y': return (len == 6) ? tsl::Color{0xF,0xF,0x0,0xF} : defaultPackageColor;
-                    case 'o': return (len == 6) ? tsl::Color{0xF,0xA,0x0,0xF} : defaultPackageColor;
-                    case 'p': 
-                        if (len == 4) return tsl::Color{0xF,0x6,0xB,0xF};
-                        if (len == 6) return tsl::Color{0x8,0x0,0x8,0xF};
-                        return defaultPackageColor;
-                    case 'w': return (len == 5) ? tsl::Color{0xF,0xF,0xF,0xF} : defaultPackageColor;
-                    case '#': 
-                        return (len == 7 && isValidHexColor(m_colorSelection.substr(1))) 
-                            ? RGB888(m_colorSelection.substr(1)) : defaultPackageColor;
-                    default: return defaultPackageColor;
-                }
+                if (m_colorSelection[0] == '#')
+                    return isValidHexColor(std::string_view(m_colorSelection).substr(1))
+                        ? RGB888(m_colorSelection) : defaultPackageColor;
+
+                tsl::Color color;
+                return getNamedColor(m_colorSelection, color) ? color : defaultPackageColor;
             }
         #endif
             
@@ -19940,8 +19965,7 @@ namespace tsl {
 
         static constexpr size_t TITLE_FONT       = 18;
         static constexpr s32    NOTIF_ICON_DIM   = 50;
-        static constexpr size_t NOTIF_ICON_BYTES = NOTIF_ICON_DIM * NOTIF_ICON_DIM * 2;
-        static constexpr int    MAX_VISIBLE      = 8;
+        static constexpr int    MAX_VISIBLE      = 9;   // (as many as fit: 8, or 9 compact)
         static constexpr s32    NOTIF_WIDTH      = 448;
         static constexpr s32    NOTIF_HEIGHT     = 88;
         // Safety buffer subtracted from the wrap width so wrapped text breaks
@@ -19955,6 +19979,12 @@ namespace tsl {
         static constexpr s32    S2_INSET  = 8;
         static constexpr s32    S2_RADIUS = 12;
         static constexpr s32    S2_BORDER = 1;   // its outline's width
+        // Compact: Switch 2 style at 7/8, about the size of the system's own. The box is 378 x 70
+        // (432 x 80), the inset stays.
+        static constexpr s32    COMPACT_WIDTH    = 394;
+        static constexpr s32    COMPACT_HEIGHT   = 78;
+        static constexpr s32    COMPACT_ICON_DIM = 44;
+        static constexpr s32    COMPACT_RADIUS   = 10;
 
         // ── Public API ───────────────────────────────────────────────────────────
         void show(const std::string& msg, size_t fontSize = 26, u32 priority = 20,
@@ -20131,6 +20161,10 @@ namespace tsl {
         static constexpr u8 SLOT_SLIDING       = 1 << 2;
         static constexpr u8 SLOT_ICON_LOADED   = 1 << 3;
         static constexpr u8 SLOT_SOUND_PENDING = 1 << 4;
+        static constexpr u8 SLOT_COMPACT       = 1 << 5;   // (kept while it is shown)
+
+        // The title's place in a slot's lines (the text has 9 at most)
+        static constexpr u8 TITLE_LINE = Lines::MAX_LINES - 1;
 
         struct Slot {
             NotifEntry            data;
@@ -20142,6 +20176,7 @@ namespace tsl {
             mutable s16           height       = 0;     // getEffectiveHeight(), 0 until measured
             mutable Lines         lines;                // drawSlot's wrapped text, while linesOk
             mutable bool          linesOk      = false;
+            mutable std::vector<TextPiece> pieces;          // with them: the lines that aren't all one color
             std::unique_ptr<u8[]> iconBuf;
             // The icon at 8 bits as well, at the box's size: Switch 1 while the layer is full
             // colour (Renderer::addNotifIcon), Switch 2 always (uhBackendFrameImage)
@@ -20216,15 +20251,23 @@ namespace tsl {
             s32  textAreaW;
         };
 
+        static bool isCompact(const Slot& slot)  { return slot.flags & SLOT_COMPACT; }
+        static s32  slotWidth(const Slot& slot)  { return isCompact(slot) ? COMPACT_WIDTH : NOTIF_WIDTH; }
+        static s32  slotHeight(const Slot& slot) { return isCompact(slot) ? COMPACT_HEIGHT : NOTIF_HEIGHT; }
+        static s32  iconDim(const Slot& slot)    { return isCompact(slot) ? COMPACT_ICON_DIM : NOTIF_ICON_DIM; }
+        static u8   slotFont(const Slot& slot, u32 size) {
+            return static_cast<u8>(isCompact(slot) ? std::max(8u, (size * 7u + 4u) / 8u) : size);
+        }
+
         static IconGeom computeIconGeom(const Slot& slot, s32 x = 0) {
-            const s32 inset = ult::useSwitch2Notifications ? S2_INSET : 0;
+            const s32 inset = (ult::useSwitch2Notifications || isCompact(slot)) ? S2_INSET : 0;
             IconGeom g;
-            g.baseIconPad = (NOTIF_HEIGHT - NOTIF_ICON_DIM) / 2;
-            g.iconColW    = g.baseIconPad + NOTIF_ICON_DIM + g.baseIconPad;
+            g.baseIconPad = (slotHeight(slot) - iconDim(slot)) / 2;
+            g.iconColW    = slotHeight(slot);
             g.hasIconCol  = (slot.data.hasIcon && (slot.flags & SLOT_ICON_LOADED))
                           || slot.data.iconPending;
             g.boxX        = x + inset;
-            g.boxW        = NOTIF_WIDTH - 2 * inset;
+            g.boxW        = slotWidth(slot) - 2 * inset;
             g.textAreaW   = g.hasIconCol ? g.boxW - g.iconColW : g.boxW;
             g.textAreaX   = g.hasIconCol ? g.boxX + g.iconColW : g.boxX;
             return g;
@@ -20253,6 +20296,7 @@ namespace tsl {
         [[gnu::noinline]]
         s32 getEffectiveHeight(const Slot& slot) const;
         s32 measureHeight(const Slot& slot) const;
+        static s32 heightOf(const Slot& slot, s32 lineCount);
 
         [[gnu::noinline]]
         void placeInSlot_NoLock(int idx, NotifEntry&& e, bool isShowNow,
@@ -20269,12 +20313,10 @@ namespace tsl {
         void drawSlot(gfx::Renderer* renderer, const Slot& slot,
                       s32 baseY, float fadeAlpha, bool promptOnly);
 
-        #if IS_LAUNCHER_DIRECTIVE
-        [[gnu::noinline]]
-        void drawUltrahandLine(gfx::Renderer* renderer, const std::string& line,
-                               s32 x, s32 y, u32 fontSize, float fadeAlpha,
-                               Color textColor = notificationTextColor);
-        #endif
+        static void addPieces(gfx::Renderer* renderer, const Slot& slot, ColorText& colors, u8 index, u32 fontSize);
+        static s32 lineWidth(gfx::Renderer* renderer, const Slot& slot, u8 index, u32 fontSize);
+        static void drawLine(gfx::Renderer* renderer, const Slot& slot, u8 index, s32 x, s32 y, u32 fontSize,
+                             Color textColor, float fadeAlpha);
     };
 
     inline NotificationPrompt* notification = nullptr;
@@ -20552,9 +20594,6 @@ namespace tsl {
             
             this->onShow();
 
-        #ifdef ULTRAHAND_OUNCE_BACKEND
-            uhBackendKeepOutOfCaptures(ult::useFrostedGlass && !ult::limitedMemory);   // (from the next hide on, if it changed since)
-        #endif
             ult::glass::newSession(); // drop stale glass frames; fade in from tint
             // Glass will be drawn this showing (same test as the open-hold): start the
             // worker capturing right now instead of on the next render frame.
@@ -20564,6 +20603,9 @@ namespace tsl {
                 FullMode && !deactivateOriginalFooter &&   // a menu, not a monitoring mode
             #endif
                 !ult::glass::s_failed.load(std::memory_order_acquire)) {
+            #ifdef ULTRAHAND_OUNCE_BACKEND
+                ult::glass::s_stripX.store(ult::layerEdge, std::memory_order_release);   // (its first strip is for this place)
+            #endif
                 ult::glass::ensureRunning();
                 ult::glass::wakeForShow(ult::nowNs());
             }
@@ -20960,16 +21002,15 @@ namespace tsl {
                     !ult::glass::unavailable()) {
                     ult::glass::ensureRunning();
                     ult::glass::markUsed(nowNs);
-                #ifdef ULTRAHAND_OUNCE_BACKEND
-                    uhBackendKeepOutOfCaptures(true);   // (first: its pictures wait for the overlay to be out of them)
-                #endif
                     ult::glass::setWantCapture(true);
+                #ifndef ULTRAHAND_OUNCE_BACKEND
                     if (ult::glass::s_needExclude.load(std::memory_order_acquire)) {
                         if (screenshotStacksAdded.exchange(false, std::memory_order_acq_rel))
                             renderer.removeScreenshotStacks(false);
                         const int st = ult::glass::s_exclState.load(std::memory_order_acquire);
                         if (st < 2) ult::glass::s_exclState.store(st + 1, std::memory_order_release);
                     }
+                #endif
                     renderer.waitForVSync();
                     return;
                 }
@@ -21095,9 +21136,6 @@ namespace tsl {
                                      ult::glass::s_running.load(std::memory_order_acquire) &&
                                      (ult::glass::inUse(loopNowNs) || (loopStalled && s_prevGlassOn));
                 s_prevGlassOn = glassOn;
-            #ifdef ULTRAHAND_OUNCE_BACKEND
-                uhBackendKeepOutOfCaptures((ult::useFrostedGlass || gfx::Renderer::s_glassPrewarm) && !ult::limitedMemory);   // (on: moves at once; off: once hidden)
-            #endif
                 ult::glass::setWantCapture(glassOn && !ult::isHidden.load(std::memory_order_acquire));
                 if (gfx::Renderer::s_moveLayerX >= 0 && (!glassOn || !ult::glass::hasFrame() ||
                                                          loopNowNs - gfx::Renderer::s_moveNs > 250'000'000ULL))
@@ -21115,7 +21153,12 @@ namespace tsl {
                                            gfx::Renderer::s_moveLayerX >= 0 ? gfx::Renderer::s_moveEdge : ult::layerEdge,
                                            std::memory_order_release);
             #endif
-                if (glassOn && ult::glass::s_needExclude.load(std::memory_order_acquire)) {
+            #ifdef ULTRAHAND_OUNCE_BACKEND   // (the glass's pictures come from the screens, not from the screenshot's layers)
+                constexpr bool glassExcludes = false;
+            #else
+                const bool glassExcludes = glassOn && ult::glass::s_needExclude.load(std::memory_order_acquire);
+            #endif
+                if (glassExcludes) {
                     if (screenshotStacksAdded.exchange(false, std::memory_order_acq_rel)) {
                         renderer.removeScreenshotStacks(false);
                     }
@@ -21153,11 +21196,23 @@ namespace tsl {
                     !ult::glass::s_failed.load(std::memory_order_acquire) &&
                     !ult::isHidden.load(std::memory_order_acquire)) {
                     static bool s_wasHeld = false;
+                    static u32 s_heldSession = ~0u;
                     ult::glass::ensureRunning();
                     const u64 nowNs = ult::nowNs();
+                    const u32 sess = ult::glass::s_session.load(std::memory_order_acquire);
+                    if (std::exchange(s_heldSession, sess) != sess) s_wasHeld = true;   // (a showing's first frame)
                     holdForGlass = ult::glass::holdForStill(nowNs);
-                    if (holdForGlass) ult::glass::markUsed(nowNs);
-                    else if (s_wasHeld) gfx::Renderer::s_glassAfterHold = ult::glass::hasFrame();   // (at full strength at once)
+                    if (holdForGlass) {
+                        // It comes within a refresh or two: waited for here, it is in this frame. An
+                        // empty one first put it off by another.
+                        ult::glass::markUsed(nowNs);
+                        for (u64 now = nowNs; holdForGlass && now < nowNs + 40'000'000ULL; now = ult::nowNs()) {
+                            (void)uhBackendWaitGlassPicture(nowNs + 40'000'000ULL - now);
+                            holdForGlass = ult::glass::holdForStill(now);
+                        }
+                        uhBackendFrameStarted();     // (the wait isn't drawing time)
+                    }
+                    if (!holdForGlass && s_wasHeld) gfx::Renderer::s_glassAfterHold = ult::glass::hasFrame();   // (at full strength at once)
                     s_wasHeld = holdForGlass;
                 }
             #else
@@ -23052,12 +23107,9 @@ namespace tsl {
             tsl::hlp::loadEntryKeyCombos();   // the overlays' and packages' launch combos (overlays.ini, packages.ini)
             u64 prevButtons = 0;
             const u64 startNs = ult::nowNs();   // (launch combos wait 150 ms after the start, as on Switch 1)
-            // Notifications, as the Switch 1 poller: their files, and the MINUS button. On the
-            // lock screen with On Lock Screen off they wait in their folder, and the watch starts
-            // again as it is passed: those that waited past their grace there ("live") are dropped.
-            u64 notifWatchTick = armGetSystemTick();
-            time_t notifWatchTime = time(nullptr);
-            bool notifPaused = false;
+            // Notifications, as the Switch 1 poller: their files, and the MINUS button
+            const u64 notifWatchTick = armGetSystemTick();
+            const time_t notifWatchTime = time(nullptr);
             u64 lastNotifCheck = 0;
             u64 minusHoldStartTick = 0;
             bool minusHoldArmed = false;
@@ -23111,16 +23163,7 @@ namespace tsl {
                 } else {
                     ult::internalTouchReleased.store(true, std::memory_order_release);
                 }
-                if (uhBackendLockScreenUp()) {
-                    notifPaused = true;
-                } else {
-                    if (notifPaused) {
-                        notifPaused = false;
-                        notifWatchTick = armGetSystemTick();
-                        notifWatchTime = time(nullptr);
-                    }
-                    pollNotificationFiles(nowTick, lastNotifCheck, notifWatchTick, notifWatchTime);
-                }
+                pollNotificationFiles(nowTick, lastNotifCheck, notifWatchTick, notifWatchTime);
                 // MINUS (dismiss / hold to toggle notifications) before the keys reach the overlay,
                 // which then does not see a MINUS that acted here
                 {
@@ -23137,9 +23180,9 @@ namespace tsl {
                 if (bi.home_pressed)
                     writeHomeEventFlag();
                 if (bi.hide_pressed) {
-                    // Status Monitor's modes are not hidden by HOME, power or the lock screen, as
-                    // the Switch 1 poller leaves them: hidden, the next combo would open the menu
-                    // in place of closing the mode. The backend keeps them off the screen meanwhile.
+                    // Status Monitor's modes are not hidden by HOME or power, as the Switch 1
+                    // poller leaves them: hidden, the next combo would open the menu in place of
+                    // closing the mode.
                     if (shData->overlayOpen && !disableHiding
                     #if IS_STATUS_MONITOR_DIRECTIVE
                         && !isValidOverlayMode()
@@ -23774,7 +23817,15 @@ namespace tsl {
 
                         case WaiterObject_CaptureButton:
                             wakeSysTune();   // (a screenshot: the system fades the game's volume down and back up)
-                            if (screenshotsAreDisabled) {
+                            // (Switch 2: the host loop makes it solid, vi2_backend.cpp; only Status Monitor's
+                            // modes have more to do, drawn without their frame limiter meanwhile)
+                            if (screenshotsAreDisabled
+                            #if defined(ULTRAHAND_OUNCE_BACKEND) && IS_STATUS_MONITOR_DIRECTIVE
+                                || !ult::useOpaqueScreenshots
+                            #elif defined(ULTRAHAND_OUNCE_BACKEND)
+                                || true
+                            #endif
+                                ) {
                                 eventClear(&captureButtonPressEvent);
                                 break;
                             }
@@ -24554,6 +24605,15 @@ namespace tsl {
         overlay->initScreen();
         STARTUP_MARK("screen + fonts");
 
+    #ifdef ULTRAHAND_OUNCE_BACKEND
+        // Shown right away: the glass has its first picture while the page is built, not after
+        if (skipCombo && ult::useFrostedGlass && !ult::limitedMemory
+        #if IS_STATUS_MONITOR_DIRECTIVE
+            && !isValidOverlayMode()     // a menu, not a monitoring mode
+        #endif
+            ) ult::glass::warmUp();
+    #endif
+
         eventCreate(&shData.comboEvent, false);
         ueventCreate(&eventPollerStopEvent, false); // before the input thread starts; stays set once signalled (exit only)
 
@@ -25015,6 +25075,10 @@ namespace tsl {
                 }
             }
 
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            ult::glass::quitSoon();   // (its capture takes a refresh or two to close: meanwhile)
+        #endif
+
         #if !IS_STATUS_MONITOR_DIRECTIVE
             // Closing: take the last frame off the screen now. The cleanup below (thread
             // joins, the glass worker) usually takes a few ms, but it can stall for longer,
@@ -25036,6 +25100,11 @@ namespace tsl {
             ueventSignal(&eventPollerStopEvent);
             threadWaitForExit(&backgroundEventThread);
             threadClose(&backgroundEventThread);
+        #ifdef ULTRAHAND_OUNCE_BACKEND
+            // Opened again while it was closing (not a relaunch, which has dealt with it)
+            if (reopenRequested.load(std::memory_order_acquire) && !ult::launchingOverlay.load(std::memory_order_acquire))
+                uhBackendCarryPress();
+        #endif
 
             // Stop sleep poller — instant unblock via stop event
             ueventSignal(&sleepStopEvent);

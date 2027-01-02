@@ -54,12 +54,13 @@ An enhanced fork of [**libtesla**](https://github.com/WerWolv/libtesla) (origina
 - Separate button and touch haptics (`ult::useButtonHaptics`, `ult::useTouchHaptics`, replacing `ult::useHapticFeedback`)
 
 ### Notifications
-- Multi-slot toast notification system (up to 8 concurrent; 4 on 4MB heap)
+- Multi-slot toast notification system (as many as fit on the screen: 8, or 9 in the compact size)
 - JSON-based API notifications written to `/config/ultrahand/notifications/` by any app
 - Optional notification icons (any square RGBA8888 from 8 to 128 px, shown in a 50×50 box; in full 8-bit colour when the full-colour layer is on, and at screen resolution on Switch 2), titles, timestamps, duration, alignment, and font size
+- Colored words in the text and title: `{#green}Done{/}`, by name, theme color or `{#RRGGBB}`
 - Per-app notification filtering via flag files; API toggle hotkey for live enable/disable
 - `tsl::notification->show` and `tsl::notification->showNow` for queued and immediate display
-- Optional Switch 2 style notifications with their own outline color (`notification_border_color`)
+- Optional Switch 2 style notifications with their own outline color (`notification_border_color`), also at about the size of the system's own (Compact Size)
 - Live notifications that change in place while shown, e.g. progress: `.notify` files with `"update": true` (or `ult::LiveNotification`), carried across overlays; or directly in an overlay with `tsl::notification->showLive` / `updateLive` / `finishLive` / `dismissLive`
 - Scrolling lines (`"scroll": true`): a line too wide slides sideways instead of wrapping
 - Full `.notify` file reference for any homebrew: [NOTIFICATIONS.md](NOTIFICATIONS.md)
@@ -300,7 +301,6 @@ endif
 
 - **HiDPI** needs no changes: text, shapes and images are scaled for you. It applies when at least 10 MB is free as the overlay starts, and `hidpi = false` in `config.ini` turns it off.
 - **Memory:** `ult::getCurrentHeapSize()` returns what is free after the display buffers, about 28 MB at the default 48 MB. `ult::getFreeHeapSize()` returns what is free now.
-- **Lock screen:** overlays stay hidden there unless `on_lock_screen = true` in `config.ini`.
 - **Plugins:** `ult::module` (`module_funcs.hpp`) starts, stops and restarts them. `ipc_exists` and `ipc-exec` only reach services that plugins publish through kaiHEN.
 - **Debugging:** `make ounce VI_LOGGING=1` logs to `/kaihen/vi2.log`. The display settings for `config.ini` are listed at the top of `vi2_backend.cpp`.
 

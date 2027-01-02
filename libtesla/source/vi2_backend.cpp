@@ -23,17 +23,17 @@
  *       launched or resumed meanwhile got it back), as Switch 1's re-asserts.
  *     - Handheld or docked is read from apm only while something is drawn (opened and
  *       closed per read, as Switch 1's consoleIsDocked).
- *     - Quick settings (a HOME hold) is drawn by the system's own composition, which the
- *       route replaces: while it is open, everything (overlays and notifications) is taken
- *       off the screen, and put back as it closes (see kQsPanelLeft). The power menu (power
- *       held for 3 s) the same (see kPowerMenuMs).
+ *     - The overlay is on screen2, and screen1 under it stays the system's compositor's:
+ *       quick settings (a HOME hold), the power menu (power held for 3 s), GameChat and the
+ *       lock screen. The first two keep the input while they are open (see kQsPanelLeft and
+ *       kPowerMenuMs). With the overlay on screen1 (screen2 refused) they would be covered,
+ *       so everything is off the screen meanwhile.
  *     - Everything is torn down before the NRO returns: nx-ovlloader reuses the heap.
  *
  *   config.ini [ultrahand], all optional:
  *     ounce_alpha_gamma  = 2.1 (1 = off)  (the frame background's alpha, see g_alphaGamma)
  *     ounce_chat_hold_ms = 500 (0 = off)  (holding C opens / closes as the combo, see kChatLifoOffset;
  *                                          Input Settings' Hold C to Open)
- *     on_lock_screen     = false | true   (Feature Settings' On Lock Screen, see lockScreenUp)
  *   Log: sdmc:/kaihen/vi2.log, kept across restarts (up to 64 KB); only in a build made with
  *   VI_LOGGING=1 (for debugging).
  *
@@ -285,7 +285,7 @@ namespace {
     // image (ImgEntry, by key); the frames list where each is (FrameImage). Two lists that swap
     // at each frame handed over: the one Tesla fills while it draws, and the last frame's.
     // Under g_stateLock.
-    constexpr u32 kMaxFrameImages = 8;
+    constexpr u32 kMaxFrameImages = 9;
     constexpr u32 kMaxImageSide   = 512;    // an image's size in the frame (w, h)
     constexpr u32 kMaxIconHiSide  = 128;    // an icon's larger version
     constexpr u32 kMaxHiSide      = 1024;   // a kept image's larger version
@@ -319,7 +319,7 @@ namespace {
     // notifications' 1 px border, which scaled up 1.5x from the frame came out uneven: 1 px
     // here, 2 half-lit there). In frame pixels (fractions allowed), the colour straight
     // RGBA8888. Two lists that swap at each frame handed over, as the images'.
-    constexpr u32 kMaxOutlines = 8;
+    constexpr u32 kMaxOutlines = 9;
     struct FrameOutline {
         float x = 0, y = 0, w = 0, h = 0, r = 0, t = 0;
         u32   rgba = 0;
@@ -550,11 +550,12 @@ namespace {
     constexpr u64 kStuckRemakeGapMs = 5000;
     constexpr u64 kPassGapMs        = 500;
     constexpr u64 kPromptShowMs     = 300;   // a notification stays this long after its last frame
+    constexpr u64 kOpaqueMs         = 1500;  // the background solid for a screenshot, as on Switch 1
     constexpr u64 kCaptureOffMs    = 600;   // the overlay off the screen for a screenshot (see the host loop)
     constexpr u64 kFocusPollHomeMs = 250;   // the play-event log read while shown over the Home Menu,
     constexpr u64 kFocusPollMs     = 1000;  // and over the game (see the host loop)
     constexpr s64 kLogSettleSec    = 3;     // the log is the truth once the state is this old
-    constexpr u64 kHoldRouteMaxMs  = 1000;
+    constexpr u64 kHoldRouteMaxMs  = 1000;  // screen0 kept after HOME while shown, at most (see the host loop)
 
     // Quick settings: the system opens it on a HOME hold of 500 ms, as a panel over the right
     // of the screen (the same size handheld and docked: from x 1196 of 1920 to the right edge,
@@ -562,23 +563,39 @@ namespace {
     // power, or a touch put down and lifted outside the panel. No call says whether it is open,
     // so this follows those; with a game running, the play-event log also says when the game
     // has the focus again (kQsLogPollMs; it lags a second or two, so it only catches a close
-    // the buttons missed). The open combo (or holding C) also brings the overlays back.
+    // the buttons missed). The open combo (or holding C) gives the input to the overlay.
     constexpr u32 kQsPanelLeft     = 797;
     constexpr u64 kQsLogPollMs     = 1000;
 
     // The power menu (Sleep Mode, Restart, Power Off, Close): the system opens it once power has
-    // been held for 3 s, and the overlays go off the screen then. It closes on B, on A whatever
-    // is selected (Close closes it, the others sleep, restart or shut down), and on a tap on
-    // Close (a touch anywhere else doesn't close it). No call says whether it is open, so this
-    // follows those, as for quick settings, and the console's sleep (sleptSince). After A they
-    // come back a little later, so they don't flash before the console sleeps. Close's row is
-    // from a docked screenshot, in pollTouch's 1280x720 space.
+    // been held for 3 s. It closes on B, on A whatever is selected (Close closes it, the others
+    // sleep, restart or shut down), and on a tap on Close (a touch anywhere else doesn't close
+    // it). No call says whether it is open, so this follows those, as for quick settings, and the
+    // console's sleep (sleptSince). After A it counts as open a little longer, until the console
+    // sleeps. Close's row is from a docked screenshot, in pollTouch's 1280x720 space.
     constexpr u64 kPowerMenuMs     = 3000;
     constexpr u64 kPowerMenuEndMs  = 700;
     constexpr u32 kPowerCloseLeft  = 456, kPowerCloseRight  = 824;
     constexpr u32 kPowerCloseTop   = 483, kPowerCloseBottom = 558;
-    constexpr u64 kChatCarryMs     = 200;   // C down this soon after the start: held since the previous overlay
-    constexpr u64 kInputClaimMs    = 250;   // the game's input taken again while the overlay holds it  // screen0 kept after HOME while shown, at most (see the host loop)
+
+    // Going to sleep and as the lock screen is passed, the system fades the screen through its own
+    // layers and waits for that: with an overlay that stays on the screen over them, the console
+    // slept, or the lock screen went, only once it was hidden. So it is off the screen:
+    //   - for kSleepOffMs from power let go (a hold is the power menu), A in the power menu, or the
+    //     log's entry (sleepState). It is back before the console sleeps, so nothing blinks on waking.
+    //   - for kUnlockOffMs, if the lock screen is still up kUnlockWaitMs after it was last pressed.
+    // What is behind it from the sleep to the end of the unlock's animation is the compositor's
+    // (Vi2Surface::setComposed).
+    constexpr u64 kSleepOffMs      = 3000;
+    constexpr u64 kUnlockWaitMs    = 3000;
+    constexpr u64 kUnlockOffMs     = 2500;
+    constexpr u64 kUnlockedMs      = 1500;   // (the log has it as the unlock's animation starts)
+    constexpr u64 kWokenMs         = 300;    // power down this soon after: it woke the console
+
+    constexpr u64 kChatCarryMs     = 200;   // C down this soon after the start: held since the previous overlay,
+                                            // unless that one left word of it (see ChatHold)
+    constexpr u64 kChatSlotMs      = 13;    // C's samples while it is down (see kChatLifoOffset)
+    constexpr u64 kInputClaimMs    = 250;   // the game's input taken again while the overlay holds it
     bool  g_togglePending = false;
     bool  g_toggleFromChat = false;      // the pending toggle came from a C button hold
     bool  g_hidePending = false;         // HOME or power pressed, for Tesla (uhBackendGetInput)
@@ -1264,9 +1281,9 @@ namespace {
     u8       s_cellLuma[kCells];              // its brightness there (only while s_lumaOn: uhBackendOwnCells)
     u64      s_cellAskedMs = 0;               // when they were last asked for
     bool     s_lumaOn = false, s_lumaAll = false;   // (all: every cell is looked at with the next frame)
-    std::atomic<bool> g_wantOutside{false};   // see uhBackendKeepOutOfCaptures
+    std::atomic<bool> g_inShots{true};        // see uhBackendInScreenshots
     std::atomic<bool> g_isOutside{false};
-    std::atomic<bool> g_outsideTried{false};  // it is there, or can't be (see uhBackendMovingOutside)
+    std::atomic<bool> g_outsideKnown{false};  // see uhBackendOutsideKnown
     std::atomic<u32>  g_displayHz{0};         // see uhBackendDisplayHz
     bool     s_outsideFailed = false;         // screen2 took no frames: not used again in this process
 
@@ -2545,7 +2562,6 @@ namespace {
 
     std::atomic<u32> g_chatHoldMs{500};   // config.ini ounce_chat_hold_ms (default 500; 0 = off, see kChatLifoOffset)
     u32  g_chatOnMs = 500;           // the time it has when switched on (uhBackendSetChatHold)
-    bool g_onLockScreen = false;     // config.ini on_lock_screen (default false, see lockScreenUp)
     bool g_hiRes = false;            // 1080p chosen at start (else 720p, for good)
 
     // The image for a rotation: 1080x1080 handheld (the panel's own 1080 across the overlay's
@@ -2594,8 +2610,6 @@ namespace {
             if (gm > 3.0f) gm = 3.0f;
             g_alphaGamma = gm;
         }
-        if ((v = value("on_lock_screen")))
-            g_onLockScreen = (*v == '1' || std::strncmp(v, "true", 4) == 0);
         if ((v = value("ounce_chat_hold_ms"))) {
             const long ms = std::strtol(v, nullptr, 10);
             g_chatHoldMs = ms <= 0 ? 0u : static_cast<u32>(std::clamp<long>(ms, 200, 3000));
@@ -2659,6 +2673,30 @@ namespace {
         const u64 aruid = appletGetAppletResourceUserId();
         return serviceDispatchIn(hidsysGetServiceSession(), 181, aruid, .in_send_pid = true);
     }
+
+    // A hold of C, on the system's clock: it goes on through the end of one overlay and the start of
+    // the next (see g_carry), so the time in between counts.
+    struct ChatHold {
+        u64  downMs = 0;
+        bool down   = false;
+        bool fired  = false;   // has opened / closed the overlay, or let go
+        bool all    = false;   // all 17 slots were set during this press
+        bool early  = false;   // begun before this overlay
+        int  slots  = 0;       // set at the last look
+
+        // n: chatSlotsDown. True once per hold, when it has lasted holdMs.
+        bool look(int n, u64 nowMs, u64 holdMs, bool spent) {
+            const int before = std::exchange(slots, std::max(n, 0));
+            if (n <= 0) { *this = ChatHold{}; return false; }
+            if (!down) { down = true; downMs = nowMs; fired = spent; all = early = false; }
+            if (n == 17) all = true;
+            else if (all) fired = true;                       // (releasing: this press is over)
+            // (filling up again after the start, a hold known from before needn't wait for all 17)
+            const bool isDown = n == 17 || (early && before && n > before);
+            if (!isDown || fired || nowMs - downMs < holdMs) return false;
+            return fired = true;
+        }
+    };
 
     // Once, as the overlay starts or when Hold C to Open is first switched on
     void setupChatButton() {
@@ -2800,6 +2838,8 @@ namespace {
         return true;
     }
 
+    u64 g_padSample[2] = {};   // the newest sample read of each (see g_carry)
+
     // True when a connected controller was read (none may be for a moment after the start)
     bool pollHid(u64* outBtns, s32* outLx, s32* outLy, s32* outRx, s32* outRy) {
         u64 btns = 0;
@@ -2818,10 +2858,12 @@ namespace {
             // its open combo. (All IDs stay supported in initOverlayHid: HEN shares that set.)
             constexpr HidNpadIdType ids[] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
             for (HidNpadIdType id : ids) {
+                u64& sample = g_padSample[id == HidNpadIdType_Handheld];
                 HidNpadSystemExtState st{};
                 if (hidGetNpadStatesSystemExt(id, &st, 1) == 1 &&
                     (st.attributes & HidNpadAttribute_IsConnected)) {
                     merge(st);
+                    sample = st.sampling_number;
                     if (id == HidNpadIdType_Handheld) handheldSeen = true;
                     continue;
                 }
@@ -2830,6 +2872,7 @@ namespace {
                     if (hidGetNpadStatesHandheld(id, &hh, 1) == 1 &&
                         (hh.attributes & HidNpadAttribute_IsConnected)) {
                         merge(hh);
+                        sample = hh.sampling_number;
                         handheldSeen = true;
                     }
                 } else {
@@ -2837,11 +2880,14 @@ namespace {
                     if (hidGetNpadStatesFullKey(id, &fk, 1) == 1 &&
                         (fk.attributes & HidNpadAttribute_IsConnected)) {
                         merge(fk);
+                        sample = fk.sampling_number;
                     } else {
                         HidNpadJoyDualState jd{};
                         if (hidGetNpadStatesJoyDual(id, &jd, 1) == 1 &&
-                            (jd.attributes & HidNpadAttribute_IsConnected))
+                            (jd.attributes & HidNpadAttribute_IsConnected)) {
                             merge(jd);
+                            sample = jd.sampling_number;
+                        }
                     }
                 }
             }
@@ -2965,6 +3011,35 @@ namespace {
         return result;
     }
 
+    // Whether the Home Menu itself is in front at HOME, not another applet (the Album, System Settings):
+    // the applet last in focus by the play-event log. Nothing to be had from it: the Home Menu. It is
+    // read again only once it has new entries.
+    s64 g_homeSec = 0;   // HOME was pressed then: the Home Menu, until the log has something newer
+
+    bool homeMenuInFront() {
+        static PdmPlayEvent ev[16];
+        static s32 s_last    = -1;
+        static bool s_home   = true;
+        static s64 s_sec     = 0;
+        if (R_FAILED(pdmqryInitialize())) return true;
+        s32 total = 0, first = 0, last = 0, n = 0;
+        if (R_SUCCEEDED(pdmqryGetAvailablePlayEventRange(&total, &first, &last)) && total > 0 && last != s_last &&
+            R_SUCCEEDED(pdmqryQueryPlayEvent(last - 15 < first ? first : last - 15, ev, 16, &n))) {
+            s_last = last;
+            for (s32 i = n - 1; i >= 0; --i) {
+                const auto& a = ev[i].event_data.applet;
+                if (ev[i].play_event_type != PdmPlayEventType_Applet || a.event_type != PdmAppletEventType_InFocus ||
+                    a.applet_id == AppletId_application) continue;
+                s_sec     = static_cast<s64>(ev[i].timestamp_user);
+                s_home    = a.applet_id == AppletId_SystemAppletMenu;
+                VI_LOG("[vi2] applet in front: %02x (%lld s)\n", static_cast<unsigned>(a.applet_id), static_cast<long long>(s_sec));
+                break;
+            }
+        }
+        pdmqryExit();
+        return s_home || s_sec < g_homeSec;
+    }
+
     // What is in front while a game runs: 1 the game, 0 the Home Menu (or an applet), -1
     // unknown. Kept from what this process sees (HOME presses flip it, a launch sets it),
     // and from the play-event log when its newest event is newer. The overlay process
@@ -2977,6 +3052,8 @@ namespace {
     constexpr char kFrontPath[] = "/config/ultrahand/cache/ounce_front.bin";
     struct FrontFile { u64 magic, pid; s64 sec; s32 front, pad; };
     constexpr u64 kFrontMagic = 0x544E4F5246534F55ull;   // 'UOSFRONT'
+
+    FrontFile g_frontSaved{};   // what the file holds, as far as this process knows
 
     s64 wallSec() {
         const time_t t = time(nullptr);
@@ -3009,6 +3086,7 @@ namespace {
         std::memset(path, 0, sizeof(path));
         std::strncpy(path, kFrontPath, sizeof(path) - 1);
         const FrontFile ff{ kFrontMagic, g_frontPid, g_frontSec, g_front, 0 };
+        g_frontSaved = ff;
         (void)fsFsCreateFile(sd, path, sizeof(ff), 0);
         FsFile f{};
 
@@ -3042,6 +3120,119 @@ namespace {
         return ff;
     }
 
+    //-----------------------------------------------------------------------------
+    // The open combo between two overlays: this process ends with every close, and for a moment
+    // nobody reads the controller. A press made then was lost, and one still held as the next
+    // overlay started was taken for the one that had closed this one. So each leaves the next
+    // what it knew: how far it had read, whether the combo was down, a press not acted on. HID
+    // keeps the last 17 samples, so the next one also sees a press from before its first look.
+    //-----------------------------------------------------------------------------
+    constexpr char kCarryPath[] = "/config/ultrahand/cache/ounce_input.bin";
+    constexpr u64  kCarryMagic  = 0x5455504E49534F55ull;   // 'UOSINPUT'
+    constexpr u64  kCarryMaxNs  = 1'500'000'000ull;        // (older: not from the overlay just closed)
+    struct CarryFile { u64 magic, tick, combo, sample[2]; u32 held, pressed; u64 chatDownMs; u32 chatDown, chatFired; };
+
+    CarryFile g_carry{};                       // (host thread, and main while that one doesn't run)
+    bool      g_carryValid = false;            // from the overlay before: until the first read here
+    ChatHold  g_chat{};                        // C, likewise
+    bool      g_chatCarried = false;           // what the overlay before knew of it is in g_chat
+    std::atomic<bool> g_carryPress{false};     // see uhBackendCarryPress
+
+    // Goes through the samples since the last look, oldest first: a press of the combo is noted
+    void readCarry() {
+        if (!g_hidOk || !g_carry.combo) return;
+        constexpr HidNpadIdType ids[] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
+        bool held = false, read = false;
+        for (u32 i = 0; i < 2; ++i) {
+            const auto look = [&](auto&& get, auto& st) {
+                const size_t n = get(ids[i], st, std::size(st));
+                if (!n || n > std::size(st) || !(st[0].attributes & HidNpadAttribute_IsConnected)) return false;
+                if (st[0].sampling_number < g_carry.sample[i]) g_carry.sample[i] = 0;   // (counted anew)
+                bool down = g_carry.held;
+                for (size_t k = n; k-- > 0;) {
+                    if (st[k].sampling_number <= g_carry.sample[i]) continue;
+                    const bool now = (st[k].buttons & g_carry.combo) == g_carry.combo;
+                    if (now && !down) g_carry.pressed = 1;
+                    down = now;
+                }
+                g_carry.sample[i] = st[0].sampling_number;
+                held = held || down;
+                return read = true;
+            };
+            HidNpadSystemExtState ext[17];
+            HidNpadCommonState common[17];
+            if (look(hidGetNpadStatesSystemExt, ext)) continue;
+            if (ids[i] == HidNpadIdType_Handheld) (void)look(hidGetNpadStatesHandheld, common);
+            else if (!look(hidGetNpadStatesFullKey, common)) (void)look(hidGetNpadStatesJoyDual, common);
+        }
+        if (read) g_carry.held = held;
+    }
+
+    // What the host thread last saw (once the overlay before's share is used up)
+    void notePads(u64 combo, bool down) {
+        g_carry.combo = combo;
+        g_carry.held = down;
+        g_carry.pressed = 0;
+        g_carry.sample[0] = g_padSample[0];
+        g_carry.sample[1] = g_padSample[1];
+    }
+
+    void saveCarry() {
+        FsFileSystem own{};
+        bool opened = false;
+        FsFileSystem* const sd = sdFileSystem(&own, &opened);
+        if (!sd) return;
+        char path[FS_MAX_PATH] = {};
+        std::strncpy(path, kCarryPath, sizeof(path) - 1);
+        FsFile f{};
+        Result rc = fsFsOpenFile(sd, path, FsOpenMode_Write | FsOpenMode_Append, &f);
+        if (R_FAILED(rc)) {
+            char dir[FS_MAX_PATH] = "/config/ultrahand/cache";
+            (void)fsFsCreateDirectory(sd, dir);
+            (void)fsFsCreateFile(sd, path, sizeof(g_carry), 0);
+            rc = fsFsOpenFile(sd, path, FsOpenMode_Write | FsOpenMode_Append, &f);
+        }
+        if (R_SUCCEEDED(rc)) {
+            g_carry.chatDownMs = g_chat.downMs;
+            g_carry.chatDown   = g_chat.down;
+            g_carry.chatFired  = g_chat.fired;
+            g_carry.magic = kCarryMagic;
+            g_carry.tick  = armGetSystemTick();
+            (void)fsFileWrite(&f, 0, &g_carry, sizeof(g_carry), FsWriteOption_Flush);
+            fsFileClose(&f);
+        }
+        if (opened) fsFsClose(&own);
+    }
+
+    void loadCarry() {
+        FsFileSystem own{};
+        bool opened = false;
+        FsFileSystem* const sd = sdFileSystem(&own, &opened);
+        if (!sd) return;
+        char path[FS_MAX_PATH] = {};
+        std::strncpy(path, kCarryPath, sizeof(path) - 1);
+        CarryFile c{};
+        FsFile f{};
+        if (R_SUCCEEDED(fsFsOpenFile(sd, path, FsOpenMode_Read, &f))) {
+            u64 got = 0;
+            const u64 now = armGetSystemTick();
+            g_carryValid = R_SUCCEEDED(fsFileRead(&f, 0, &c, sizeof(c), FsReadOption_None, &got)) && got == sizeof(c) &&
+                           c.magic == kCarryMagic && c.combo && c.tick <= now && armTicksToNs(now - c.tick) < kCarryMaxNs;
+            fsFileClose(&f);
+        }
+        if (opened) fsFsClose(&own);
+        if (!g_carryValid) return;
+        g_carry = c;
+        g_chatCarried = true;
+        g_chat.down   = g_chat.early = c.chatDown;
+        g_chat.fired  = c.chatFired;
+        g_chat.downMs = c.chatDownMs;
+        tsl::cfg::launchCombo = c.combo;      // (Tesla reads it from config.ini a little later)
+        VI_LOG("[vi2] the overlay before ended %llu ms ago: combo %s%s\n",
+             static_cast<unsigned long long>(armTicksToNs(armGetSystemTick() - c.tick) / 1000000ull),
+             c.held ? "held" : "up", c.pressed ? ", pressed as it closed" : "");
+    }
+
     void setFront(int front, s64 sec) {
         const bool changed = (front != g_front);
         if (changed)
@@ -3067,80 +3258,61 @@ namespace {
         return true;
     }
 
-    // Whether the lock screen is up, or about to be, from the play-event log (pdm:qry). The
-    // system writes a power state change of 2 as the console goes to sleep (from the power
-    // button, the Home Menu or a system overlay) and of 3 as it wakes, and the applet that
-    // comes to the front (the Home Menu, or the game) is logged in focus once the lock screen
-    // is passed. So the overlays are kept off the screen from the sleep entry (it is logged
-    // before the console sleeps: hidden then, the last frame is not on the screen as it wakes)
-    // until the next applet in focus. Read only while On Lock Screen is off, the log's range
-    // at most every 100 ms (one session, kept open: lockScreenClose), and its entries only
-    // when new ones were written.
     constexpr u8 kPowerStateSleep = 2;
     constexpr u8 kPowerStateAwake = 3;
 
-    std::atomic<bool> g_lockedOut{false};   // lockScreenUp's last answer, for uhBackendLockScreenUp
-    bool g_lockPdmOpen = false;
+    // Where the console is between sleep and the unlock, from the play-event log: a power state of
+    // 2 is written as it goes to sleep (from the power button, a menu or by itself), 3 as it wakes,
+    // and the applet that comes to the front is logged in focus once the lock screen is passed.
+    // Read only while something is on the screen or kept off it for the sleep, every 100 ms, and
+    // its entries only when there are new ones.
+    enum class Sleep { Awake, Asleep, Locked };
+    bool  g_sleepPdmOpen  = false;
+    u64   g_sleepNextMs   = 0;
+    s32   g_sleepLastSeen = -1;
+    Sleep g_sleepState    = Sleep::Awake;
 
-    void lockScreenClose() {
-        if (g_lockPdmOpen) {
-            pdmqryExit();
-            g_lockPdmOpen = false;
-        }
+    void sleepStateClose() {
+        if (!std::exchange(g_sleepPdmOpen, false)) return;
+        pdmqryExit();
+        g_sleepNextMs = 0;
     }
 
-    bool lockScreenUp(u64 tMs) {
-        static s32  s_lastSeen = -1;
-        static bool s_locked   = false;
-        static u64  s_nextMs   = 0;
-        static u32  s_empty    = 0;   // reads in a row that gave nothing
-        if (g_onLockScreen || tMs < s_nextMs)
-            return !g_onLockScreen && s_locked;
-        s_nextMs = tMs + 100;
-        if (!g_lockPdmOpen) {
-            if (R_FAILED(pdmqryInitialize()))
-                return s_locked;
-            g_lockPdmOpen = true;
-        }
+    Sleep sleepState(u64 tMs) {
+        if (tMs < g_sleepNextMs) return g_sleepState;
+        g_sleepNextMs = tMs + 100;
+        if (!g_sleepPdmOpen && !(g_sleepPdmOpen = R_SUCCEEDED(pdmqryInitialize()))) return g_sleepState;
         s32 total = 0, first = 0, last = 0;
-        if (R_SUCCEEDED(pdmqryGetAvailablePlayEventRange(&total, &first, &last)) && total > 0 && last != s_lastSeen) {
-            // The new entries (the last 16 at the first read, 64 at most), oldest first: the
-            // newest one that says decides. Only what was read counts as seen, so a short read
-            // is carried on from there and can't skip the unlock.
-            static PdmPlayEvent ev[16];
-            const bool was = s_locked;
-            s32 next = (s_lastSeen < 0 || last < s_lastSeen) ? last - 15 : std::max(s_lastSeen + 1, last - 63);
-            next = std::max(first, next);
-            while (next <= last) {
-                s32 n = 0;
-                if (R_FAILED(pdmqryQueryPlayEvent(next, ev, 16, &n))) break;
-                if (n <= 0) {   // (tried again for a second, then passed over)
-                    if (++s_empty >= 10) { s_empty = 0; s_lastSeen = last; }
-                    break;
-                }
-                s_empty = 0;
-                n = std::min(n, last - next + 1);
-                for (s32 i = 0; i < n; ++i) {
-                    const PdmPlayEvent& e = ev[i];
-                    if (e.play_event_type == PdmPlayEventType_PowerStateChange &&
-                        (e.event_data.power_state_change.value == kPowerStateSleep ||
-                         e.event_data.power_state_change.value == kPowerStateAwake))
-                        s_locked = true;
-                    else if (e.play_event_type == PdmPlayEventType_Applet &&
-                             e.event_data.applet.event_type == PdmAppletEventType_InFocus)
-                        s_locked = false;
-                }
-                next += n;
-                s_lastSeen = next - 1;
-            }
-            if (s_locked != was)
-                VI_LOG("[vi2] lock screen %s\n", s_locked ? "up or going to sleep: overlays hidden and closed to input until it is passed (On Lock Screen off)" : "passed");
+        if (R_FAILED(pdmqryGetAvailablePlayEventRange(&total, &first, &last)) || total <= 0 || last == g_sleepLastSeen)
+            return g_sleepState;
+        static PdmPlayEvent ev[16];
+        s32 n = 0;
+        const s32 from = std::max(first, last - 15);
+        if (R_FAILED(pdmqryQueryPlayEvent(from, ev, 16, &n)) || n <= 0) return g_sleepState;
+        n = std::min(n, last - from + 1);
+        g_sleepLastSeen = from + n - 1;
+        // (the newest entry that says decides; none of them: as it was)
+        for (s32 i = n - 1; i >= 0; --i) {
+            const PdmPlayEvent& e = ev[i];
+            Sleep now;
+            if (e.play_event_type == PdmPlayEventType_PowerStateChange && e.event_data.power_state_change.value == kPowerStateSleep)
+                now = Sleep::Asleep;
+            else if (e.play_event_type == PdmPlayEventType_PowerStateChange && e.event_data.power_state_change.value == kPowerStateAwake)
+                now = Sleep::Locked;
+            else if (e.play_event_type == PdmPlayEventType_Applet && e.event_data.applet.event_type == PdmAppletEventType_InFocus)
+                now = Sleep::Awake;
+            else
+                continue;
+            if (now != g_sleepState)
+                VI_LOG("[vi2] %s\n", now == Sleep::Asleep ? "going to sleep" : now == Sleep::Locked ? "awake: lock screen up" : "lock screen passed");
+            g_sleepState = now;
+            break;
         }
-        return s_locked;
+        return g_sleepState;
     }
 
     // Whether the console went to sleep or woke after sec (wall clock), from the same log. Read
-    // only while the power menu is taken to be open, whatever On Lock Screen is.
+    // only while the power menu is taken to be open.
     bool sleptSince(s64 sec) {
         if (R_FAILED(pdmqryInitialize()))
             return false;
@@ -3167,15 +3339,14 @@ namespace {
         u64  lastAppPid          = 0;
         bool prevCombo           = false;
         bool comboSeeded         = false;   // prevCombo was set from the first read of a controller
-        bool chatDown            = false;   // the C button (see kChatLifoOffset)
-        bool chatFired           = false;   // this hold has opened / closed the overlay (or let go)
-        bool chatAll             = false;   // all 17 slots were set during this press
-        u64  chatDownMs          = 0;
         bool chatOff             = g_chatHoldMs == 0;
         const u64 hostStartMs    = armTicksToNs(armGetSystemTick()) / 1000000ULL;
         bool prevHomeDown        = false;
         bool prevPowerDown       = false;
         bool prevCaptureDown     = false;
+        bool homeCounted         = true;   // the last HOME press switched between game and Home Menu
+        u64  opaqueUntilMs       = 0;      // the background solid until then (Opaque Screenshots)
+        g_surface.setHomeInFront(homeMenuInFront);
         u64  captureUntilMs      = 0;      // the overlay is taken off the screen until then (capture)
     #if VI_LOGGING
         bool loggedCapture       = false;
@@ -3184,7 +3355,7 @@ namespace {
         u64  nextFocusPollMs     = 0;
         bool homeHoldUndone      = false;
         
-        // Quick settings open (see kQsPanelLeft): everything is off the screen meanwhile
+        // Quick settings open (see kQsPanelLeft): the input is its own meanwhile
         bool qsOpen              = false;
         s64  qsOpenSec           = 0;       // (wall clock, for the play-event log)
         u64  qsNextLogMs         = 0;
@@ -3196,12 +3367,19 @@ namespace {
         bool powerMenu           = false;
         u64  powerDownMs         = 0;       // 0 once this hold has opened it
         u64  powerMenuEndMs      = 0;       // A pressed: over at this time
+        u64  sleepOffUntilMs     = 0;       // off the screen until then (see kSleepOffMs)
+        u64  unlockOffMs         = 0;       // the lock screen pressed: off the screen then, if still up
+        Sleep sleepBefore        = Sleep::Awake;
+        bool  composedBefore     = false;
+    #if VI_LOGGING
+        bool sleepOffLogged      = false;
+    #endif
         bool powerTouchClose     = false;   // a touch put down on Close, and not off it since
         bool powerPrevA          = false;
         const auto closeQs = [&](const char* why) {
             if (!qsOpen) return;
             qsOpen = false;
-            VI_LOG("[vi2] %s closed (%s): overlays back\n", powerMenu ? "power menu" : "quick settings", why);
+            VI_LOG("[vi2] %s closed (%s)\n", powerMenu ? "power menu" : "quick settings", why);
             powerMenu = false;
         };
         bool holdRoute           = false;   // HOME while shown: screen0 kept until the route is off,
@@ -3237,6 +3415,9 @@ namespace {
         u64  nextStuckRemakeMs   = 0;
         u64  nextHzMs            = 0;     // when the display's refresh rate is read again
         u64  lastPassMs          = 0;
+        u64  wokeMs              = 0;
+        bool wakePress           = false;
+        u64  composedUntilMs     = 0;       // the unlock's animation
         bool layerRemake         = false;   // the surface was closed for either, and is not back yet
         
     #if VI_LOGGING
@@ -3246,7 +3427,6 @@ namespace {
         bool loggedRoute         = false;
     #endif
         u64  lastPresentMs       = 0;
-        u64  moveHoldUntilMs     = 0;     // moved to the other layer: the next new frame is shown, or then
         u64  slotWaitSinceMs     = 0;
         bool waitingSlot         = false;
         BlitRect bufRect[Vi2Surface::kNumBufs] = {};   // what each buffer was last drawn over
@@ -3517,7 +3697,10 @@ namespace {
             const u64 loopStartNs = armTicksToNs(armGetSystemTick());
             const u64 tMs = loopStartNs / 1000000ULL;
             waitingSlot = false;
-            if (tMs - lastPassMs >= kPassGapMs) stuckSlots = 0;
+            if (tMs - lastPassMs >= kPassGapMs) {   // (the console slept)
+                stuckSlots = 0;
+                if (lastPassMs) wokeMs = tMs;
+            }
             lastPassMs = tMs;
 
             if (!g_hidOk && tMs >= nextHidRetryMs) {
@@ -3536,42 +3719,9 @@ namespace {
             }
             if (g_surface.isReady()) layerRemake = false;
 
-            // The frosted glass was switched on or off: the overlay moves to the other layer (see
-            // Vi2Surface::setOutsideCaptures). On: at once, or its pictures have the overlay in them
-            // until it is hidden. Off: while nothing of it is on screen (until then nothing is wrong).
-            {
-                const bool want = g_wantOutside.load(std::memory_order_acquire) && !s_outsideFailed && !g_surface.leftBehind();
-                bool move = want != g_surface.wantsOutside() && (want || !wasDisplaying);
-                if (move && wasDisplaying) {
-                    g_surface.setOutsideCaptures(true);
-                    if (g_surface.moveOutside()) {
-                        move = false;            // (still on screen, as it was)
-                    } else {
-                        VI_LOG("[vi2] glass switched on while shown: surface made again on screen2\n");
-                        g_surface.clearAndHide();
-                        g_surface.waitRouteOff();
-                        stuckSlots      = 0;
-                        slotWaitSinceMs = 0;
-                        cellsAllOpen(tMs);
-                        wasDisplaying = false;
-                        earlyTaken    = false;
-                        // (its last frame isn't drawn again: the wallpaper under it may be gone, given
-                        // up for the glass)
-                        moveHoldUntilMs = tMs + 1000;
-                    }
-                }
-                if (move) {
-                    if (g_surface.isRouteEnabled()) g_surface.setRouteEnabled(false);
-                    const bool again = g_surface.isReady();
-                    g_surface.setOutsideCaptures(want);   // (first: see Vi2Surface::checkMemory)
-                    if (again) g_surface.shutdown();
-                    if (again && R_FAILED(g_surface.initialize(VI_SURFACE_LOG, nullptr))) nextViRetryMs = tMs + 100;
-                    bufClean[0] = bufClean[1] = false;
-                    s_layoutValid = false;
-                }
-                g_isOutside.store(g_surface.outsideCaptures(), std::memory_order_release);
-                g_outsideTried.store(g_surface.wantsOutside() || s_outsideFailed || g_surface.leftBehind(), std::memory_order_release);
-            }
+            g_surface.setInScreenshots(g_inShots.load(std::memory_order_acquire));
+            g_isOutside.store(g_surface.outsideCaptures(), std::memory_order_release);
+            g_outsideKnown.store(true, std::memory_order_release);
 
             // HOME while an app runs: switch screen0 between Home Menu and the app,
             // so the overlay stays visible over Home Menu.
@@ -3589,25 +3739,26 @@ namespace {
                 chatOff = !chatOff;
                 if (!chatOff) {   // switched on (Hold C to Open): a C already held doesn't count
                     if (g_hidsysOk) setupChatButton();
-                    chatDown = chatFired = true;
+                    g_chat.down = g_chat.fired = true;
                 }
             }
             if (chatHoldMs && g_hidOk) {
                 // Idle until a slot is set: the press is timed from then. It fires once, when all 17
                 // are set and g_chatHoldMs has passed. Slots clearing after all 17 were set is the
-                // release: that press is over (chatDown stays until none is set).
+                // release: that press is over (ChatHold::down stays until none is set).
                 const int n = chatSlotsDown();
-                if (n <= 0) {
-                    chatDown = false;
+                const bool starting = tMs - hostStartMs < kChatCarryMs;
+                if (starting && g_chatCarried && n <= 0 && g_chat.down) {
+                    // Held as the overlay before ended: HID may have yet to fill its samples again
                 } else {
-                    // Down as the overlay starts: the hold that closed the previous one (a Status
-                    // Monitor mode, an UltraGB game), still held. It has fired already.
-                    if (!chatDown) { chatDown = true; chatDownMs = tMs; chatFired = tMs - hostStartMs < kChatCarryMs; chatAll = false; }
-                    if (n == 17) chatAll = true;
-                    else if (chatAll) chatFired = true;   // (releasing: this press is over)
-                    if (n == 17 && !chatFired && tMs - chatDownMs >= chatHoldMs) {
-                        chatFired = true;
-                        chatHoldEdge = true;
+                    // Down as the overlay starts and no word of it: the hold that closed the one before
+                    // (a Status Monitor mode, an UltraGB game), still held. It has fired already.
+                    // Pressed since that one's last look: since as long as its samples go back.
+                    const bool fresh = n > 0 && !g_chat.down;
+                    chatHoldEdge = g_chat.look(n, tMs, chatHoldMs, starting && !g_chatCarried);
+                    if (fresh && starting && g_chatCarried) {
+                        g_chat.early  = true;
+                        g_chat.downMs = tMs - static_cast<u64>(n) * kChatSlotMs;
                     }
                 }
             }
@@ -3626,6 +3777,7 @@ namespace {
                     if (down && !prevPowerDown) {
                         closeQs("power");
                         powerDownMs = tMs;
+                        wakePress   = wokeMs && tMs - wokeMs < kWokenMs;
                         mutexLock(&g_stateLock);
                         g_hidePending  = true;
                         g_powerPending = true;
@@ -3641,20 +3793,23 @@ namespace {
                         qsTouchDown = false;
                         powerTouchClose = false;
                         qsPrevB = powerPrevA = true;    // (already down doesn't count)
-                        VI_LOG("[vi2] power held (power menu): overlays off the screen until it closes\n");
+                        VI_LOG("[vi2] power held (power menu)\n");
                     }
+                    if (!down && prevPowerDown && powerDownMs && !wakePress && sleepBefore != Sleep::Asleep)
+                        sleepOffUntilMs = tMs + kSleepOffMs;
                     prevPowerDown = down;
                 }
                 
-                // Capture: the system's screenshot fails ("Couldn't capture screen") while the
-                // overlay is on screen (its route to screen0 in place; hidden, it works). So the
+                // Capture: nothing to do, the overlay is in the screenshot (Vi2Surface::openShot).
+                // Without the route for it the system's screenshot fails ("Couldn't capture screen")
+                // while the overlay is on screen (its route to screen0 in place; hidden, it works). So the
                 // overlay is taken off the screen for kCaptureOffMs as the button goes down, as
                 // when it is hidden, and put back after: the screenshot is of what is behind it.
                 // The overlay stays open (and keeps the input) meanwhile.
                 HidCaptureButtonState cb{};
                 if (hidGetCaptureButtonStates(&cb, 1) == 1) {
                     const bool down = (cb.buttons != 0);
-                    if (down && !prevCaptureDown && g_surface.isRouteEnabled()) {
+                    if (down && !prevCaptureDown && g_surface.isRouteEnabled() && !g_surface.screenshotsWork()) {
                         captureUntilMs = tMs + kCaptureOffMs;
                     #if VI_LOGGING
                         if (!loggedCapture) {
@@ -3664,7 +3819,17 @@ namespace {
                         }
                     #endif
                     }
+                    // Opaque Screenshots: solid from now on, the picture is taken as the button is let go
+                    if (down && !prevCaptureDown && ult::useOpaqueScreenshots && g_surface.isRouteEnabled() &&
+                        g_surface.screenshotsWork() && g_inShots.load(std::memory_order_acquire)) {
+                        ult::disableTransparency = true;
+                        opaqueUntilMs = tMs + kOpaqueMs;
+                    }
                     prevCaptureDown = down;
+                }
+                if (opaqueUntilMs && tMs >= opaqueUntilMs) {
+                    ult::disableTransparency = false;
+                    opaqueUntilMs = 0;
                 }
                 HidHomeButtonState hb{};
                 if (hidGetHomeButtonStates(&hb, 1) == 1) {
@@ -3699,7 +3864,7 @@ namespace {
                         qsNextLogMs = tMs + kQsLogPollMs;
                         qsTouchDown = qsTouchOutside = false;
                         qsPrevB = true;    // (a B already down doesn't count)
-                        VI_LOG("[vi2] HOME held (quick settings): not counted; overlays off the screen until it closes\n");
+                        VI_LOG("[vi2] HOME held (quick settings): not counted\n");
                     }
                     prevHomeDown = down;
                 }
@@ -3709,9 +3874,15 @@ namespace {
                 // from what the log says is in front as it is pressed: a state gone wrong (a
                 // return to the game with A or touch, a press that changed nothing) turned
                 // every press after it the wrong way.
-                if (homePress)
+                // From another applet (the Album, System Settings) it goes to the Home Menu too, not
+                // to the game.
+                if (homePress) {
                     (void)frontFromLog();
-                setFront(g_front == 0 ? 1 : 0, wallSec());
+                    homeCounted = g_front != 0 || homeMenuInFront();
+                    if (g_front != 0 || !homeCounted) g_homeSec = wallSec();
+                    if (!homeCounted) VI_LOG("[vi2] HOME from an applet: the Home Menu\n");
+                }
+                if (homeCounted) setFront(g_front == 0 ? 1 : 0, wallSec());
                 preferHome = (g_front == 0);
                 
                 // Shown: HOME hides the overlay, and screen0 stays as it is until the route is
@@ -3769,7 +3940,7 @@ namespace {
                         // This process just started (the overlay restarts at every close): a game
                         // already running is not launching. Take the state saved at the last close.
                         firstAppCheck = false;
-                        const FrontFile ff = loadFront();
+                        const FrontFile ff = g_frontSaved = loadFront();
                         if (curApp && ff.pid == curApp)
                             setFront(ff.front, ff.sec);
                         else
@@ -3890,10 +4061,6 @@ namespace {
                 }
             }
             
-            // On Lock Screen off: nothing is drawn on the lock screen and it can't be opened there
-            const bool lockedOut = lockScreenUp(tMs);
-            g_lockedOut.store(lockedOut, std::memory_order_release);
-
             if (g_surface.isReady()) {
                 u64 btns = 0;
                 s32 lx = 0, ly = 0, rx = 0, ry = 0;
@@ -3907,8 +4074,16 @@ namespace {
                 // Held since before the overlay started (it closed the previous one: a Status
                 // Monitor mode, an UltraGB game): not a new press, as on Switch 1, where the
                 // poller clears it. Its buttons are held back until released.
+                // Pressed since that one closed (see g_carry), it is one.
+                bool carried = false;
                 if (!comboSeeded && padRead) {
                     comboSeeded = true;
+                    if (std::exchange(g_carryValid, false)) {
+                        readCarry();
+                        carried = g_carry.pressed;
+                        VI_LOG("[vi2] first look at the controller: combo %s, %s\n", comboNow ? "down" : "up",
+                             carried ? "pressed between the overlays: taken" : "no press between the overlays");
+                    }
                     prevCombo = comboNow;
                     if (comboNow) {
                         mutexLock(&g_stateLock);
@@ -3916,19 +4091,28 @@ namespace {
                         mutexUnlock(&g_stateLock);
                     }
                 }
-                const bool comboEdge = comboNow && !prevCombo;
-                const bool toggleEdge = !lockedOut && (comboEdge || chatHoldEdge);
+                const bool comboEdge = carried || (comboNow && !prevCombo);
+                const bool toggleEdge = comboEdge || chatHoldEdge;
                 prevCombo = comboNow;
+                if (padRead) notePads(userCombo, comboNow);
                 u32 tx = 0, ty = 0;
                 const bool touching = pollTouch(&tx, &ty);
+                if (toggleEdge)
+                    sleepOffUntilMs = 0;
+                if (toggleEdge || inputBlocked)   // (the overlay's own presses don't unlock)
+                    unlockOffMs = 0;
+                else if (sleepBefore == Sleep::Locked && (btns || touching))
+                    unlockOffMs = tMs + kUnlockWaitMs;
                 if (powerMenu) {
                     const bool aDown = (btns & HidNpadButton_A) != 0;
                     const bool bDown = (btns & HidNpadButton_B) != 0;
                     const char* over = nullptr;
                     if (bDown && !qsPrevB)
                         over = "B";
-                    if (aDown && !powerPrevA && !powerMenuEndMs)
-                        powerMenuEndMs = tMs + kPowerMenuEndMs;
+                    if (aDown && !powerPrevA && !powerMenuEndMs) {
+                        powerMenuEndMs  = tMs + kPowerMenuEndMs;
+                        sleepOffUntilMs = tMs + kSleepOffMs;
+                    }
                     
                     // A tap on Close: put down and lifted on it
                     if (touching) {
@@ -3972,11 +4156,7 @@ namespace {
                         closeQs(chatHoldEdge ? "C held" : "open combo");
                 }
                 
-                // On the lock screen (On Lock Screen off) the overlays get no input at all, so
-                // no swipe or touch opens one either
-                if (lockedOut)
-                    publishInput(0, 0, 0, 0, 0, false, false, false, 0, 0);
-                else if (powerMenu)   // (its buttons and touches are the menu's)
+                if (powerMenu)   // (its buttons and touches are the menu's)
                     publishInput(0, 0, 0, 0, 0, false, false, false, 0, 0);
                 else
                     publishInput(btns, lx, ly, rx, ry, toggleEdge, chatHoldEdge && !comboEdge, touching, tx, ty);
@@ -4016,13 +4196,39 @@ namespace {
                 if (powerMenu && sleptSince(qsOpenSec))
                     closeQs("sleep");
             }
-            const bool needDisplay = (ovlVisible || promptShown) && !lockedOut && !qsOpen &&
-                                     tMs >= appLaunchGraceUntil && tMs >= captureUntilMs;
-            if (lockedOut && ovlVisible) {
-                mutexLock(&g_stateLock);
-                g_hidePending = true;   // (shown as the lock screen came up: Tesla hides it)
-                mutexUnlock(&g_stateLock);
+            const bool wanted = ovlVisible || promptShown;
+            Sleep sleep = Sleep::Awake;
+            if (wanted) sleep = sleepState(tMs);
+            else        sleepStateClose();
+            if (sleep != sleepBefore) {
+                if (sleep == Sleep::Asleep && tMs >= sleepOffUntilMs) sleepOffUntilMs = tMs + kSleepOffMs;
+                if (sleep == Sleep::Locked) sleepOffUntilMs = 0;
+                if (sleep == Sleep::Awake && sleepBefore == Sleep::Locked && wanted) {
+                    composedUntilMs = tMs + kUnlockedMs;
+                    sleepOffUntilMs = 0;
+                }
+                unlockOffMs = 0;
+                sleepBefore = sleep;
             }
+            if (unlockOffMs && tMs >= unlockOffMs) {
+                unlockOffMs     = 0;
+                sleepOffUntilMs = tMs + kUnlockOffMs;
+            }
+            // (from the sleep on: back on the screen a moment before the log says awake, the game behind
+            // the overlay flashed before the lock screen)
+            if (composedBefore != (sleep != Sleep::Awake || tMs < composedUntilMs)) {
+                composedBefore = !composedBefore;
+                g_surface.setComposed(composedBefore);
+                nextScreen0Ms = 0;
+            }
+        #if VI_LOGGING
+            if (wanted && sleepOffLogged != (tMs < sleepOffUntilMs)) {
+                sleepOffLogged = !sleepOffLogged;
+                VI_LOG("[vi2] sleep or unlock: %s the screen at %llu ms\n", sleepOffLogged ? "off" : "back on", static_cast<unsigned long long>(tMs));
+            }
+        #endif
+            const bool needDisplay = wanted && (!qsOpen || g_surface.systemUnder()) &&
+                                     tMs >= sleepOffUntilMs && tMs >= appLaunchGraceUntil && tMs >= captureUntilMs;
 
             // Shown: put whatever is really in front behind the overlay. Counting HOME presses
             // alone (preferHome) is wrong after a restart of the overlay (every close) or a
@@ -4111,7 +4317,7 @@ namespace {
             // is read, so nothing held is let go or counted twice.
             const bool layerStuck = needDisplay && stuckSlots >= kStuckSlotLimit &&
                                     tMs - stuckSinceMs >= kStuckSlotMs && tMs >= nextStuckRemakeMs;
-            if (g_surface.isReady() && (presentFails >= kPresentFailLimit || layerStuck)) {
+            if (g_surface.isReady() && sleep != Sleep::Asleep && (presentFails >= kPresentFailLimit || layerStuck)) {
                 VI_LOG("[vi2] %u presents failed, %u buffers not given back in a row: surface made again\n",
                      presentFails, stuckSlots);
                 if (g_surface.isRouteEnabled())
@@ -4196,10 +4402,6 @@ namespace {
                     } else {                     // (1.5 s at most: the glass's first picture takes far less)
                         if (!wallLostMs) wallLostMs = tMs;
                         if (tMs - wallLostMs < 1500) due = false;
-                    }
-                    if (moveHoldUntilMs) {
-                        if (seq == presentedSeq && tMs < moveHoldUntilMs) due = false;
-                        else moveHoldUntilMs = 0;
                     }
                     if (due) {
                         // Still on screen: wait for VI2 to reclaim it (checked again next pass)
@@ -4483,6 +4685,7 @@ namespace {
                     const u64 now = armTicksToNs(armGetSystemTick());
                     if (now >= until) break;
                     if (R_FAILED(waitSingle(waiterForUEvent(&g_frameSubmitted), until - now))) break;
+                    if (g_hostStop.load(std::memory_order_acquire)) break;
                     if (needDisplay) takeEarly();
                 }
             }
@@ -4546,8 +4749,9 @@ namespace {
         s_outsideFailed = screen2Refused();
         cellsAllOpen(armTicksToNs(armGetSystemTick()) / 1000000ULL);
         readSettings();
-        VI_LOG("[vi2] ounce_alpha_gamma = %.2f, ounce_chat_hold_ms = %u, on_lock_screen = %d\n",
-             static_cast<double>(g_alphaGamma), g_chatHoldMs.load(), g_onLockScreen ? 1 : 0);
+        g_surface.setOutsideCaptures(!s_outsideFailed);
+        VI_LOG("[vi2] ounce_alpha_gamma = %.2f, ounce_chat_hold_ms = %u\n",
+             static_cast<double>(g_alphaGamma), g_chatHoldMs.load());
 
         // Block-linear: the strips it is drawn through
         for (u32 i = 0; i < 2; ++i)
@@ -4600,6 +4804,8 @@ namespace {
         ueventCreate(&g_pictureNew, true);
         ueventCreate(&g_pictureUi, true);
         g_hidOk = initOverlayHid();
+        loadCarry();
+        if (g_carryValid) readCarry();   // (HID's samples don't wait for the surface)
         if (R_SUCCEEDED(hidsysInitialize())) {
             g_hidsysOk = true;
             (void)hidsysActivateHomeButton();
@@ -4661,13 +4867,18 @@ namespace {
     // Safe to call twice. Nothing may stay behind: nx-ovlloader keeps this process
     // and hands the same heap to the next overlay.
     void hostStop() {
+        bool ended = false;
         if (g_hostRunning) {
+            VI_LOG("[vi2] closing at %llu ms\n", static_cast<unsigned long long>(armTicksToNs(armGetSystemTick()) / 1000000ull));
             g_hostStop.store(true, std::memory_order_release);
+            ueventSignal(&g_frameSubmitted);   // (it may be asleep)
             threadWaitForExit(&g_hostThread);
             threadClose(&g_hostThread);
             rowWorkerStop();
             g_hostRunning = false;
-            saveFront();   // for the next overlay process (this one ends with the close)
+            if (g_frontSaved.pid != g_frontPid || g_frontSaved.sec != g_frontSec || g_frontSaved.front != g_front)
+                saveFront();   // for the next overlay process (this one ends with the close)
+            ended = true;
         }
         // The buffers go back to the heap below, and the heap to the next overlay: not while the
         // display can still read them (a white frame, now and then, between two overlays)
@@ -4676,6 +4887,19 @@ namespace {
         if (g_surface.leftBehind())
             noteLeftBehind();
         g_surface.releaseMemory();
+        if (ended) {
+            if (std::exchange(g_togglePending, false) || g_carryPress.exchange(false)) g_carry.pressed = 1;
+            readCarry();                 // (and what was pressed since the host thread's last look)
+            if (g_hidOk && g_chatHoldMs) {
+                const u64 nowMs = armTicksToNs(armGetSystemTick()) / 1000000ull;
+                const int n = chatSlotsDown();
+                const bool fresh = n > 0 && !g_chat.down;
+                if (g_chat.look(n, nowMs, g_chatHoldMs, false)) g_carry.pressed = 1;   // (held long enough by now)
+                if (fresh) g_chat.downMs = nowMs - static_cast<u64>(n) * kChatSlotMs;
+            }
+            saveCarry();
+            VI_LOG("[vi2] closed at %llu ms\n", static_cast<unsigned long long>(armTicksToNs(armGetSystemTick()) / 1000000ull));
+        }
         blFree();
         if (g_homeEventOk) {
             eventClose(&g_homeEvent);
@@ -4685,7 +4909,7 @@ namespace {
             eventClose(&g_powerEvent);
             g_powerEventOk = false;
         }
-        lockScreenClose();
+        sleepStateClose();
         if (g_hidsysOk) {
             hidsysExit();
             g_hidsysOk = false;
@@ -5138,13 +5362,11 @@ void uhBackendCoveredCells(uint8_t* covered, uint32_t* sinceMs) {
     mutexUnlock(&s_cellLock);
 }
 
-void uhBackendKeepOutOfCaptures(bool on) { g_wantOutside.store(on, std::memory_order_release); }
+void uhBackendInScreenshots(bool on) { g_inShots.store(on, std::memory_order_release); }
 
 bool uhBackendOutsideCaptures(void) { return g_isOutside.load(std::memory_order_acquire); }
 
-bool uhBackendMovingOutside(void) {
-    return g_wantOutside.load(std::memory_order_acquire) && !g_outsideTried.load(std::memory_order_acquire);
-}
+bool uhBackendOutsideKnown(void) { return g_outsideKnown.load(std::memory_order_acquire); }
 
 uint32_t uhBackendDisplayHz(void) { return g_displayHz.load(std::memory_order_relaxed); }
 
@@ -5333,10 +5555,6 @@ bool uhBackendHidReady(void) {
     return g_hidOk;
 }
 
-bool uhBackendLockScreenUp(void) {
-    return g_lockedOut.load(std::memory_order_acquire);
-}
-
 uint32_t uhBackendSetChatHold(bool on) {
     const u32 ms = on ? g_chatOnMs : 0;
     g_chatHoldMs.store(ms, std::memory_order_release);
@@ -5348,6 +5566,8 @@ void uhBackendLog(const char* msg) {
     viLogLine(msg);
 }
 #endif
+
+void uhBackendCarryPress(void) { g_carryPress.store(true, std::memory_order_release); }
 
 void uhBackendSetNextOverlay(const char* path, const char* args) {
     // nx-ovlloader supports chainloading natively.

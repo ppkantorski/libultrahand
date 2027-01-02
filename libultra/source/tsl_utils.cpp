@@ -712,6 +712,7 @@ namespace ult {
     bool useNotifications = true;
     bool useNotificationsHotkey = true;
     bool useSwitch2Notifications = true;
+    bool useCompactNotifications = false;
     bool useStartupNotification = true;
     bool silenceNotifications = false;
     bool useSoundEffects = true;
@@ -1003,7 +1004,6 @@ namespace ult {
     std::string LABEL_COLORS;
     std::string SWITCH_2_STYLE;
     std::string HIDPI;
-    std::string ON_LOCK_SCREEN;
     std::string UNIFORM_LOGO;
     std::string TEXT_BORDER;
     std::string LIGHT;
@@ -1100,7 +1100,9 @@ namespace ult {
     std::string NOTIFICATION_SETTINGS;
     std::string SILENCE_NOTIFICATIONS;
     std::string STARTUP_NOTIFICATION;
+    std::string COMPACT_SIZE;
     std::string MAX_SLOTS;
+    std::string UNCAPPED;
     std::string API_NOTIFICATIONS;
     std::string API_TOGGLE_HOTKEY;
     std::string DISMISS_NOTIFICATION;

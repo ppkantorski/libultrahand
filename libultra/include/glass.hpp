@@ -191,6 +191,10 @@ namespace ult::glass {
     // leaves those two keys alone (the file holds the last saved value, not the one sliding).
     void noteSettingEdit();
     void wakeForShow(u64 nowNs);                   // start capturing at once (glass will be drawn)
+#ifdef __SWITCH2__
+    void warmUp();                                 // about to be shown: the capture is opened meanwhile
+    void quitSoon();                               // about to close: the worker ends meanwhile (shutdown() joins it)
+#endif
     void setWantCapture(bool on);                  // render loop, every frame (wakes the worker on false -> true)
     void screenChanged();                          // HOME button pressed: check what's on screen soon
     void screenChanged(bool staysShown);           // the same, and whether the overlay stays on screen

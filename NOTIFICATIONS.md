@@ -42,7 +42,7 @@ dismisses it), Ultrahand deletes its file.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `text` | string | (required) | The body. `\n` starts a new line. |
+| `text` | string | (required) | The body. `\n` starts a new line. Words can have a color: see below. |
 | `title` | string | none | A bold first line. With a title, text is left-aligned by default. |
 | `font_size` | number | 26, or 24 with a title | 8 to 48. |
 | `duration` | number (ms) | 4000 | 500 to 30000. `0` keeps it up until dismissed. A live (`update`) one counts it from its final text. |
@@ -58,6 +58,24 @@ dismisses it), Ultrahand deletes its file.
 
 Booleans may also be written as the strings `"true"` / `"false"`. Unknown keys are ignored, so
 an Ultrahand before 2.7.0 simply shows a notification with `update` or `scroll` as a normal, static one.
+
+### Colors in `text` and `title`
+
+**New in 2.7.3.** `{#RRGGBB}` or `{#name}` starts a color. It lasts until the next color, `{/}` (back to the
+theme's color) or the end of the text, over line breaks too:
+
+```json
+{"title":"{#green}Backup{/} complete", "text":"Saved {#FFAA00}12 files{/} to the SD card"}
+```
+
+- Names: `green`, `red`, `blue`, `yellow`, `orange`, `pink`, `purple`, `white`, or a color of the user's
+  theme: `text`, `info`, `header`, `warning`, `section`, `on_value`, `off_value`, `healthy_ram`, `neutral_ram`,
+  `bad_ram`.
+- It works the same in `tsl::notification->show(...)`, live notifications and Ultrahand's `notify` command.
+- Colors don't nest: a new one replaces the one before it, and `{/}` always goes back to the theme's.
+- Anything else in braces is shown as it is written. So is a color tag, by an overlay built with a
+  libultrahand before 2.7.3.
+- The word "Ultrahand" is drawn as the logo, in the theme's logo colors, unless it has a color.
 
 ## 3. Icon and mute flag
 

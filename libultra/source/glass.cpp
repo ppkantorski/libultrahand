@@ -7628,8 +7628,8 @@ namespace ult::glass {
 
 #ifdef __SWITCH2__
     // ── Switch 2 ─────────────────────────────────────────────────────────────────
-    // The overlay is put on a screen layer the compositor's pictures leave out (the backend's
-    // uhBackendKeepOutOfCaptures), so each picture is the screen behind it, as it is: read as a
+    // The overlay is on a screen layer the compositor's pictures leave out (the backend's
+    // uhBackendOutsideCaptures), so each picture is the screen behind it, as it is: read as a
     // whole, at the screen's rate, as on Switch 1.
     // Where that layer can't be had (ounceOutside false) the overlay is in the pictures, and what is
     // behind it can't be read while it shows. Then: the first picture of a showing is taken before
@@ -7881,6 +7881,8 @@ namespace ult::glass {
         return true;
     }
 
+    std::atomic<bool> s_warm{false};         // see warmUp()
+
     static void ounceWorkerMain(void*) {
         const auto nap = [](u64 ns) { waitSingle(waiterForUEvent(&s_wake), ns); };
         Live* const v = s_live;                            // (kept until the worker has been joined)
@@ -7897,6 +7899,11 @@ namespace ult::glass {
         u64 movedNs = 0;                                   // the overlay's place changed last
         u8  madeBlur = 0;
         u64 hiddenNs = 0, lastTakeNs = 0;
+        // About to be shown (warmUp): pictures of the whole screen meanwhile, for a second at most, so
+        // the showing starts with one that is there already
+        constexpr u32 kWarmSession = ~0u;
+        constexpr u64 kWarmNs = 1'000'000'000ULL, kWarmGapNs = 40'000'000ULL, kWarmAgeNs = 100'000'000ULL;
+        u64 warmUntil = 0, warmNs = 0;                     // warmNs: when the one in v->small was taken
         // Whether the pictures leave the overlay out: as the backend says, then as they show
         int  outsideIs = -1, votes = 0;
         u32  checks = 0;
@@ -7930,6 +7937,23 @@ namespace ult::glass {
                 if (!hiddenNs) hiddenNs = now;
                 if (cap.isOpen() && (sleeping || now - hiddenNs > kKeepOpenNs)) cap.close();
                 if (sleeping) s_sleepQuiet.store(true, std::memory_order_release);
+                if (s_warm.exchange(false, std::memory_order_acq_rel)) warmUntil = now + kWarmNs;
+                if (!sleeping && now < warmUntil) {
+                    // (a session's first picture can be an old one)
+                    bool ok = cap.isOpen() || (cap.open() && cap.take());
+                    if (ok && uhBackendOutsideCaptures()) {
+                        ok = readBehind(cap, *v, kWarmSession, 0, kSrcW, 0, kSrcH);
+                        if (ok) warmNs = ult::nowNs();
+                    }
+                    if (ok) {
+                        lastTakeNs = ult::nowNs();
+                        if (!s_wantCapture.load(std::memory_order_acquire)) nap(kWarmGapNs);
+                    } else {
+                        cap.close();                       // (tried again once shown)
+                        warmUntil = warmNs = 0;
+                    }
+                    continue;
+                }
                 nap(100'000'000ULL);
                 continue;
             }
@@ -7937,11 +7961,15 @@ namespace ult::glass {
 
             const u32 session = s_session.load(std::memory_order_acquire);
             if (s_noStillFor.load(std::memory_order_acquire) == session) { nap(100'000'000ULL); continue; }
-            if (uhBackendMovingOutside()) { nap(4'000'000ULL); continue; }   // (just switched on: once the overlay is out of the way)
+            if (!uhBackendOutsideKnown()) { nap(4'000'000ULL); continue; }   // (just started)
 
             const u64 t0 = ult::nowNs();
             bool ok = cap.isOpen(), took = false;
-            if (!ok) {
+            const bool ready = ok && warmNs && t0 - warmNs < kWarmAgeNs && uhBackendOutsideCaptures() && outsideIs != 0;
+            warmUntil = 0;
+            if (ready) {
+                // (the one taken while the page was built)
+            } else if (!ok) {
                 ok = cap.open() && cap.take();             // a session's first picture can be an old one
             } else if (t0 - lastTakeNs > 200'000'000ULL) {
                 ok = cap.take();                           // ... and so can the first after a pause
@@ -7963,7 +7991,13 @@ namespace ult::glass {
                     r0 = r0 > room ? r0 - room : 0; r1 = std::min(r1 + room, kSrcH);
                 }
                 if (ok && outside) {
-                    ok = took = readBehind(cap, *v, session, c0, c1, r0, r1);
+                    if (ready) {
+                        v->session = session;
+                        took = true;
+                    } else {
+                        warmNs = 0;
+                        ok = took = readBehind(cap, *v, session, c0, c1, r0, r1);
+                    }
                     if (ok && outsideIs < 0 && t0 - s_showNs.load(std::memory_order_acquire) > 500'000'000ULL &&
                         uhBackendOwnCells(true, v->own)) {
                         uhBackendCoveredCells(v->overB, v->sinceB);
@@ -8021,6 +8055,7 @@ namespace ult::glass {
                 continue;
             }
             fails = 0;
+            warmNs = 0;
             // Nothing readable yet (just put on screen, or all of it covered): what was there last, if recent
             if (!took && !v->session) { nap(4'000'000ULL); continue; }
 
@@ -8161,7 +8196,8 @@ namespace ult::glass {
         }
         cap.close();
         std::free(under);
-        s_running.store(false, std::memory_order_release);
+        s_sleepQuiet.store(true, std::memory_order_release);
+        // (s_running stays set until shutdown() has joined it: it may end well before, see quitSoon)
     }
 
     bool holdForStill(u64 nowNs) {
@@ -8541,6 +8577,20 @@ namespace ult::glass {
         s_wantCapture.store(true, std::memory_order_release);
         if (s_wakeInit) ueventSignal(&s_wake);
     }
+
+#ifdef __SWITCH2__
+    void warmUp() {
+        s_warm.store(true, std::memory_order_release);
+        ensureRunning();
+        if (s_wakeInit) ueventSignal(&s_wake);
+    }
+
+    void quitSoon() {
+        s_wantCapture.store(false, std::memory_order_release);
+        s_quit.store(true, std::memory_order_release);
+        if (s_wakeInit) ueventSignal(&s_wake);
+    }
+#endif
 
     void screenChanged() {
         s_screenEvtNs.store(ult::nowNs(), std::memory_order_release);

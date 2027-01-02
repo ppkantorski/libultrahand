@@ -156,6 +156,7 @@ namespace ult {
     extern bool useNotifications;
     extern bool useNotificationsHotkey;
     extern bool useSwitch2Notifications;
+    extern bool useCompactNotifications;   // (with Switch 2 style)
     extern bool useStartupNotification;
     extern bool silenceNotifications;
     extern bool useSoundEffects;
@@ -465,7 +466,6 @@ namespace ult {
     extern std::string LABEL_COLORS;
     extern std::string SWITCH_2_STYLE;
     extern std::string HIDPI;
-    extern std::string ON_LOCK_SCREEN;
     extern std::string UNIFORM_LOGO;
     extern std::string TEXT_BORDER;
     extern std::string LIGHT;
@@ -565,7 +565,9 @@ namespace ult {
     extern std::string NOTIFICATION_SETTINGS;
     extern std::string SILENCE_NOTIFICATIONS;
     extern std::string STARTUP_NOTIFICATION;
+    extern std::string COMPACT_SIZE;
     extern std::string MAX_SLOTS;
+    extern std::string UNCAPPED;
     extern std::string API_NOTIFICATIONS;
     extern std::string API_TOGGLE_HOTKEY;
     extern std::string DISMISS_NOTIFICATION;
