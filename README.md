@@ -57,10 +57,10 @@ An enhanced fork of [**libtesla**](https://github.com/WerWolv/libtesla) (origina
 - Multi-slot toast notification system (as many as fit on the screen: 8, or 9 in the compact size)
 - JSON-based API notifications written to `/config/ultrahand/notifications/` by any app
 - Optional notification icons (any square RGBA8888 from 8 to 128 px, shown in a 50×50 box; in full 8-bit colour when the full-colour layer is on, and at screen resolution on Switch 2), titles, timestamps, duration, alignment, and font size
-- Colored words in the text and title: `{#green}Done{/}`, by name, theme color or `{#RRGGBB}`
+- Colored, bold and italic words in the text and title: `{#green}Done{/}`, by name, theme color, `{#RRGGBB}` or `{#RGB}`, `{$bold}` and `{$italic}`. Category headers, list items and track bars take them too
 - Per-app notification filtering via flag files; API toggle hotkey for live enable/disable
 - `tsl::notification->show` and `tsl::notification->showNow` for queued and immediate display
-- Optional Switch 2 style notifications with their own outline color (`notification_border_color`), also at about the size of the system's own (Compact Size)
+- Optional Switch 2 style notifications with their own outline color (`notification_border_color`), also at about the size of the system's own (Compact Size, on by default on Switch 2)
 - Live notifications that change in place while shown, e.g. progress: `.notify` files with `"update": true` (or `ult::LiveNotification`), carried across overlays; or directly in an overlay with `tsl::notification->showLive` / `updateLive` / `finishLive` / `dismissLive`
 - Scrolling lines (`"scroll": true`): a line too wide slides sideways instead of wrapping
 - Full `.notify` file reference for any homebrew: [NOTIFICATIONS.md](NOTIFICATIONS.md)

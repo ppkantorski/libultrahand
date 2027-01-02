@@ -384,7 +384,7 @@ const char* getThemeDefault(const char* key) {
 
 
 bool isValidHexColor(std::string_view s) {
-    if (s.size() != 6) return false;
+    if (s.size() != 6 && s.size() != 3) return false;
     for (char c : s) if (!isxdigit(c)) return false;
     return true;
 }
@@ -407,48 +407,94 @@ bool getNamedColor(std::string_view name, Color& color) {
 }
 
 
-// The tag at s: its length (0: not one) and its color (0: "{/}")
-static size_t colorTag(const char* s, u32& rgba) {
-    rgba = 0;
-    if (s[1] == '/' && s[2] == '}') return 3;
-    if (s[1] != '#') return 0;
+size_t readTextTag(const char* s, TextStyle& style) {
+    if (s[0] != '{') return 0;
+    if (s[1] == '/' && s[2] == '}') { style = TextStyle{}; return 3; }
+    if (s[1] != '#' && s[1] != '$') return 0;
     const std::string_view name(s + 2, strcspn(s + 2, "{}"));
     if (s[2 + name.size()] != '}') return 0;
     Color color;
-    if (isValidHexColor(name))
-        rgba = __builtin_bswap32(static_cast<u32>(strtoul(s + 2, nullptr, 16)) << 8 | 0xFFu);
-    else if (getNamedColor(name, color))
-        rgba = px8::expand(color.rgba) | 0xFF000000u;
-    else
+    if (s[1] == '$') {
+        if (name == "bold")        style.bold   = true;
+        else if (name == "italic") style.italic = true;
+        else return 0;
+    } else if (isValidHexColor(name)) {
+        style.rgba = name.size() == 3 ? px8::expand(RGB888(std::string(name)).rgba)
+                                      : __builtin_bswap32(static_cast<u32>(strtoul(s + 2, nullptr, 16)) << 8 | 0xFFu);
+    } else if (getNamedColor(name, color)) {
+        style.rgba = px8::expand(color.rgba) | 0xFF000000u;
+    } else {
         return 0;
+    }
     return name.size() + 3;
 }
 
-ColorText::ColorText(const std::string& src)
-    : tagged(src.find("{#") != std::string::npos), text(tagged ? plain : src) {
-    if (!tagged) return;
-    u32 color;
-    for (const char* p = src.c_str(); *p;) {
-        const size_t len = (*p == '{') ? colorTag(p, color) : 0;
-        if (len && (color || !marks.empty())) {   // ("{/}" before any color is text)
-            marks.push_back({color, static_cast<u32>(plain.size()), 0, 0, 0, 0, false});
-            p += len;
-        } else {
-            plain += *p++;
+// Calls run(start, length, style) for each part of a text between its tags
+template <typename Run>
+static void forEachTextRun(const std::string& text, Run&& run) {
+    TextStyle style;
+    bool tagged = false;
+    const char* start = text.c_str();
+    const char* p = start;
+    while (*p) {
+        TextStyle next = style;
+        const size_t len = (*p == '{') ? readTextTag(p, next) : 0;
+        if (!len || (p[1] == '/' && !tagged)) { ++p; continue; }
+        if (p != start) run(start, static_cast<size_t>(p - start), style);
+        tagged = true;
+        style  = next;
+        start  = p += len;
+    }
+    if (p != start) run(start, static_cast<size_t>(p - start), style);
+}
+
+std::string stripTextTags(const std::string& text) {
+    if (text.find('{') == std::string::npos) return text;
+    std::string plain;
+    plain.reserve(text.size());
+    forEachTextRun(text, [&](const char* start, size_t len, const TextStyle&) { plain.append(start, len); });
+    return plain;
+}
+
+void carryTextTags(const std::string& text, std::string* lines, size_t count) {
+    if (text.find('{') == std::string::npos) return;
+    const char* p = text.c_str();
+    std::string on, passed, tagged;   // the tags that are on; those just passed; the line with its tags
+    bool any = false;
+    for (size_t i = 0; i < count; ++i) {
+        tagged = on;
+        for (const char c : lines[i]) {
+            if (c != ' ') {
+                // The text's next character, past tags, spaces and line breaks. Another one than c was
+                // added by the wrapping ("-", "...", an indent): it keeps the style before it.
+                const char* q = p;
+                TextStyle style;
+                bool anyNow = any;
+                passed.clear();
+                for (;;) {
+                    const size_t len = readTextTag(q, style);
+                    if (len && (q[1] != '/' || anyNow)) {
+                        // (an end with nothing on would be text at a line's start)
+                        if (q[1] != '/' || !on.empty() || !passed.empty()) passed.append(q, len);
+                        q += len;
+                        anyNow = true;
+                    } else if (q[0] == '\\' && q[1] == 'n') q += 2;
+                    else if (*q == ' ' || *q == '\n') ++q;
+                    else break;
+                }
+                if (*q == c) {
+                    p   = q + 1;
+                    any = anyNow;
+                    tagged += passed;
+                    on     += passed;
+                    if (const size_t end = on.rfind("{/}"); end != std::string::npos) on.erase(0, end + 3);
+                }
+            }
+            tagged += c;
         }
+        lines[i] = tagged;
     }
 }
-
-void ColorText::advance(char c) {
-    for (;; ++at) {
-        if (plain[at] == '\\' && plain[at + 1] == 'n') ++at;
-        else if (plain[at] != ' ' && plain[at] != '\n') break;
-    }
-    if (at >= plain.size() || plain[at] != c) return;
-    for (; next < marks.size() && marks[next].start <= at; ++next) rgba = marks[next].rgba;
-    ++at;
-}
-
 
 // ---------------------------------------------------------------------------
 // initializeThemeVars
@@ -704,6 +750,70 @@ namespace gfx {
         maxWidth = std::max(currentLineWidth, maxWidth);
         return static_cast<float>(maxWidth);
     }
+// Each part between the tags is a drawString of its own, in its color and style
+std::pair<s32, s32> Renderer::drawTextRuns(const std::string& text, s32 x, s32 y, u32 fontSize, Color defaultColor,
+                                           const Color* specialColor, const std::vector<std::string>* specialSymbols,
+                                           bool highlight, bool notification, bool draw) {
+    const s32 startX = x;
+    s32  height = 0;
+    bool inside = false;   // (highlight) in parentheses
+    std::string part;
+
+    const auto drawPart = [&](const Color& color, bool plain) {
+        const auto size = drawString(part, false, x, y, fontSize, color, 0, draw, plain ? specialColor : nullptr,
+                                     plain ? specialSymbols : nullptr, plain && highlight ? '(' : 0,
+                                     plain && highlight ? ')' : 0, notification);
+        x += size.first;
+        height = std::max(height, size.second);
+    };
+
+    forEachTextRun(text, [&](const char* start, size_t len, const TextStyle& style) {
+        part.assign(start, len);
+        const size_t closing = highlight ? part.find_last_of("()") : std::string::npos;
+        const bool insideAfter = closing == std::string::npos ? inside : part[closing] == '(';
+        const bool outlineWas = s_glyphOutline;
+        s_glyphOutline = outlineWas || style.bold;
+        s_glyphItalic  = style.italic;
+        if (style.rgba) {
+            // (8 bits where the frame has them, else the nearest Color)
+            Color color(px8::nearest4(style.rgba));
+            color.a = defaultColor.a;
+            const FullColor full((style.rgba & 0xFFFFFFu) | (color.a * 17u) << 24);
+            withFullColor(full, [&](const Color&) { drawPart(color, false); });
+        } else {
+            if (inside) {   // the parentheses were opened before the tag
+                const size_t end = std::min(part.find(')'), part.size());
+                const std::string rest = part.substr(end);
+                part.resize(end);
+                drawPart(*specialColor, false);
+                part = rest;
+            }
+            const std::string& name = ult::CAPITAL_ULTRAHAND_PROJECT_NAME;
+            for (size_t at; notification && (at = part.find(name)) != std::string::npos;) {
+                const std::string rest = part.substr(at + name.size());
+                part.resize(at);
+                drawPart(defaultColor, true);
+                part = name;
+                if (draw) {
+                    Color ultra = logoColor1, hand = ult::useUniformLogo ? logoColor1 : logoColor2;
+                    ultra.a = hand.a = defaultColor.a;
+                    x = elm::drawDynamicUltraText(this, x, y, fontSize, ultra, true);
+                    part = ult::SPLIT_PROJECT_NAME_2;
+                    drawPart(hand, false);
+                } else {
+                    drawPart(defaultColor, false);
+                }
+                part = rest;
+            }
+            drawPart(defaultColor, true);
+        }
+        inside = insideAfter;
+        s_glyphOutline = outlineWas;
+        s_glyphItalic  = false;
+    });
+    return {x - startX, height};
+}
+
 }
 
 namespace hlp {
@@ -1011,7 +1121,7 @@ namespace impl {
         ult::useNotifications       = getBool("notifications",        true);
         ult::useNotificationsHotkey = getBool("notifications_hotkey", true);
         ult::useSwitch2Notifications = getBool("notifications_switch_2_style", true);
-        ult::useCompactNotifications = getBool("notifications_compact_size",   false);
+        ult::useCompactNotifications = getBool("notifications_compact_size",   ult::COMPACT_NOTIFICATIONS_DEFAULT);
         ult::silenceNotifications   = getBool("silence_notifications");
         ult::useSoundEffects        = getBool("sound_effects",        true);
         // Haptics default to the pre-2.6.0 "haptic_feedback" value (otherwise button off, touch on)
@@ -1034,11 +1144,11 @@ namespace impl {
         ult::useTextBorder          = getBool("text_border",          true);
         ult::useOpaqueScreenshots   = getBool("opaque_screenshots",   true);
     
-        // max_notifications — default to 8 so it's always clamped correctly
+        // max_notifications — uncapped by default
         {
-            const std::string maxStr = getStr("max_notifications", "8");
+            const std::string maxStr = getStr("max_notifications");
             const int cap = tsl::NotificationPrompt::MAX_VISIBLE;
-            tsl::maxNotifications = std::max(1, std::min(ult::stoi(maxStr), cap));
+            tsl::maxNotifications = maxStr.empty() ? cap : std::max(1, std::min(ult::stoi(maxStr), cap));
         }
 
         // swipe_offset — optional deadzone calibration for swipe-to-open.
@@ -1113,7 +1223,7 @@ namespace impl {
 }
 
 // Max notifications (Max Slots; NotificationPrompt::MAX_VISIBLE: uncapped)
-int maxNotifications = 8;
+int maxNotifications = NotificationPrompt::MAX_VISIBLE;
 
 
 
@@ -1904,90 +2014,6 @@ static s32 scrollOffset(u64 ns, s32 loopW) {
 // The gap between a scrolling line and its copy: 8 spaces, as a list item's
 static constexpr const char* kScrollGap = "        ";
 
-// Cuts a line into pieces where its color changes and around the logo's name. Called once per text
-// (see linesOk); a line that is all in the theme's color gets none.
-void NotificationPrompt::addPieces(gfx::Renderer* renderer, const Slot& slot, ColorText& colors, u8 index,
-                                   u32 fontSize) {
-    const std::string& line = slot.lines[index];
-    const std::string& name = ult::CAPITAL_ULTRAHAND_PROJECT_NAME;
-    const bool marked = !colors.marks.empty();
-    if (!marked && line.find(name) == std::string::npos) return;
-
-    const size_t first = slot.pieces.size();
-    size_t start = 0;
-    s32    x     = 0;
-    u32    rgba  = colors.rgba;
-    const auto add = [&](size_t end, bool logo) {
-        if (end == start) return;
-        const s32 w = renderer->getNotificationTextDimensions(line.substr(start, end - start), false, fontSize).first;
-        slot.pieces.push_back({rgba, static_cast<u32>(start), static_cast<u32>(end - start), x, w, index, logo});
-        x += w;
-        start = end;
-    };
-    for (size_t i = 0; i < line.size(); ++i) {
-        if (line[i] == ' ') continue;
-        if (marked) {
-            colors.advance(line[i]);
-            if (colors.rgba != rgba) {
-                add(i, false);
-                rgba = colors.rgba;
-            }
-        }
-        // (a color on it, or from inside it, wins over the logo)
-        if (!rgba && line[i] == name[0] && line.compare(i, name.size(), name) == 0 &&
-            (colors.next >= colors.marks.size() || colors.marks[colors.next].start >= colors.at - 1 + name.size())) {
-            add(i, false);
-            add(i + name.size(), true);
-            if (marked) colors.at += name.size() - 1;
-            i += name.size() - 1;
-        }
-    }
-    add(line.size(), false);
-
-    if (slot.pieces.size() == first + 1 && !slot.pieces[first].rgba && !slot.pieces[first].special)
-        slot.pieces.pop_back();
-}
-
-s32 NotificationPrompt::lineWidth(gfx::Renderer* renderer, const Slot& slot, u8 index, u32 fontSize) {
-    s32 w = -1;
-    for (const TextPiece& p : slot.pieces)
-        if (p.line == index) w = p.x + p.w;
-    return w >= 0 ? w : renderer->getNotificationTextDimensions(slot.lines[index], false, fontSize).first;
-}
-
-void NotificationPrompt::drawLine(gfx::Renderer* renderer, const Slot& slot, u8 index, s32 x, s32 y, u32 fontSize,
-                                  Color textColor, float fadeAlpha) {
-    const std::string& line = slot.lines[index];
-    std::string part;
-    const auto fc = [&](const Color& c) { return renderer->a2(applyAlpha(c, fadeAlpha)); };
-    const auto drawPlain = [&](const std::string& text, s32 textX) {
-        const Color separator = fc(separatorColor);
-        renderer->drawNotificationString(text, false, textX, y, fontSize, textColor,
-            0, true, &separator, &s_dividerSpecialChars);
-    };
-    bool whole = true;
-    for (const TextPiece& p : slot.pieces) {
-        if (p.line != index) continue;
-        whole = false;
-        const s32 pieceX = x + p.x;
-        part.assign(line, p.start, p.len);
-        if (p.special) {
-            const s32 handX = elm::drawDynamicUltraText(renderer, pieceX, y, fontSize, fc(logoColor1), true);
-            renderer->drawNotificationString(ult::SPLIT_PROJECT_NAME_2, false, handX, y, fontSize,
-                fc(ult::useUniformLogo ? logoColor1 : logoColor2));
-        } else if (p.rgba) {
-            // (8 bits where the frame has them, else the nearest Color)
-            const Color color = fc(Color(px8::nearest4(p.rgba)));
-            renderer->withFullColor(FullColor((p.rgba & 0xFFFFFFu) | (color.a * 17u) << 24), [&](const Color&) {
-                renderer->drawNotificationString(part, false, pieceX, y, fontSize, color);
-            });
-        } else {
-            drawPlain(part, pieceX);
-        }
-    }
-    if (whole) drawPlain(line, x);
-}
-
 NotificationPrompt::Lines
 NotificationPrompt::getWrappedLines(const std::string& text, float pixelWidth,
                                     size_t fontSize, u8 maxLines,
@@ -2061,7 +2087,7 @@ s32 NotificationPrompt::measureHeight(const Slot& slot) const {
 
     // "scroll": one line per line of the text, however wide (drawSlot scrolls the wide ones)
     if (slot.data.scroll) wrapW = kNoWrapWidth;
-    const Lines lines = getWrappedLines(ColorText(slot.data.text).text, wrapW,
+    const Lines lines = getWrappedLines(stripTextTags(slot.data.text), wrapW,
                                         slotFont(slot, slot.data.fontSize), wrapMax, slot.data.splitType);
     return heightOf(slot, lines.count);
 }
@@ -2198,6 +2224,10 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
     const Color fadeTimeColor   = fc(notificationTimeColor);
     const Color fadedEdgeColor  = fc(edgeSeparatorColor);
     const Color fadedBorderColor = fc(notificationBorderColor);
+    const Color fadedSeparatorColor = fc(separatorColor);
+    const auto drawText = [&](const std::string& text, s32 textX, s32 textY, u32 size, const Color& color) {
+        renderer->drawTaggedString(text, textX, textY, size, color, &fadedSeparatorColor, &s_dividerSpecialChars, false, true);
+    };
 
     // ── Layout geometry ──────────────────────────────────────────────────────
     const s32 width     = slotWidth(slot);
@@ -2229,34 +2259,27 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
         // alignment box (titleInnerWf) itself is left untouched.
         const float titleWrapWf = titleInnerWf - NOTIF_WRAP_MARGIN;
         if (!linesKept) {
-            ColorText colors(slot.data.text);
+            const std::string plain = stripTextTags(slot.data.text);
             if (slot.data.scroll) {
-                lines = getWrappedLines(colors.text, kNoWrapWidth, fontSize, 4, slot.data.splitType);
+                lines = getWrappedLines(plain, kNoWrapWidth, fontSize, 4, slot.data.splitType);
             } else {
-                lines = getWrappedLines(colors.text, titleWrapWf, fontSize, 5, slot.data.splitType);
+                lines = getWrappedLines(plain, titleWrapWf, fontSize, 5, slot.data.splitType);
                 applyEllipsis(lines, 4, titleWrapWf, fontSize, renderer);
             }
-            slot.pieces.clear();
-            for (u8 li = 0; li < lines.count; ++li)
-                addPieces(renderer, slot, colors, li, fontSize);
-            ColorText title(slot.data.title);
-            lines.buf[TITLE_LINE] = title.text;
-            addPieces(renderer, slot, title, TITLE_LINE, titleFont);
+            carryTextTags(slot.data.text, lines.buf, lines.count);
         }
         effectiveHeight = heightOf(slot, lines.count);
     } else if (!slot.data.text.empty() && g.textAreaW > 0) {
         const float bodyWrapWf = static_cast<float>(g.textAreaW - 4 - NOTIF_WRAP_MARGIN);
         if (!linesKept) {
-            ColorText colors(slot.data.text);
+            const std::string plain = stripTextTags(slot.data.text);
             if (slot.data.scroll) {
-                lines = getWrappedLines(colors.text, kNoWrapWidth, fontSize, 9, slot.data.splitType);
+                lines = getWrappedLines(plain, kNoWrapWidth, fontSize, 9, slot.data.splitType);
             } else {
-                lines = getWrappedLines(colors.text, bodyWrapWf, fontSize, 9, slot.data.splitType);
+                lines = getWrappedLines(plain, bodyWrapWf, fontSize, 9, slot.data.splitType);
                 applyEllipsis(lines, 8, bodyWrapWf, fontSize, renderer);
             }
-            slot.pieces.clear();
-            for (u8 li = 0; li < lines.count; ++li)
-                addPieces(renderer, slot, colors, li, fontSize);
+            carryTextTags(slot.data.text, lines.buf, lines.count);
         }
         effectiveHeight = heightOf(slot, lines.count);
     }
@@ -2344,7 +2367,7 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
             const s32 titleY   = originY + titleFm.ascent - 3 + 1;
             const s32 messageY = originY + titleFm.lineHeight + LINE_GAP + messageFm.ascent + 1+2;
 
-            drawLine(renderer, slot, TITLE_LINE, titleTextAreaX, titleY, titleFont, fadedTitleColor, fadeAlpha);
+            drawText(slot.data.title, titleTextAreaX, titleY, titleFont, fadedTitleColor);
 
             if (slot.data.showTime && slot.data.timestamp[0] != '\0') {
                 const s32 tsW = renderer->getNotificationTextDimensions(
@@ -2361,7 +2384,7 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
             for (s32 li = 0; li < lineCount; ++li) {
                 // "scroll": a line wider than the text area, drawn in it, moving
                 if (slot.data.scroll) {
-                    const s32 lw = lineWidth(renderer, slot, li, fontSize);
+                    const s32 lw = renderer->getTaggedDimensions(lines[li], fontSize, true).first;
                     if (lw > scrollW) {
                         const s32 lineY = messageY + li * lineStep;
                         renderer->enableScissoring(static_cast<u32>(std::max(0, titleTextAreaX)),
@@ -2370,9 +2393,9 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
                                                    static_cast<u32>(messageFm.lineHeight + 6));
                         const s32 loopW = lw + renderer->getNotificationTextDimensions(kScrollGap, false, fontSize).first;
                         const s32 x = titleTextAreaX - scrollOffset(ult::nowNs() - slot.data.arrivalNs, loopW);
-                        drawLine(renderer, slot, li, x, lineY, fontSize, fadedTextColor, fadeAlpha);
+                        drawText(lines[li], x, lineY, fontSize, fadedTextColor);
                         if (x + loopW < titleTextAreaX + scrollW)   // its copy, coming in
-                            drawLine(renderer, slot, li, x + loopW, lineY, fontSize, fadedTextColor, fadeAlpha);
+                            drawText(lines[li], x + loopW, lineY, fontSize, fadedTextColor);
                         renderer->disableScissoring();
                         continue;
                     }
@@ -2381,12 +2404,12 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
                 if (alignment == Alignment::Left) {
                     msgX = titleTextAreaX;
                 } else {
-                    const s32 lw = lineWidth(renderer, slot, li, fontSize);
+                    const s32 lw = renderer->getTaggedDimensions(lines[li], fontSize, true).first;
                     msgX = (alignment == Alignment::Right)
                         ? titleTextAreaX + innerW - lw
                         : titleTextAreaX + (innerW - lw) / 2;
                 }
-                drawLine(renderer, slot, li, msgX, messageY + li * lineStep, fontSize, fadedTextColor, fadeAlpha);
+                drawText(lines[li], msgX, messageY + li * lineStep, fontSize, fadedTextColor);
             }
 
         } else {
@@ -2411,7 +2434,7 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
                 const s32 lineY = startY + li * lineStep;
 
                 const s32 lw = (needsLineWidth || slot.data.scroll)
-                    ? lineWidth(renderer, slot, li, fontSize)
+                    ? renderer->getTaggedDimensions(lines[li], fontSize, true).first
                     : 0;
                 const s32 scrollW = g.textAreaW - 4 - NOTIF_WRAP_MARGIN - padAdjust;
                 if (slot.data.scroll && lw > scrollW) {
@@ -2423,12 +2446,12 @@ void NotificationPrompt::drawSlot(gfx::Renderer* renderer, const Slot& slot,
                                                static_cast<u32>(fm.lineHeight + 6));
                     const s32 loopW = lw + renderer->getNotificationTextDimensions(kScrollGap, false, fontSize).first;
                     const s32 x = left - scrollOffset(ult::nowNs() - slot.data.arrivalNs, loopW);
-                    drawLine(renderer, slot, li, x, lineY, fontSize, fadedTextColor, fadeAlpha);
+                    drawText(lines[li], x, lineY, fontSize, fadedTextColor);
                     if (x + loopW < left + scrollW)   // its copy, coming in
-                        drawLine(renderer, slot, li, x + loopW, lineY, fontSize, fadedTextColor, fadeAlpha);
+                        drawText(lines[li], x + loopW, lineY, fontSize, fadedTextColor);
                     renderer->disableScissoring();
                 } else {
-                    drawLine(renderer, slot, li, alignedX(lw), lineY, fontSize, fadedTextColor, fadeAlpha);
+                    drawText(lines[li], alignedX(lw), lineY, fontSize, fadedTextColor);
                 }
             }
         }

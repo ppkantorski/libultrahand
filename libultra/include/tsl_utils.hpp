@@ -157,6 +157,11 @@ namespace ult {
     extern bool useNotificationsHotkey;
     extern bool useSwitch2Notifications;
     extern bool useCompactNotifications;   // (with Switch 2 style)
+#ifdef __SWITCH2__
+    inline constexpr bool COMPACT_NOTIFICATIONS_DEFAULT = true;
+#else
+    inline constexpr bool COMPACT_NOTIFICATIONS_DEFAULT = false;
+#endif
     extern bool useStartupNotification;
     extern bool silenceNotifications;
     extern bool useSoundEffects;

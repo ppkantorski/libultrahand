@@ -59,22 +59,23 @@ dismisses it), Ultrahand deletes its file.
 Booleans may also be written as the strings `"true"` / `"false"`. Unknown keys are ignored, so
 an Ultrahand before 2.7.0 simply shows a notification with `update` or `scroll` as a normal, static one.
 
-### Colors in `text` and `title`
+### Colors, bold and italic in `text` and `title`
 
-**New in 2.7.3.** `{#RRGGBB}` or `{#name}` starts a color. It lasts until the next color, `{/}` (back to the
-theme's color) or the end of the text, over line breaks too:
+**New in 2.7.3.** `{#RRGGBB}`, `{#RGB}` or `{#name}` starts a color, `{$bold}` and `{$italic}` start a style.
+They last until `{/}` (back to normal text in the theme's color) or the end of the text, over line breaks too:
 
 ```json
-{"title":"{#green}Backup{/} complete", "text":"Saved {#FFAA00}12 files{/} to the SD card"}
+{"title":"{#green}Backup{/} complete", "text":"Saved {#FFAA00}{$bold}12 files{/} to the {$italic}SD card{/}"}
 ```
 
 - Names: `green`, `red`, `blue`, `yellow`, `orange`, `pink`, `purple`, `white`, or a color of the user's
   theme: `text`, `info`, `header`, `warning`, `section`, `on_value`, `off_value`, `healthy_ram`, `neutral_ram`,
   `bad_ram`.
 - It works the same in `tsl::notification->show(...)`, live notifications and Ultrahand's `notify` command.
-- Colors don't nest: a new one replaces the one before it, and `{/}` always goes back to the theme's.
-- Anything else in braces is shown as it is written. So is a color tag, by an overlay built with a
-  libultrahand before 2.7.3.
+- Bold, italic and a color can be on together. A new color replaces the one before it and keeps the style.
+- Nothing nests: `{/}` always ends the color and the styles.
+- Anything else in braces is shown as it is written. So are the tags themselves, by an overlay built
+  with a libultrahand before 2.7.3.
 - The word "Ultrahand" is drawn as the logo, in the theme's logo colors, unless it has a color.
 
 ## 3. Icon and mute flag

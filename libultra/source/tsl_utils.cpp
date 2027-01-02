@@ -712,7 +712,7 @@ namespace ult {
     bool useNotifications = true;
     bool useNotificationsHotkey = true;
     bool useSwitch2Notifications = true;
-    bool useCompactNotifications = false;
+    bool useCompactNotifications = COMPACT_NOTIFICATIONS_DEFAULT;
     bool useStartupNotification = true;
     bool silenceNotifications = false;
     bool useSoundEffects = true;

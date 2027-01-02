@@ -686,18 +686,13 @@ namespace tsl {
         return Color(15, 15 - 15 * f, 0, 0xF);
     }
 
-    // Ultra-fast version - single variable, minimal branching
+    // "RRGGBB" or "RGB", with or without a '#'. Anything else is the default color.
     inline Color RGB888(const std::string& hexColor, size_t alpha = 15, const std::string& defaultHexColor = ult::whiteColor) {
-        const char* h = hexColor.size() == 6 ? hexColor.data() :
-                        hexColor.size() == 7 && hexColor[0] == '#' ? hexColor.data() + 1 :
-                        defaultHexColor.data();
+        const size_t hash = hexColor[0] == '#', digits = hexColor.size() - hash;
+        const char* h = digits == 6 || digits == 3 ? hexColor.data() + hash : defaultHexColor.data();
+        const size_t step = digits == 3 ? 1 : 2;   // (a channel's first digit is all a Color keeps)
         
-        return Color(
-            (ult::hexMap[h[0]] << 4 | ult::hexMap[h[1]]) >> 4,
-            (ult::hexMap[h[2]] << 4 | ult::hexMap[h[3]]) >> 4,
-            (ult::hexMap[h[4]] << 4 | ult::hexMap[h[5]]) >> 4,
-            alpha
-        );
+        return Color(ult::hexMap[h[0]], ult::hexMap[h[step]], ult::hexMap[h[2 * step]], alpha);
     }
     
     inline Color lerpColor(const Color& c1, const Color& c2, float t) {
@@ -1410,33 +1405,22 @@ namespace tsl {
     // "header", "warning", "section", "on_value", ... False if there is none with that name.
     bool getNamedColor(std::string_view name, Color& color);
 
-    // A part of a line that has a color of its own in it (notifications, Ultrahand's tables)
-    struct TextPiece {
-        u32  rgba;         // 8 bits a channel; 0: the text's own color
-        u32  start, len;   // in the line
-        s32  x, w;         // from the line's start (notifications)
-        u32  line;
-        bool special;      // notifications: "Ultrahand", drawn as the logo; tables: in parentheses
+    // Tags in a text: "{#RRGGBB}", "{#RGB}" or "{#name}" (getNamedColor) starts a color, "{$bold}" and
+    // "{$italic}" a style, and "{/}" ends them all. Anything else in braces is text, and so is a "{/}" before any other tag.
+    // Renderer::drawTaggedString draws them.
+    struct TextStyle {
+        u32  rgba   = 0;   // 8 bits a channel; 0: the text's own color
+        bool bold   = false;
+        bool italic = false;
     };
 
-    // Colors in a text: "{#RRGGBB}" or "{#name}" (getNamedColor), up to the next one, "{/}" or the
-    // end. Anything else in braces is text. text: without the tags (one that has none as it is, not
-    // copied); marks: where they were. Lines wrapped from it are then followed with advance().
-    struct ColorText {
-        std::string            plain;
-        std::vector<TextPiece> marks;   // (start and rgba)
-        bool                   tagged;
-        const std::string&     text;
-        size_t at = 0, next = 0;
-        u32    rgba = 0;                // the color at the last character advanced to
-
-        explicit ColorText(const std::string& src);
-        ColorText(const ColorText&) = delete;
-        ColorText& operator=(const ColorText&) = delete;
-        // The lines' next character (not a space) is c. Wrapping drops spaces and line breaks, and
-        // adds "-", "..." and indents, which keep the color before them.
-        void advance(char c);
-    };
+    // The tag at s: its length (0: not one), and the style after it
+    size_t readTextTag(const char* s, TextStyle& style);
+    // The text without its tags
+    std::string stripTextTags(const std::string& text);
+    // Puts a text's tags back into the lines wrapped or cut from it without them. Each line can be
+    // drawn by itself: it starts with what is still on from the line before.
+    void carryTextTags(const std::string& text, std::string* lines, size_t count);
 
     // Defined in tesla.cpp — reads theme INI and populates all color vars above
     void initializeThemeVars();
@@ -1853,7 +1837,7 @@ namespace tsl {
 
         // ── Per-segment translation ───────────────────────────────────────────
         // Translates the pieces of `s` that sit between any of `symbols`
-        // (divider glyphs etc.), leaving the symbols themselves untouched.
+        // (divider glyphs etc.) or tags (readTextTag), leaving those themselves untouched.
         // For each segment the raw form (spaces included, e.g. " Unsafe") is
         // tried first, then the space-trimmed core with the original spacing
         // re-attached.  Identity cache entries (inserted when negative lookups
@@ -1866,8 +1850,8 @@ namespace tsl {
         inline bool translateStringSegments(std::string& s, const std::vector<std::string>& symbols) {
             if (s.empty()) return false;
 
-            // Cheap gate: only bother when a special symbol is present.
-            size_t firstSym = std::string::npos;
+            // Cheap gate: only bother when a special symbol or a tag may be present.
+            size_t firstSym = s.find('{');
             for (const auto& sym : symbols) {
                 if (sym.empty()) continue;
                 const size_t f = s.find(sym);
@@ -1917,6 +1901,10 @@ namespace tsl {
                     const size_t f = s.find(sym, pos);
                     if (f != std::string::npos && f < best) { best = f; bestLen = sym.length(); }
                 }
+                for (size_t f = s.find('{', pos); f < best; f = s.find('{', f + 1)) {
+                    TextStyle style;
+                    if (const size_t len = readTextTag(s.data() + f, style)) { best = f; bestLen = len; }
+                }
                 if (best == std::string::npos) {
                     emitSegment(s.data() + pos, s.size() - pos);
                     break;
@@ -1956,6 +1944,9 @@ namespace tsl {
                 mutable s32 outlineX = 0, outlineY = 0, outlineW = 0, outlineH = 0;
                 // Text Border bitmap, attached on first bordered draw (Renderer::textBorder).
                 mutable std::unique_ptr<const TextBorderBmp> border;
+                // The same letter slanted, built on first use (Renderer::italicGlyph)
+                mutable std::unique_ptr<const Glyph> italic;
+                float slant = 0.0f;                   // (that one's: pixels to the right per pixel up)
         
                 ~Glyph() {
                     if (glyphBmp) {
@@ -1973,7 +1964,7 @@ namespace tsl {
                     , xAdvance(other.xAdvance), glyphBmp(other.glyphBmp)
                     , width(other.width), height(other.height), codepoint(other.codepoint), outlineBmp(other.outlineBmp)
                     , outlineX(other.outlineX), outlineY(other.outlineY), outlineW(other.outlineW), outlineH(other.outlineH)
-                    , border(std::move(other.border)) {
+                    , border(std::move(other.border)), italic(std::move(other.italic)), slant(other.slant) {
                     shiftX = other.shiftX; shiftY = other.shiftY;
                     memcpy(bounds, other.bounds, sizeof(bounds));
                     other.glyphBmp = nullptr;
@@ -1987,6 +1978,8 @@ namespace tsl {
                         outlineBmp   = other.outlineBmp;
                         other.outlineBmp = nullptr;
                         border = std::move(other.border);
+                        italic = std::move(other.italic);
+                        slant  = other.slant;
                         codepoint = other.codepoint;
                         outlineX = other.outlineX; outlineY = other.outlineY;
                         outlineW = other.outlineW; outlineH = other.outlineH;
@@ -2306,12 +2299,12 @@ namespace tsl {
                 return getOrCreateGlyphInternal(character, monospace, fontSize, CacheType::Notification);
             }
         
-            // Frees every cached glyph's Text Border bitmap; the glyphs themselves (and the
+            // Frees every cached glyph's Text Border bitmap, and its slanted copy with it; the glyphs themselves (and the
             // banner logo's own outline) stay cached. Render thread (the only user of borders).
             static void clearTextBorders() {
                 std::unique_lock<std::shared_mutex> lock(s_cacheMutex);
-                for (auto& kv : s_sharedGlyphCache)       if (kv.second) kv.second->border.reset();
-                for (auto& kv : s_notificationGlyphCache) if (kv.second) kv.second->border.reset();
+                for (auto& kv : s_sharedGlyphCache)       if (kv.second) { kv.second->border.reset(); kv.second->italic.reset(); }
+                for (auto& kv : s_notificationGlyphCache) if (kv.second) { kv.second->border.reset(); kv.second->italic.reset(); }
             }
 
             static void clearNotificationCache() {
@@ -2657,6 +2650,7 @@ namespace tsl {
         #endif
             // Draw glyphs with the thin black outline (banner logo only; set around its drawing).
             static inline bool s_glyphOutline = false;
+            static inline bool s_glyphItalic  = false;   // glyphs are drawn slanted (see italicGlyph)
             // Text Border (all text but the banner logo): set per frame in startFrame.
             static inline bool s_textBorder = false;
 
@@ -9090,6 +9084,29 @@ namespace tsl {
                 return drawString(text, monospace, x, y, fontSize, defaultColor, 0, true, &specialColor, &specialSymbols);
             }
             
+            // drawString for the items' texts, which may have tags (see TextStyle). A text without any is
+            // one drawString. highlight: text in parentheses in specialColor (drawStringWithHighlight).
+            // In a notification, "Ultrahand" is drawn as the logo.
+            inline std::pair<s32, s32> drawTaggedString(const std::string& text, const s32 x, const s32 y, const u32 fontSize,
+                                                        const Color& defaultColor,
+                                                        const Color* specialColor = nullptr,
+                                                        const std::vector<std::string>* specialSymbols = nullptr,
+                                                        const bool highlight = false, const bool notification = false,
+                                                        const bool draw = true) {
+                if (text.find('{') != std::string::npos ||
+                    (notification && text.find(ult::CAPITAL_ULTRAHAND_PROJECT_NAME) != std::string::npos)) [[unlikely]]
+                    return drawTextRuns(text, x, y, fontSize, defaultColor, specialColor, specialSymbols, highlight, notification, draw);
+                return drawString(text, false, x, y, fontSize, defaultColor, 0, draw, specialColor, specialSymbols,
+                                  highlight ? '(' : 0, highlight ? ')' : 0, notification);
+            }
+            [[gnu::noinline]] std::pair<s32, s32> drawTextRuns(const std::string& text, s32 x, s32 y, u32 fontSize,
+                                                               Color defaultColor, const Color* specialColor,
+                                                               const std::vector<std::string>* specialSymbols,
+                                                               bool highlight, bool notification, bool draw);
+            inline std::pair<s32, s32> getTaggedDimensions(const std::string& text, const u32 fontSize, const bool notification = false) {
+                return drawTaggedString(text, 0, 0, fontSize, Color{0,0,0,0}, nullptr, nullptr, false, notification, false);
+            }
+
             // Calculate string dimensions without drawing
             inline std::pair<s32, s32> getTextDimensions(const std::string& text, bool monospace, 
                                                          const u32 fontSize, const ssize_t maxWidth = 0) {
@@ -9691,7 +9708,7 @@ namespace tsl {
                             if (dd < m) m = dd;
                         }
                 };
-                auto P = [&](float fx, float fy, float& X, float& Y) { X = fx * sc + ox; Y = oy - fy * sc; };
+                auto P = [&](float fx, float fy, float& X, float& Y) { X = (fx + fy * g->slant) * sc + ox; Y = oy - fy * sc; };
                 float cx = 0, cy = 0;
                 for (int i = 0; i < nv; ++i) {
                     float X, Y; P(v[i].x, v[i].y, X, Y);
@@ -9813,6 +9830,44 @@ namespace tsl {
                 return g->border.get();
             }
 
+            // The letter slanted to the right as an italic (the fonts have none), on its baseline: each row
+            // moved, in between two pixels too, so the slant has no steps. Built the first time it is drawn
+            // and kept with the letter. nullptr: as it is (icons, no memory).
+            static constexpr float kItalicSlant = 0.2f;
+            static const FontManager::Glyph* italicGlyph(const FontManager::Glyph* g) {
+                if (g->italic) return g->italic.get();
+                if (!g->glyphBmp || (g->codepoint >= 0xE000 && g->codepoint < 0xF900)) return nullptr;
+                const s32 top = g->bounds[1], w = g->width, h = g->height;
+                const auto shiftOf = [&](s32 row) { return -(top + row + 0.5f) * kItalicSlant; };
+                const s32 left = static_cast<s32>(std::floor(shiftOf(h - 1)));
+                const s32 W = w + static_cast<s32>(std::ceil(shiftOf(0))) - left;
+                std::unique_ptr<FontManager::Glyph> it(new (std::nothrow) FontManager::Glyph());
+                u8* const bmp = it ? static_cast<u8*>(calloc(static_cast<size_t>(W) * h, 1)) : nullptr;
+                if (!bmp) return nullptr;
+                for (s32 y = 0; y < h; ++y) {
+                    const float shift = shiftOf(y) - left;
+                    const s32 x0 = static_cast<s32>(shift);
+                    const u32 part = static_cast<u32>((shift - x0) * 256.0f);   // of it, the next pixel's
+                    const u8* const src = g->glyphBmp + y * w;
+                    u8* const dst = bmp + y * W + x0;
+                    for (s32 x = 0; x < w; ++x) {
+                        const u32 next = (src[x] * part) >> 8;
+                        dst[x] = static_cast<u8>(dst[x] + src[x] - next);
+                        if (next) dst[x + 1] = static_cast<u8>(next);
+                    }
+                }
+                it->currFont = g->currFont; it->currFontSize = g->currFontSize;
+                it->xAdvance = g->xAdvance; it->codepoint = g->codepoint;
+                it->shiftX = g->shiftX; it->shiftY = g->shiftY;
+                it->slant = kItalicSlant;
+                it->glyphBmp = bmp;
+                it->width = W; it->height = h;
+                it->bounds[0] = g->bounds[0] + left; it->bounds[1] = top;
+                it->bounds[2] = it->bounds[0] + W;   it->bounds[3] = top + h;
+                g->italic = std::move(it);
+                return g->italic.get();
+            }
+
             inline void renderGlyph(const FontManager::Glyph* glyph,
                                     float x, float y,
                                     const Color& color,
@@ -9821,6 +9876,8 @@ namespace tsl {
             #if USING_LIVE_LOGGING_DIRECTIVE
                 DrawTimer drawTimer_{2};
             #endif
+                if (s_glyphItalic) [[unlikely]]
+                    if (const FontManager::Glyph* const it = italicGlyph(glyph)) glyph = it;
                 const s32 xPos = static_cast<s32>(x) + glyph->bounds[0];
                 const s32 yPos = static_cast<s32>(y) + glyph->bounds[1];
                 if (s_glyphOutline) [[unlikely]]
@@ -16057,17 +16114,17 @@ namespace tsl {
                                 : (useClickTextColor ? clickTextColor : selectedTextColor))
                             : (useClickTextColor ? clickTextColor : (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor)));
                 #if IS_LAUNCHER_DIRECTIVE
-                    renderer->drawStringWithColoredSections(m_text_clean, false, specialChars, this->getX() + 19, textBaselineY, 23,
-                        textColor, m_focused ? starColor : selectionStarColor);
+                    renderer->drawTaggedString(m_text_clean, this->getX() + 19, textBaselineY, 23,
+                        textColor, m_focused ? &starColor : &selectionStarColor, &specialChars);
                 #else
                   #if USING_FAVORITES_DIRECTIVE
                     if (fav)
-                        renderer->drawStringWithColoredSections(m_text_clean, false, starChars, this->getX() + 19, textBaselineY, 23,
-                            textColor, m_focused ? starColor : selectionStarColor);
+                        renderer->drawTaggedString(m_text_clean, this->getX() + 19, textBaselineY, 23,
+                            textColor, m_focused ? &starColor : &selectionStarColor, &starChars);
                     else
                   #endif
-                    renderer->drawStringWithColoredSections(m_text_clean, false, specialChars, this->getX() + 19, textBaselineY, 23,
-                        textColor, textSeparatorColor);
+                    renderer->drawTaggedString(m_text_clean, this->getX() + 19, textBaselineY, 23,
+                        textColor, &textSeparatorColor, &specialChars);
                 #endif
                 } else {
                 #if USING_FAVORITES_DIRECTIVE && !IS_LAUNCHER_DIRECTIVE
@@ -16577,14 +16634,14 @@ namespace tsl {
                         // circle's position independent of the label's presence.
                         const std::string label = radioSelectorLabel();
                         const s32 labelWidth = label.empty() ? 0
-                            : static_cast<s32>(renderer->getTextDimensions(label, false, 20).first);
+                            : static_cast<s32>(renderer->getTaggedDimensions(label, 20).first);
                         const s32 gapWidth = label.empty() ? 0
                             : static_cast<s32>(renderer->getTextDimensions("  ", false, 20).first);
                         return labelWidth + gapWidth + diameter + 66;
                     }
                 }
                 return m_value.empty() ? 62
-                                       : (static_cast<s32>(renderer->getTextDimensions(m_value, false, 20).first) + 66);
+                                       : (static_cast<s32>(renderer->getTaggedDimensions(m_value, 20).first) + 66);
             }
 
             // Hook for subclasses whose valueReservedWidth() depends on external/global
@@ -16607,18 +16664,22 @@ namespace tsl {
             void calculateWidths(gfx::Renderer* renderer) {
                 m_maxWidth = getWidth() - valueReservedWidth(renderer);
             
-                const u16 width = renderer->getTextDimensions(m_text_clean, false, 23).first;
+                const u16 width = renderer->getTaggedDimensions(m_text_clean, 23).first;
                 m_flags.m_truncated = width > m_maxWidth + 20;
             
                 if (m_flags.m_truncated) [[unlikely]] {
+                    const std::string plain = stripTextTags(m_text_clean);
+                    const bool tagged = plain.size() != m_text_clean.size();
+
                     m_scrollText.clear();
-                    m_scrollText.reserve(m_text_clean.size() * 2 + 8);
+                    m_scrollText.reserve(m_text_clean.size() * 2 + 8 + 3);
                     
-                    m_scrollText.append(m_text_clean).append("        ");
-                    m_textWidth = renderer->getTextDimensions(m_scrollText, false, 23).first;
+                    m_scrollText.append(m_text_clean).append(tagged ? "{/}        " : "        ");
+                    m_textWidth = renderer->getTaggedDimensions(m_scrollText, 23).first;
                     m_scrollText.append(m_text_clean);
                     
-                    m_ellipsisText = renderer->limitStringLength(m_text_clean, false, 23, m_maxWidth);
+                    m_ellipsisText = renderer->limitStringLength(plain, false, 23, m_maxWidth);
+                    if (tagged) carryTextTags(m_text_clean, &m_ellipsisText, 1);
                 } else {
                     m_textWidth = width;
                 }
@@ -16654,21 +16715,23 @@ namespace tsl {
                     }
                     const gfx::Renderer::TextShift shift(m_scrollOffset);
                 #if IS_LAUNCHER_DIRECTIVE
-                    renderer->drawStringWithColoredSections(m_scrollText, false, specialSymbols, getX() + 19, baselineY, 23,
-                        m_flags.m_hasCustomTextColor ? m_customTextColor : (!ult::useSelectionText ? (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor) : (useClickTextColor ? clickTextColor : selectedTextColor)), starColor);
+                    renderer->drawTaggedString(m_scrollText, getX() + 19, baselineY, 23,
+                        m_flags.m_hasCustomTextColor ? m_customTextColor : (!ult::useSelectionText ? (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor) : (useClickTextColor ? clickTextColor : selectedTextColor)), &starColor, &specialSymbols);
                 #else
-                    renderer->drawStringWithColoredSections(m_scrollText, false, specialSymbols, getX() + 19, baselineY, 23,
-                        m_flags.m_hasCustomTextColor ? m_customTextColor : (!ult::useSelectionText ? (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor) : (useClickTextColor ? clickTextColor : selectedTextColor)), symbolColor());
+                    const Color symbol = symbolColor();
+                    renderer->drawTaggedString(m_scrollText, getX() + 19, baselineY, 23,
+                        m_flags.m_hasCustomTextColor ? m_customTextColor : (!ult::useSelectionText ? (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor) : (useClickTextColor ? clickTextColor : selectedTextColor)), &symbol, &specialSymbols);
                 #endif
                     renderer->disableScissoring();
                     handleScrolling();
                 } else {
                 #if IS_LAUNCHER_DIRECTIVE
-                    renderer->drawStringWithColoredSections(m_ellipsisText, false, specialSymbols, getX() + 19, baselineY, 23,
-                        m_flags.m_hasCustomTextColor ? m_customTextColor : (useClickTextColor ? clickTextColor : (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor)), starColor);
+                    renderer->drawTaggedString(m_ellipsisText, getX() + 19, baselineY, 23,
+                        m_flags.m_hasCustomTextColor ? m_customTextColor : (useClickTextColor ? clickTextColor : (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor)), &starColor, &specialSymbols);
                 #else
-                    renderer->drawStringWithColoredSections(m_ellipsisText, false, specialSymbols, getX() + 19, baselineY, 23,
-                        m_flags.m_hasCustomTextColor ? m_customTextColor : (useClickTextColor ? clickTextColor : (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor)), symbolColor());
+                    const Color symbol = symbolColor();
+                    renderer->drawTaggedString(m_ellipsisText, getX() + 19, baselineY, 23,
+                        m_flags.m_hasCustomTextColor ? m_customTextColor : (useClickTextColor ? clickTextColor : (m_flags.m_hasBaseTextColor ? m_baseTextColor : defaultTextColor)), &symbol, &specialSymbols);
                 #endif
                 }
             }
@@ -16865,15 +16928,15 @@ namespace tsl {
                     }
                     static constexpr s32 fontSize = 20;
                     if (!label.empty()) {
-                        const s32 labelWidth = static_cast<s32>(renderer->getTextDimensions(label, false, fontSize).first);
+                        const s32 labelWidth = static_cast<s32>(renderer->getTaggedDimensions(label, fontSize).first);
                         const s32 gapWidth   = static_cast<s32>(renderer->getTextDimensions("  ", false, fontSize).first);
                         circleLeft = groupLeft + labelWidth + gapWidth;
 
                         const s32 labelY = renderer->getVerticalCenterBaseline(getY(), m_listItemHeight, fontSize);
                     #if IS_LAUNCHER_DIRECTIVE
-                        renderer->drawString(label, false, groupLeft, labelY, fontSize, determineValueTextColor(useClickTextColor, false, true));
+                        renderer->drawTaggedString(label, groupLeft, labelY, fontSize, determineValueTextColor(useClickTextColor, false, true));
                     #else
-                        renderer->drawString(label, false, groupLeft, labelY, fontSize, determineValueTextColor(useClickTextColor, true));
+                        renderer->drawTaggedString(label, groupLeft, labelY, fontSize, determineValueTextColor(useClickTextColor, true));
                     #endif
                     }
                 } else {
@@ -16932,7 +16995,8 @@ namespace tsl {
                 const auto textColor = determineValueTextColor(useClickTextColor, lastRunningInterpreter);
         
                 if (m_value != ult::INPROGRESS_SYMBOL) [[likely]] {
-                    renderer->drawStringWithColoredSections(m_value, false, s_dividerSpecialChars, xPosition, yPosition, fontSize, textColor, textSeparatorColor);
+                    renderer->drawTaggedString(m_value, xPosition, yPosition, fontSize,
+                        textColor, &textSeparatorColor, &s_dividerSpecialChars);
                 } else {
                     drawThrobber(renderer, xPosition, yPosition, fontSize, textColor);
                 }
@@ -16940,7 +17004,8 @@ namespace tsl {
             #else
                 const auto textColor = determineValueTextColor(useClickTextColor);
                 if (m_value != ult::INPROGRESS_SYMBOL) [[likely]] {
-                    renderer->drawStringWithColoredSections(m_value, false, s_dividerSpecialChars, xPosition, yPosition, fontSize, textColor, textSeparatorColor);
+                    renderer->drawTaggedString(m_value, xPosition, yPosition, fontSize,
+                        textColor, &textSeparatorColor, &s_dividerSpecialChars);
                 } else {
                     drawThrobber(renderer, xPosition, yPosition, fontSize, textColor);
                 }
@@ -17553,44 +17618,25 @@ namespace tsl {
             
                     renderer->enableScissoring(textX, ult::activeHeaderHeight-9, m_maxWidth, cfg::FramebufferHeight - 73 - (ult::activeHeaderHeight-9));
                     const gfx::Renderer::TextShift shift(m_scrollOffset);
-                    renderer->drawStringWithColoredSections(
-                        m_scrollText, false, s_dividerSpecialChars,
-                        textX,
-                        textY,
-                        fontHeight,
-                        headerTextColor,
-                        textSeparatorColor
-                    );
+                    renderer->drawTaggedString(m_scrollText, textX, textY, fontHeight,
+                        headerTextColor, &textSeparatorColor, &s_dividerSpecialChars);
                     renderer->disableScissoring();
                 } else {
-                    renderer->drawStringWithColoredSections(
-                        m_text, false, s_dividerSpecialChars,
-                        textX, textY,
-                        fontHeight,
-                        headerTextColor,
-                        textSeparatorColor
-                    );
+                    renderer->drawTaggedString(m_text, textX, textY, fontHeight,
+                        headerTextColor, &textSeparatorColor, &s_dividerSpecialChars);
                 }
             
                 // Draw optional value, right-aligned
                 if (!m_value.empty()) {
-                    const int valueWidth = renderer->getTextDimensions(m_value, false, fontHeight).first;
+                    const int valueWidth = renderer->getTaggedDimensions(m_value, fontHeight).first;
                     // Match the main text's left inset, measured from the list-item
                     // separator pixels (drawRect getX()+4 .. getX()+getWidth()+14).
                     // Left text starts at getX()+21 -> inset 17; so value end must sit 17
                     // from the right edge: end=getX()+getWidth()-3 -> valueX const is -5.
                     const int valueX = this->getX() + 2 + this->getWidth() - valueWidth -5;
             
-                    renderer->drawStringWithColoredSections(
-                        m_value,
-                        false,
-                        s_dividerSpecialChars,
-                        valueX,
-                        textY,
-                        fontHeight,
-                        m_valueColor,
-                        textSeparatorColor
-                    );
+                    renderer->drawTaggedString(m_value, valueX, textY, fontHeight,
+                        m_valueColor, &textSeparatorColor, &s_dividerSpecialChars);
                 }
             }
         
@@ -17664,14 +17710,14 @@ namespace tsl {
                 // the same right edge as the right-aligned value (separator case).
                 m_maxWidth = (getWidth() - (m_hasSeparator ? 17 : 4)) -7;
         
-                const u32 width = renderer->getTextDimensions(m_text, false, 16).first;
+                const u32 width = renderer->getTaggedDimensions(m_text, 16).first;
                 m_truncated = width > m_maxWidth;
         
                 if (m_truncated) {
                     m_scrollText.clear();
-                    m_scrollText.reserve(m_text.size() * 2 + 8);
-                    m_scrollText.append(m_text).append("        ");
-                    m_textWidth = renderer->getTextDimensions(m_scrollText, false, 16).first;
+                    m_scrollText.reserve(m_text.size() * 2 + 8 + 3);
+                    m_scrollText.append(m_text).append(stripTextTags(m_text).size() != m_text.size() ? "{/}        " : "        ");
+                    m_textWidth = renderer->getTaggedDimensions(m_scrollText, 16).first;
                     m_scrollText.append(m_text);
                 } else {
                     m_textWidth = width;
@@ -18212,13 +18258,13 @@ namespace tsl {
                         valuePart = this->m_selection;
                     }
                 
-                    const auto valueWidth = renderer->getTextDimensions(valuePart, false, 16).first;
+                    const auto valueWidth = renderer->getTaggedDimensions(valuePart, 16).first;
                     const s32 labelX = xPos;
                     const s32 valueX = xPos + width - valueWidth;
             
-                    renderer->drawString(labelPart, false, labelX, this->getY() + 14 + 16, 16, 
+                    renderer->drawTaggedString(labelPart, labelX, this->getY() + 14 + 16, 16,
                                        ((!this->m_focused || !ult::useSelectionText) ? defaultTextColor : selectedTextColor));
-                    renderer->drawString(valuePart, false, valueX, this->getY() + 14 + 16, 16, 
+                    renderer->drawTaggedString(valuePart, valueX, this->getY() + 14 + 16, 16,
                                        (this->m_focused && ult::useSelectionValue) ? selectedValueTextColor : onTextColor);
             
                     if (m_icon[0] != '\0')
@@ -18839,24 +18885,24 @@ namespace tsl {
                     ult::removeTag(labelPart);
                 
                     std::string valuePart = this->m_selection;
-                    const auto valueWidth = renderer->getTextDimensions(valuePart, false, 16).first;
+                    const auto valueWidth = renderer->getTaggedDimensions(valuePart, 16).first;
                     const s32 labelX = xPos;
                     const s32 valueX = xPos + width - valueWidth;
             
-                    renderer->drawString(labelPart, false, labelX, this->getY() + 14 + 16, 16, 
+                    renderer->drawTaggedString(labelPart, labelX, this->getY() + 14 + 16, 16,
                                        ((!this->m_focused || !ult::useSelectionText) ? defaultTextColor : selectedTextColor));
-                    renderer->drawString(valuePart, false, valueX, this->getY() + 14 + 16, 16, 
+                    renderer->drawTaggedString(valuePart, valueX, this->getY() + 14 + 16, 16,
                                        (this->m_focused && ult::useSelectionValue) ? selectedValueTextColor : onTextColor);
             
                     if (m_icon[0] != '\0')
                         renderer->drawString(this->m_icon, false, this->getX()+42, this->getY() + 50+2+2, 30, ((!this->m_focused || !ult::useSelectionText) ? defaultTextColor : selectedTextColor));
                 } else {
-                    const auto textDimensions = renderer->getTextDimensions(this->m_selection, false, 16);
+                    const auto textDimensions = renderer->getTaggedDimensions(this->m_selection, 16);
                     const s32 textWidth = textDimensions.first;
                     const s32 textX = xPos + (width / 2) - (textWidth / 2);
                     const s32 textY = this->getY() + 14 + 16;
                     
-                    renderer->drawString(this->m_selection.c_str(), false, textX, textY, 16, 
+                    renderer->drawTaggedString(this->m_selection, textX, textY, 16,
                                        (this->m_focused && ult::useSelectionValue) ? selectedValueTextColor : onTextColor);
             
                     if (m_icon[0] != '\0')
@@ -19389,10 +19435,10 @@ namespace tsl {
                 } else
                     m_valuePart = (static_cast<size_t>(m_index) < m_selectionShown.size()) ? m_selectionShown[m_index] : this->m_selection;
             
-                const auto valueWidth = renderer->getTextDimensions(m_valuePart, false, 16).first;
+                const auto valueWidth = renderer->getTaggedDimensions(m_valuePart, 16).first;
             
-                renderer->drawString(labelPart, false, xPos, this->getY() + 14 + 16, 16, (!this->m_focused || !ult::useSelectionText) ? defaultTextColor : selectedTextColor);
-                renderer->drawString(m_valuePart, false, this->getWidth() -17 - valueWidth, this->getY() + 14 + 16, 16, 
+                renderer->drawTaggedString(labelPart, xPos, this->getY() + 14 + 16, 16, (!this->m_focused || !ult::useSelectionText) ? defaultTextColor : selectedTextColor);
+                renderer->drawTaggedString(m_valuePart, this->getWidth() -17 - valueWidth, this->getY() + 14 + 16, 16,
                     (this->m_focused && ult::useSelectionValue) ? selectedValueTextColor : onTextColor);
             
             }
@@ -20163,9 +20209,6 @@ namespace tsl {
         static constexpr u8 SLOT_SOUND_PENDING = 1 << 4;
         static constexpr u8 SLOT_COMPACT       = 1 << 5;   // (kept while it is shown)
 
-        // The title's place in a slot's lines (the text has 9 at most)
-        static constexpr u8 TITLE_LINE = Lines::MAX_LINES - 1;
-
         struct Slot {
             NotifEntry            data;
             float                 yCurrent     = 0.f;
@@ -20176,7 +20219,6 @@ namespace tsl {
             mutable s16           height       = 0;     // getEffectiveHeight(), 0 until measured
             mutable Lines         lines;                // drawSlot's wrapped text, while linesOk
             mutable bool          linesOk      = false;
-            mutable std::vector<TextPiece> pieces;          // with them: the lines that aren't all one color
             std::unique_ptr<u8[]> iconBuf;
             // The icon at 8 bits as well, at the box's size: Switch 1 while the layer is full
             // colour (Renderer::addNotifIcon), Switch 2 always (uhBackendFrameImage)
@@ -20312,11 +20354,6 @@ namespace tsl {
         [[gnu::noinline]]
         void drawSlot(gfx::Renderer* renderer, const Slot& slot,
                       s32 baseY, float fadeAlpha, bool promptOnly);
-
-        static void addPieces(gfx::Renderer* renderer, const Slot& slot, ColorText& colors, u8 index, u32 fontSize);
-        static s32 lineWidth(gfx::Renderer* renderer, const Slot& slot, u8 index, u32 fontSize);
-        static void drawLine(gfx::Renderer* renderer, const Slot& slot, u8 index, s32 x, s32 y, u32 fontSize,
-                             Color textColor, float fadeAlpha);
     };
 
     inline NotificationPrompt* notification = nullptr;
