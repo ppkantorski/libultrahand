@@ -2525,7 +2525,9 @@ namespace ult {
 
     // nx-ovlloader's default heap size (Switch 1), only for when the real one can't be read
     static OverlayHeapSize getDefaultHeapSize() {
-        if (hosversionAtLeast(23, 0, 0)) {
+        if (hosversionAtLeast(24, 0, 0)) {
+            return OverlayHeapSize::Size_6MB;  // HOS 24.0.0+
+        } else if (hosversionAtLeast(23, 0, 0)) {
             return OverlayHeapSize::Size_10MB; // HOS 23.0.0+
         } else if (hosversionAtLeast(21, 0, 0)) {
             return OverlayHeapSize::Size_4MB;  // HOS 21.0.0+
